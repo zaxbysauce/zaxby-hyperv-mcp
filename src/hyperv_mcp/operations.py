@@ -929,7 +929,7 @@ def complete_inline(op_ctx: dict[str, Any], result: Any) -> None:
     try:
         cfg: Config = op_ctx["cfg"]
         agent = str(op_ctx.get("agent") or "")
-        generation = int(op_ctx.get("generation") or 0) or None  # generation-write-form: fail-open-aliased
+        generation = int(op_ctx.get("generation") or 0)
         store = store_for(cfg)
         text = _result_text(result)
         # Same classification rule as the detached path (review round-2 Q1):
@@ -965,23 +965,26 @@ def complete_inline(op_ctx: dict[str, Any], result: Any) -> None:
                                           default=str, ensure_ascii=False)
                 except ValueError:
                     pass
-            store.op_transition(
+            moved = store.op_transition(
                 op_ctx["op_id"], (statestore.OP_WORKING, statestore.OP_FAILED),
                 statestore.OP_FAILED,
                 error_class=error_class,
                 result_json=pswindows.redact(text), result_size=len(text.encode("utf-8")),
                 updated_at=store.now(), generation=generation,
             )
-            emit(cfg, "op.failed", op_ctx["op_id"], "", agent,
-                 {"error_class": error_class, "mode": "inline"})
+            # A refused fenced write must not publish a false terminal event for the newer executor's working row.
+            if moved:
+                emit(cfg, "op.failed", op_ctx["op_id"], "", agent,
+                     {"error_class": error_class, "mode": "inline"})
         else:
-            store.op_transition(
+            moved = store.op_transition(
                 op_ctx["op_id"], (statestore.OP_WORKING, statestore.OP_FAILED),
                 statestore.OP_COMPLETED,
                 result_json=pswindows.redact(text), result_size=len(text.encode("utf-8")),
                 updated_at=store.now(), generation=generation,
             )
-            emit(cfg, "op.completed", op_ctx["op_id"], "", agent, {"mode": "inline"})
+            if moved:
+                emit(cfg, "op.completed", op_ctx["op_id"], "", agent, {"mode": "inline"})
     except Exception:
         pass
 
@@ -1012,14 +1015,9 @@ def _reconcile_interrupted_commit_core(
             error_class=statestore.OP_INTERRUPTED,
             result_json=pswindows.redact(text), result_size=len(text.encode("utf-8")),
             updated_at=store.now(),
-            # Issue #167 (independent critic's follow-up): the generation
-            # here is the PARAMETER (`generation: int | None`), not a local,
-            # so a keyword-local or alias search cannot see it. Both
-            # in-module callers pass the fail-closed `int(... or 0)` form,
-            # so no None reaches this write today; the write-form guard
-            # pins both facts (admitting, NOT reachable) so a caller that
-            # starts feeding a None-capable value is caught.
-            generation=generation,  # generation-write-form: fail-open-parameter-admits-none
+            # The parameter remains Optional, but coerce at the store feed
+            # so this write stays fenced whatever a caller passes.
+            generation=int(generation or 0),
             pre_body_terminal=True,
         )
         # FB-011 wave 7 (PR #166): the terminal event follows the TRANSITION
@@ -1398,13 +1396,9 @@ def _safe_transition(
             op_id, (statestore.OP_WORKING,), to_status,
             error_class=error_class, result_json=result_json,
             result_size=result_size, updated_at=store.now(),
-            # Issue #167 (independent critic's follow-up): the generation
-            # parameter is `int | None = None` - the DEFAULT is None - and
-            # the two disclosed post-body terminals in _execute_body DO
-            # feed it `generation or None`, so None genuinely reaches this
-            # write (the callee side of those two disclosed sites). The
-            # write-form guard pins it in the parameter reachable set.
-            generation=generation, pre_body_terminal=pre_body_terminal,  # generation-write-form: fail-open-parameter
+            # The parameter remains Optional, but coerce at the store feed
+            # so this write stays fenced whatever a caller passes.
+            generation=int(generation or 0), pre_body_terminal=pre_body_terminal,
         )
         if moved:
             emit(cfg, kind, op_id, "", agent,

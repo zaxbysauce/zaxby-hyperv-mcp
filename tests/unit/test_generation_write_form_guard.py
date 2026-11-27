@@ -19,49 +19,23 @@ and reordering:
    terminal. The set must equal those four, with one site each - a count
    alone would accept a different tagged site in place of a disclosed one.
 
-2. IDENTITY of the ALIASED fail-open set. A write whose ``generation``
+2. ABSENCE of the ALIASED fail-open class. A write whose ``generation``
    argument is a local name is fail-open when that local can hold ``None``,
    which the classifier decides by tracing the local's assignments through
-   the enclosing scopes. The disclosed alias is ``complete_inline``'s
-   captured generation, which reaches two transition writes. Its assignment
-   must carry the alias disclosure tag.
+   the enclosing scopes. The expected set is empty: ``complete_inline``'s
+   captured generation is coerced before either transition write.
 
-3. IDENTITY of the PARAMETER pass-through set, pinned in two layers. A
-   write whose ``generation`` argument is a bare name that resolves to a
-   FUNCTION PARAMETER of the enclosing function (not to a local
-   assignment) is invisible to both classes above: they only see the local
-   shape at the write site, and a parameter's value arrives from callers
-   the write site knows nothing about (the independent critic's executed
-   bypass). The guard therefore pins, separately:
-   - the ADMITTING set: parameter sites whose signature can carry ``None``
-     (an annotation that admits ``None`` - ``int | None``,
-     ``Optional[...]``, any union containing ``None`` - or a ``None``
-     default value). Pinned: the write inside
-     ``_reconcile_interrupted_commit_core`` (parameter
-     ``generation: int | None``) and the write inside ``_safe_transition``
-     (parameter ``generation: int | None = None``).
-   - the REACHABLE set: admitting sites for which some in-module call site
-     of the enclosing function binds a ``None``-capable expression to that
-     parameter - positional index AND keyword binding are both resolved,
-     and an unbound no-default parameter, a ``*args``/``**kwargs`` spread
-     or a bare reference to the function (passed around as a value) is
-     treated conservatively as ``None``-capable. Pinned: the
-     ``_safe_transition`` write alone - the two disclosed post-body
-     terminals in ``_execute_body`` feed it ``generation or None``.
-     ``_reconcile_interrupted_commit_core``'s two callers pass the
-     fail-closed ``int(... or 0)`` form, so its site is admitting but NOT
-     reachable today; the critic's mutant (the wrapper feeding bare
-     ``op_ctx.get("generation")``) moves it into the reachable set and the
-     pinned-identity assertion fires.
+3. ABSENCE of the PARAMETER pass-through class. A write whose ``generation``
+   argument is a bare name resolving to a function parameter is checked
+   separately from local assignments. The expected admitting and reachable
+   sets are empty because both parameter feeds coerce at the store sink.
+   The signatures remain Optional; caller reachability is still resolved
+   conservatively, including positional and keyword binding, spreads, and
+   function references passed as values.
 
-4. DISCLOSURE. Every keyword-local fail-open site carries the
-   ``generation-write-form: fail-open-disclosed`` tag on its own line, the
-   aliased assignment carries ``generation-write-form: fail-open-aliased``,
-   every REACHABLE parameter site carries
-   ``generation-write-form: fail-open-parameter`` and every
-   admitting-but-unreachable parameter site carries the weaker
-   ``generation-write-form: fail-open-parameter-admits-none`` (so the two
-   cases stay distinguishable in the source).
+4. DISCLOSURE. Every remaining keyword-local fail-open site carries the
+   ``generation-write-form: fail-open-disclosed`` tag. The aliased and
+   parameter classes are empty after coercion at the write feeds.
 
 5. RESOLUTION of the classes that are not write forms. Two further
    classes are pinned so that the guard cannot be widened by a blind
@@ -85,12 +59,9 @@ to ``operations.py`` (the identity set check fires); a fifth site added
 WITH the tag (the identity set check fires - it is not one of the four
 disclosed identities); one disclosed site converted while a different
 tagged fail-open line replaces it (the identity check fires - the count
-stays at four); the aliased capture re-introduced as a plain
-``generation or None`` assignment (the alias set check fires); a caller of
-an admitting parameter switched to a ``None``-capable feed such as
-``op_ctx.get("generation")`` (the parameter reachable-set check fires); a
-direct expression feed that is not on the reviewed closed list (the
-unresolved-direct-form check fires).
+stays at four); a site reintroduced in either now-empty aliased or parameter
+class (the empty-set identity check fires); a direct expression feed that is
+not on the reviewed closed list (the unresolved-direct-form check fires).
 
 Note on the reachability of the class: production row constructors mint
 positive generations, but legacy generation zero is an explicitly modelled
@@ -125,9 +96,6 @@ _STORE = (
 )
 
 _LOCAL_TAG = "generation-write-form: fail-open-disclosed"
-_ALIAS_TAG = "generation-write-form: fail-open-aliased"
-_PARAM_TAG = "generation-write-form: fail-open-parameter"
-_PARAM_ADMITS_TAG = "generation-write-form: fail-open-parameter-admits-none"
 _NO_DEFAULT = object()
 # The disclosed fail-open FORM of the four keyword-local sites: the tag says
 # the feed may be None, and this says HOW it can be.
@@ -140,22 +108,9 @@ _EXPECTED_LOCAL = {
     ("_execute_body", "_safe_transition", "OP_FAILED"): 1,
     ("_execute_body", "_safe_transition", "OP_COMPLETED"): 1,
 }
-_EXPECTED_ALIASED = {
-    ("complete_inline", "op_transition", "OP_FAILED"): 1,
-    ("complete_inline", "op_transition", "OP_COMPLETED"): 1,
-}
-_EXPECTED_PARAM_ADMITTING = {
-    ("_reconcile_interrupted_commit_core", "op_transition", "OP_FAILED"): 1,
-    ("_safe_transition", "op_transition", None): 1,
-}
-_EXPECTED_PARAM_REACHABLE = {
-    ("_safe_transition", "op_transition", None): 1,
-}
-# The disclosed fail-open FORM of the aliased capture. The set pin fixes WHICH
-# sites are aliased; this pins WHAT each one says, so a rewrite of an
-# already-pinned site's value form cannot pass unnoticed while it keeps its
-# disclosure tag.
-_DISCLOSED_ALIAS_FORM = 'generation = int(op_ctx.get("generation") or 0) or None'
+_EXPECTED_ALIASED = {}
+_EXPECTED_PARAM_ADMITTING = {}
+_EXPECTED_PARAM_REACHABLE = {}
 _EVENT_SUFFIXES = ("OP_FAILED", "OP_COMPLETED", "OP_WORKING", "OP_CANCELLED")
 
 
@@ -1680,58 +1635,12 @@ def test_every_fail_open_site_carries_the_disclosure_tag():
     )
 
 
-def test_aliased_fail_open_writes_are_exactly_the_disclosed_pair():
-    """The aliased fail-open set equals the disclosed captured-generation pair."""
+def test_no_aliased_fail_open_write_exists():
+    """No aliased fail-open write remains after sink coercion."""
     _local, aliased_sites, _parameter, _direct = _classify()
     counts = _identity_counts(aliased_sites)
     assert counts == _EXPECTED_ALIASED, (
-        f"AC1: aliased fail-open writes mismatch: expected exactly "
-        f"{sorted(_EXPECTED_ALIASED)}, found {sorted(counts)}"
-    )
-
-
-def test_the_aliased_capture_carries_its_disclosure_tag():
-    """EVERY assignment that can feed an aliased write is disclosed.
-
-    Not just the first one: a later reassignment of the same local feeds
-    the write just as much, and an undisclosed one would change the
-    runtime value while the set pin kept looking at the original line.
-    """
-    _local, aliased_sites, _parameter, _direct = _classify()
-    untagged = [
-        line
-        for _identity, alias_lines, texts in aliased_sites
-        for line, text in zip(alias_lines, texts, strict=True)
-        if _ALIAS_TAG not in _COMMENTS.get(line, "")
-    ]
-    assert not untagged, (
-        f"AC1: aliased fail-open capture missing the '{_ALIAS_TAG}' tag at lines {untagged}"
-    )
-
-
-def test_the_aliased_capture_keeps_its_disclosed_fail_open_form():
-    """EVERY assignment that can feed an aliased write keeps the disclosed FORM.
-
-    The set pin fixes WHICH sites are aliased; this pins what each one SAYS.
-    Without it, rewriting an already-pinned site's value form (e.g. dropping
-    the fail-closed `int(...)` coercion) while keeping its disclosure tag
-    leaves every other assertion passing: the site stays disclosed, but the
-    shape the disclosure describes can change silently. An executed mutant
-    (M6 in the mutation probe) shows exactly that bypass.
-
-    The same applies to a REASSIGNMENT: an ADDED assignment to the same
-    local (M8) drops the coercion just as effectively, so every assignment
-    is checked, not only the earliest one.
-    """
-    _local, aliased_sites, _parameter, _direct = _classify()
-    forms = {
-        text.split("#", 1)[0].strip()
-        for _identity, _alias_lines, texts in aliased_sites
-        for text in texts
-    }
-    assert forms == {_DISCLOSED_ALIAS_FORM}, (
-        f"AC1: aliased fail-open capture form mismatch: expected exactly "
-        f"{[_DISCLOSED_ALIAS_FORM]!r}, found {sorted(forms)!r}"
+        f"AC1: aliased fail-open writes must be absent, found {sorted(counts)}"
     )
 
 
@@ -1827,61 +1736,23 @@ def test_the_direct_form_closure_rule_certifies_only_the_reviewed_forms():
         )
 
 
-def test_parameter_admitting_sites_are_exactly_the_two_disclosed():
-    """The parameter pass-through ADMITTING set equals the two disclosed identities."""
+def test_no_admitting_parameter_pass_through_site_exists():
+    """No parameter write admits None after sink coercion."""
     _local, _aliased, parameter_sites, _direct = _classify()
-    counts = _identity_counts([site for site in parameter_sites if site[3]])
+    admitting = [site for site in parameter_sites if site[3]]
+    counts = _identity_counts(admitting)
     assert counts == _EXPECTED_PARAM_ADMITTING, (
-        f"AC1: parameter pass-through admitting sites mismatch: expected exactly "
-        f"{sorted(_EXPECTED_PARAM_ADMITTING)}, found {sorted(counts)} - a write whose "
-        f"generation argument is a bare function parameter appeared or changed"
+        f"AC1: admitting parameter pass-through sites must be absent, "
+        f"found {sorted(counts)}"
     )
 
 
-def test_parameter_reachable_sites_are_exactly_the_disclosed_one():
-    """Only the _safe_transition write is reachable with None today.
-
-    This is the pin that kills the parameter-feed bypass: if a caller of an
-    admitting parameter starts binding a None-capable expression to it
-    (positional or keyword), the site moves into the reachable set and this
-    identity assertion fires.
-    """
+def test_no_reachable_parameter_pass_through_site_exists():
+    """No parameter write is reachable as a None pass-through."""
     _local, _aliased, parameter_sites, _direct = _classify()
     reachable = [site for site in parameter_sites if site[4]]
     counts = _identity_counts(reachable)
     assert counts == _EXPECTED_PARAM_REACHABLE, (
-        f"AC1: parameter pass-through sites REACHABLE with None mismatch: expected "
-        f"exactly {sorted(_EXPECTED_PARAM_REACHABLE)}, found {sorted(counts)} - "
-        f"a caller started feeding a None-capable value into an admitting parameter"
-    )
-
-
-def test_reachable_parameter_sites_carry_the_parameter_tag():
-    """Each None-reachable parameter site carries the strong disclosure tag."""
-    _local, _aliased, parameter_sites, _direct = _classify()
-    untagged = [
-        line for _identity, line, text, _admits, reachable in parameter_sites
-        # the admits tag CONTAINS the strong tag as a prefix, so a line
-        # carrying only the weaker tag must be rejected explicitly
-        if reachable and (
-            _PARAM_TAG not in _COMMENTS.get(line, "")
-            or _PARAM_ADMITS_TAG in _COMMENTS.get(line, "")
-        )
-    ]
-    assert not untagged, (
-        f"AC1: reachable parameter pass-through sites missing the "
-        f"'{_PARAM_TAG}' tag at lines {untagged}"
-    )
-
-
-def test_admitting_but_unreachable_parameter_sites_carry_the_admits_tag():
-    """Admitting-but-currently-closed parameter sites carry the weaker tag."""
-    _local, _aliased, parameter_sites, _direct = _classify()
-    untagged = [
-        line for _identity, line, text, admits, reachable in parameter_sites
-        if not reachable and _PARAM_ADMITS_TAG not in _COMMENTS.get(line, "")
-    ]
-    assert not untagged, (
-        f"AC1: admitting-but-unreachable parameter pass-through sites missing the "
-        f"'{_PARAM_ADMITS_TAG}' tag at lines {untagged}"
+        f"AC1: reachable parameter pass-through sites must be absent, "
+        f"found {sorted(counts)}"
     )
