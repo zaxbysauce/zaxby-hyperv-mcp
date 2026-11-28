@@ -19,6 +19,21 @@
 # (c) a refused completion that still publishes a terminal event. Five closing
 # checks from tests/unit/test_i169_generation_fencing_gaps.py are added.
 #
+# AMENDED (CHECK_WRONG, owner ruling 2026-11-27): the v3 set drove NO
+# heartbeat and asserted NO absence of the keyword-local fail-open form. The
+# owner broadened the AC1 conversion to four more operations.py sites that
+# still hand the store a None generation - the inline beat timer, the
+# detached beat timer and the two post-body terminals of _execute_body - so
+# three DISCRIMINATING checks (C26-C28) and five PRESERVING ones (C29-C33)
+# are added from tests/unit/test_i169_heartbeat_fencing.py. C26/C27 pin the
+# BEHAVIOUR (a captured-generation-0 beat must NOT refresh a row a
+# replacement executor has already fenced), C28 pins the ABSENCE of the
+# keyword-local fail-open write form (the guard's own classifier must report
+# an empty keyword-local list), and C29-C33 keep the legitimate beats
+# landing (the row's own real generation, and the unfenced legacy
+# generation-0 row) while the generation write-form guard file keeps passing
+# as a whole.
+#
 # The leg is identified by BEHAVIOUR, never by git identity: before the fix is
 # committed the head tree's HEAD equals the base commit, so keying on HEAD
 # would mis-grade the fix tree.
@@ -29,6 +44,7 @@ set -uo pipefail
 LEG=tests/unit/_i169_leg.sh
 G=tests/unit/test_i169_generation_write_fencing.py
 X=tests/unit/test_i169_generation_fencing_gaps.py
+H=tests/unit/test_i169_heartbeat_fencing.py
 
 # Each entry: "<evidence-id> <file>::<node>".
 DISCRIMINATING=(
@@ -37,6 +53,9 @@ DISCRIMINATING=(
   "C3 $G::test_reconcile_core_cannot_write_an_unfenced_generation"
   "C12 $X::test_a_none_generation_fed_to_the_reconcile_core_never_lands_on_a_fenced_row"
   "C13 $X::test_a_refused_inline_completion_publishes_no_terminal_event"
+  "C26 $H::test_inline_heartbeat_does_not_refresh_a_fenced_row"
+  "C27 $H::test_detached_heartbeat_does_not_refresh_a_fenced_row"
+  "C28 $H::test_no_keyword_local_fail_open_generation_write_remains"
 )
 PRESERVING=(
   "C6 $G::test_own_executor_write_with_its_real_generation_still_matches"
@@ -48,6 +67,11 @@ PRESERVING=(
   "C14 $X::test_own_executor_at_generation_zero_still_completes_the_unfenced_legacy_row"
   "C15 $X::test_own_executor_at_generation_zero_still_completes_through_the_post_body_terminal"
   "C16 $X::test_an_accepted_inline_completion_publishes_exactly_one_terminal_event"
+  "C29 $H::test_inline_heartbeat_still_refreshes_the_own_generation_row"
+  "C30 $H::test_detached_heartbeat_still_refreshes_the_own_generation_row"
+  "C31 $H::test_inline_generation_zero_heartbeat_still_refreshes_the_unfenced_legacy_row"
+  "C32 $H::test_detached_generation_zero_heartbeat_still_refreshes_the_unfenced_legacy_row"
+  "C33 $H::test_the_generation_write_form_guard_file_passes_as_a_whole"
 )
 TOTAL=$(( ${#DISCRIMINATING[@]} + ${#PRESERVING[@]} ))
 
