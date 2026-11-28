@@ -1182,7 +1182,7 @@ def start_inline_heartbeat(op_ctx: dict[str, Any]) -> Callable[[], None]:
         if stop.is_set():
             return
         try:
-            store.op_heartbeat(op_id, store.now(), generation=generation or None)  # generation-write-form: fail-open-disclosed
+            store.op_heartbeat(op_id, store.now(), generation=generation)
         except Exception:
             pass  # a missed beat is retried on the next interval
         if not stop.is_set():
@@ -1341,7 +1341,7 @@ def _run_detached(
         if stop.is_set():
             return
         try:
-            store.op_heartbeat(op_id, store.now(), generation=generation or None)  # generation-write-form: fail-open-disclosed
+            store.op_heartbeat(op_id, store.now(), generation=generation)
             if presented_lease:
                 try:
                     leases.renew(cfg, presented_lease, agent or None)
@@ -1641,13 +1641,13 @@ def _execute_body(
                 store, op_id, statestore.OP_FAILED, agent, cfg, "op.failed",
                 error_class=error_class,
                 result_json=pswindows.redact(text), result_size=len(text.encode("utf-8")),
-                generation=generation or None,  # generation-write-form: fail-open-disclosed
+                generation=generation,
             )
         else:
             _safe_transition(
                 store, op_id, statestore.OP_COMPLETED, agent, cfg, "op.completed",
                 result_json=pswindows.redact(text), result_size=len(text.encode("utf-8")),
-                generation=generation or None,  # generation-write-form: fail-open-disclosed
+                generation=generation,
             )
     except OperationCancelled:
         # Issue #157: the cooperative cancel is honored by a LIVE runner — the

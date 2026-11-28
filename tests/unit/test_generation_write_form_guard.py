@@ -1,9 +1,8 @@
 """Issue #167 AC1 - the generation write-form guard.
 
-RED at base, GREEN after the fix: at the base commit the fail-open write
-sites carry no disclosure tag, so the tag assertions below fail with the AC1
-marker; once each disclosed site is tagged (and the sets are still exactly
-the disclosed ones), every assertion passes.
+RED at base, GREEN after the fix: the base had keyword-local fail-open write
+sites; after issue #169 every such site is converted, so the identity pin
+expects an empty set and the disclosure check is vacuous.
 
 Five properties are pinned, and each is a property of the SEMANTICS of a
 site rather than of a line number, so the pins survive line drift, insertion
@@ -13,11 +12,9 @@ and reordering:
    argument is a boolean-or expression that can yield ``None`` is
    fail-open: the store treats ``generation=None`` as "no ownership
    predicate", so the write lands on whichever executor owns the row. The
-   four disclosed sites are identified by (enclosing function, called
-   method, transition event): the inline heartbeat, the detached
-   heartbeat, the post-body failed terminal and the post-body completed
-   terminal. The set must equal those four, with one site each - a count
-   alone would accept a different tagged site in place of a disclosed one.
+   expected set is empty: every formerly disclosed site was converted, so
+   this is now an absence pin. Sites are identified by (enclosing function,
+   called method, transition event), not just counted.
 
 2. ABSENCE of the ALIASED fail-open class. A write whose ``generation``
    argument is a local name is fail-open when that local can hold ``None``,
@@ -33,8 +30,9 @@ and reordering:
    conservatively, including positional and keyword binding, spreads, and
    function references passed as values.
 
-4. DISCLOSURE. Every remaining keyword-local fail-open site carries the
-   ``generation-write-form: fail-open-disclosed`` tag. The aliased and
+4. DISCLOSURE. This check is vacuous while the keyword-local fail-open set
+   is empty. It stays so a reintroduced site is also reported when it is
+   untagged or has drifted from the disclosed form. The aliased and
    parameter classes are empty after coercion at the write feeds.
 
 5. RESOLUTION of the classes that are not write forms. Two further
@@ -54,23 +52,22 @@ and reordering:
      ``nonlocal`` declaration applies to the whole function scope, so
      one nested inside a conditional block is found too.
 
-Mutation that must kill this check: an untagged fifth fail-open site added
-to ``operations.py`` (the identity set check fires); a fifth site added
-WITH the tag (the identity set check fires - it is not one of the four
-disclosed identities); one disclosed site converted while a different
-tagged fail-open line replaces it (the identity check fires - the count
-stays at four); a site reintroduced in either now-empty aliased or parameter
-class (the empty-set identity check fires); a direct expression feed that is
-not on the reviewed closed list (the unresolved-direct-form check fires).
+Mutation that must kill this check: any keyword-local ``generation or
+None`` site reintroduced in ``operations.py``, tagged or untagged, fires the
+identity test; the old "fifth site" mutants no longer apply. A site
+reintroduced in either now-empty aliased or parameter class fires its
+empty-set identity check; a direct expression feed that is not on the
+reviewed closed list fires the unresolved-direct-form check.
 
 Note on the reachability of the class: production row constructors mint
 positive generations, but legacy generation zero is an explicitly modelled
-failure shape and the private execution APIs default to zero, so these
-sites are a drift-prevention gap rather than a purely theoretical one.
+failure shape and the private execution APIs default to zero, so the class
+is reachable rather than purely theoretical. Every site of the keyword-local
+class is now converted.
 
 Note on conservatism: ``_can_be_none`` treats an unrecognized construct
-(an unknown call - including ``.get(...)``, which surfaces a stored
-``None`` with or without a default - or an unbound name) as
+(an unknown call - including ``.get(...)``, which surfaces a stored ``None``
+with or without a default - or an unbound name) as
 ``None``-CAPABLE, because the guard must never certify a feed as closed
 that it cannot actually resolve. The only expressions certified closed
 are ``int(...)``/``float(...)``/``bool(...)`` calls, names resolved to
@@ -95,19 +92,15 @@ _STORE = (
     Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "statestore.py"
 )
 
+# The keyword-local fail-open set is EMPTY since issue #169 (owner ruling of
+# 2026-11-27): every formerly disclosed site was converted. Keep the tag and
+# form so the identity and disclosure tests report a reintroduced site.
 _LOCAL_TAG = "generation-write-form: fail-open-disclosed"
 _NO_DEFAULT = object()
-# The disclosed fail-open FORM of the four keyword-local sites: the tag says
-# the feed may be None, and this says HOW it can be.
 _LOCAL_FORM = "generation=generation or None"
 
 # (enclosing function, called method, transition event) -> number of sites.
-_EXPECTED_LOCAL = {
-    ("start_inline_heartbeat", "op_heartbeat", None): 1,
-    ("_run_detached", "op_heartbeat", None): 1,
-    ("_execute_body", "_safe_transition", "OP_FAILED"): 1,
-    ("_execute_body", "_safe_transition", "OP_COMPLETED"): 1,
-}
+_EXPECTED_LOCAL = {}
 _EXPECTED_ALIASED = {}
 _EXPECTED_PARAM_ADMITTING = {}
 _EXPECTED_PARAM_REACHABLE = {}
@@ -1601,8 +1594,8 @@ def _identity_counts(sites):
     return counts
 
 
-def test_keyword_local_fail_open_sites_are_exactly_the_four_disclosed():
-    """The keyword-local fail-open set equals the four disclosed identities."""
+def test_no_keyword_local_fail_open_write_exists():
+    """Absence pin: no keyword-local fail-open write form remains."""
     local_sites, _aliased, _parameter, _direct = _classify()
     counts = _identity_counts(local_sites)
     assert counts == _EXPECTED_LOCAL, (
@@ -1613,7 +1606,7 @@ def test_keyword_local_fail_open_sites_are_exactly_the_four_disclosed():
 
 
 def test_every_fail_open_site_carries_the_disclosure_tag():
-    """Each keyword-local fail-open site carries the same-line disclosure tag."""
+    """Vacuous while the set is empty; reports an untagged reintroduced site."""
     local_sites, _aliased, _parameter, _direct = _classify()
     untagged = [
         line
