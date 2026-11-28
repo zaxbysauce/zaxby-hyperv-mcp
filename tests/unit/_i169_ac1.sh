@@ -34,6 +34,21 @@
 # generation-0 row) while the generation write-form guard file keeps passing
 # as a whole.
 #
+# AMENDED (CHECK_WRONG, implementation review 2026-11-28): no frozen check fed
+# a None generation into operations._safe_transition AT RUNTIME - the existing
+# behavioural check for that helper drives it through the post-body callers,
+# which now pass INTEGERS - so a wrong fix that TIGHTENS the annotation
+# (generation: int = 0) and drops the coercion at the store feed
+# (generation=generation) in ONE change passes every frozen check while a None
+# passed at runtime still lands on a fenced row (Python does not enforce
+# annotations). Two DISCRIMINATING checks (C34, C35) and two PRESERVING ones
+# (C36, C37) are added from
+# tests/unit/test_i169_safe_transition_none_feed.py: C34/C35 pin the RUNTIME
+# behaviour (a None fed to _safe_transition must not move a row fenced 0 -> 1,
+# on the normal arm and on the pre-body arm), and C36/C37 keep the legitimate
+# writes landing (a None on an UNFENCED generation-0 row still lands; the row's
+# own real generation still lands).
+#
 # The leg is identified by BEHAVIOUR, never by git identity: before the fix is
 # committed the head tree's HEAD equals the base commit, so keying on HEAD
 # would mis-grade the fix tree.
@@ -45,6 +60,7 @@ LEG=tests/unit/_i169_leg.sh
 G=tests/unit/test_i169_generation_write_fencing.py
 X=tests/unit/test_i169_generation_fencing_gaps.py
 H=tests/unit/test_i169_heartbeat_fencing.py
+S=tests/unit/test_i169_safe_transition_none_feed.py
 
 # Each entry: "<evidence-id> <file>::<node>".
 DISCRIMINATING=(
@@ -56,6 +72,8 @@ DISCRIMINATING=(
   "C26 $H::test_inline_heartbeat_does_not_refresh_a_fenced_row"
   "C27 $H::test_detached_heartbeat_does_not_refresh_a_fenced_row"
   "C28 $H::test_no_keyword_local_fail_open_generation_write_remains"
+  "C34 $S::test_a_none_generation_fed_to_safe_transition_never_lands_on_a_fenced_row"
+  "C35 $S::test_a_none_generation_fed_to_safe_transition_pre_body_never_lands_on_a_fenced_row"
 )
 PRESERVING=(
   "C6 $G::test_own_executor_write_with_its_real_generation_still_matches"
@@ -72,6 +90,8 @@ PRESERVING=(
   "C31 $H::test_inline_generation_zero_heartbeat_still_refreshes_the_unfenced_legacy_row"
   "C32 $H::test_detached_generation_zero_heartbeat_still_refreshes_the_unfenced_legacy_row"
   "C33 $H::test_the_generation_write_form_guard_file_passes_as_a_whole"
+  "C36 $S::test_a_none_generation_fed_to_safe_transition_still_lands_on_an_unfenced_row"
+  "C37 $S::test_safe_transition_with_the_rows_own_real_generation_still_lands"
 )
 TOTAL=$(( ${#DISCRIMINATING[@]} + ${#PRESERVING[@]} ))
 
