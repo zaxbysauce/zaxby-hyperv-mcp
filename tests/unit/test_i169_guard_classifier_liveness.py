@@ -15,15 +15,17 @@ would let the restored one go unnoticed.
 from __future__ import annotations
 
 import ast
+import contextvars
 import importlib.util
 import threading
+import time
 import uuid
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-from hyperv_mcp import operations, statestore
+from hyperv_mcp import admission, operations, statestore
 from hyperv_mcp.config import Config
 
 _TREE_ROOT = Path(__file__).resolve().parents[2]
@@ -420,9 +422,11 @@ def test_stale_inline_heartbeat_is_observed_and_refused(
     store write it performs - is still the code under test, and the
     observation is deterministic.
 
-    SCOPE: the INLINE heartbeat only. The detached beat (frozen check C27)
-    has the same no-observation hole; it is not re-covered here, and the
-    PRESERVING rows C29-C32 are what keep a never-beats head from going
+    SCOPE: the inline heartbeat. The detached runner's beat has its own
+    check in this file (`test_stale_detached_heartbeat_is_observed_and_refused`):
+    the frozen detached check C27 asserts only that the row's heartbeat
+    timestamp did not move, so a run in which no beat fired at all passes it.
+    The PRESERVING rows C29-C32 are what keep a never-beats head from going
     green.
     """
     started: list[object] = []
@@ -513,4 +517,114 @@ def test_stale_inline_heartbeat_is_observed_and_refused(
     assert all(beat["moved"] is False for beat in beats), (
         "the store must refuse every stale beat after authority moves; "
         f"observed beats={beats}"
+    )
+
+
+def test_stale_detached_heartbeat_is_observed_and_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The DETACHED runner's beat must be observed AND refused.
+
+    The frozen detached check asserts only that the row's heartbeat timestamp
+    did not move, so a run in which no beat fired at all passes it. This check
+    observes the production callback's own verdict: a beat must have been
+    recorded (the observation is the point) and every recorded beat must have
+    been REFUSED by the store, because the row's authority had already moved
+    to a newer generation.
+    """
+    store = statestore.open(str(tmp_path / "i169-detached-fenced-beat.db"))
+    monkeypatch.setattr(operations, "store_for", lambda _cfg, environ=None: store)
+    op_id = "i169-detached-stale-heartbeat"
+    now = store.now()
+    store.op_insert(
+        statestore.OpRow(
+            op_id=op_id,
+            tool="hyperv_checkpoint_create",
+            agent="agent-a",
+            vm_name="i169-vm",
+            status=statestore.OP_WORKING,
+            created_at=now,
+            updated_at=now,
+            runner="i169-runner",
+            heartbeat_at=now,
+            idem_key=op_id,
+            params_hmac="",
+            generation=0,
+        )
+    )
+    beats: list[dict[str, object]] = []
+    original_heartbeat = store.op_heartbeat
+
+    def observe_heartbeat(op_id_arg, at, generation=None):
+        moved = original_heartbeat(op_id_arg, at, generation=generation)
+        beats.append({"generation": generation, "moved": moved})
+        return moved
+
+    store.op_heartbeat = observe_heartbeat
+
+    cfg = Config(unrestricted=True)
+    cfg.operations.heartbeat_ttl_s = 3
+    # The runner admits the call through the classed-admission core before
+    # the body runs; without a budget it refuses there and the body - and with
+    # it the beat - never happens. Sized like the frozen heartbeat checks.
+    admission.reset()
+    admission.configure(total_tokens=8, light_reserve=2, wait_s=0.5, light_wait_s=0.5)
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def tool(**_kwargs):
+        # The replacement executor takes the row from INSIDE the body: the
+        # runner's pre-body writes must still land (a fenced executor cannot
+        # write), and only then does the captured generation (0) become stale.
+        assert store.op_fence(op_id) == 1
+        # The body blocks, so the runner stays ALIVE across its first beat.
+        release.wait(30)
+        return {"ok": True, "status": "created"}
+
+    def entry() -> None:
+        try:
+            operations._run_detached(
+                contextvars.copy_context(),
+                cfg,
+                store,
+                op_id,
+                "hyperv_checkpoint_create",
+                tool,
+                {"vm_name": "i169-vm"},
+                "agent-a",
+                "",
+                threading.BoundedSemaphore(1),
+                None,
+                0,
+            )
+        except BaseException as exc:  # diagnostics only - never swallowed silently
+            errors.append(exc)
+
+    runner = threading.Thread(target=entry, name="i169-detached-stale", daemon=True)
+    runner.start()
+    observed = False
+    deadline = time.monotonic() + 20.0
+    try:
+        while time.monotonic() < deadline:
+            if beats:
+                observed = True
+                break
+            time.sleep(0.02)
+    finally:
+        release.set()
+        runner.join(30)
+        admission.reset()
+
+    assert observed, (
+        "the detached heartbeat produced no observable write - the check would "
+        "have passed without observing anything"
+    )
+    assert not errors, f"the detached runner raised: {errors!r}"
+    assert all(beat["generation"] == 0 for beat in beats), (
+        f"the detached beat carried an unexpected generation: {beats}"
+    )
+    assert all(beat["moved"] is False for beat in beats), (
+        "the store must refuse every stale detached beat after authority "
+        f"moves; observed beats={beats}"
     )
