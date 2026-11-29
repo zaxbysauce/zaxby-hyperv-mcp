@@ -2104,6 +2104,8 @@ function Count-Of($frame) {
             "no positive control for the window selector: the foreground "
             "window may have drifted or vanished; "
             f"read={out.get('hwnd')!r} re-read={out.get('hwnd_after')!r}; "
+            f"title read={out.get('title')!r} "
+            f"re-read={out.get('title_after')!r}; "
             f"the wrong-process result is not evidence (probe answer: {out!r})")
 
     title_right = out.get("title_right")
