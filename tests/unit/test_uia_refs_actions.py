@@ -2058,6 +2058,17 @@ $hwndWrong = Invoke-Request (Probe-Request 'find' @{} @{ hwnd = ([int64]$fg); pr
 $hwndRight = Invoke-Request (Probe-Request 'find' @{} @{ hwnd = ([int64]$fg); process_name = $owner } $null)
 $titleWrong = Invoke-Request (Probe-Request 'find' @{} @{ window_title = $title; process_name = $wrong } $null)
 $titleRight = Invoke-Request (Probe-Request 'find' @{} @{ window_title = $title; process_name = $owner } $null)
+$fgAfter = [HypervMcp.Uia.Native]::GetForegroundWindow()
+$fgAfterEl = $null
+$ownerAfter = $null
+$titleAfter = $null
+if ($fgAfter -ne [IntPtr]::Zero) {
+    $fgAfterEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$fgAfter)
+    if ($null -ne $fgAfterEl) {
+        $ownerAfter = Get-ElementProcessName $fgAfterEl
+        $titleAfter = [string]$fgAfterEl.Current.Name
+    }
+}
 function Count-Of($frame) {
     if ($null -eq $frame) { return -1 }
     if ($frame.ok -ne $true) { return -2 }
@@ -2067,7 +2078,12 @@ function Count-Of($frame) {
 }
 '===PROBE-JSON==='
 @{
+  hwnd = [int64]$fg
   owner = $owner
+  title = $title
+  hwnd_after = [int64]$fgAfter
+  owner_after = $ownerAfter
+  title_after = $titleAfter
   hwnd_wrong = (Count-Of $hwndWrong)
   hwnd_right = (Count-Of $hwndRight)
   title_wrong = (Count-Of $titleWrong)
@@ -2077,20 +2093,41 @@ function Count-Of($frame) {
     out = _run_real_helper_probe(body, tmp_path)
     if out.get("skip") == "no_foreground_window":
         pytest.skip(f"no interactive desktop: {out.get('reason')}")
+
+    hwnd_right = out.get("hwnd_right")
+    if hwnd_right is None or hwnd_right < 0:
+        raise AssertionError(
+            "UIA helper failure for hwnd positive control; "
+            f"observed count {hwnd_right!r} (probe answer: {out!r})")
+    if hwnd_right == 0:
+        raise AssertionError(
+            "no positive control for the window selector: the foreground "
+            "window may have drifted or vanished; "
+            f"read={out.get('hwnd')!r} re-read={out.get('hwnd_after')!r}; "
+            f"title read={out.get('title')!r} "
+            f"re-read={out.get('title_after')!r}; "
+            f"the wrong-process result is not evidence (probe answer: {out!r})")
+
+    title_right = out.get("title_right")
+    if title_right is None or title_right < 0:
+        raise AssertionError(
+            "UIA helper failure for title positive control; "
+            f"observed count {title_right!r} (probe answer: {out!r})")
+    if title_right == 0:
+        raise AssertionError(
+            "no positive control for the title selector: the foreground "
+            "title may have drifted or vanished; "
+            f"read={out.get('title')!r} re-read={out.get('title_after')!r}; "
+            f"the wrong-process result is not evidence (probe answer: {out!r})")
+
     assert out.get("hwnd_wrong") == 0, (
         "find with hwnd + a wrong process_name must answer NO elements "
-        f"(the process filter must apply in the hwnd branch), got "
+        "(the process filter must apply in the hwnd branch), got "
         f"{out.get('hwnd_wrong')!r} (probe answer: {out!r})")
-    assert (out.get("hwnd_right") or 0) > 0, (
-        "find with hwnd + the real owner process name must answer "
-        f"elements, got {out.get('hwnd_right')!r} (probe answer: {out!r})")
     assert out.get("title_wrong") == 0, (
         "find with an exact window_title + a wrong process_name must "
         f"answer NO elements (the process filter must apply in the "
         f"title branch), got {out.get('title_wrong')!r}")
-    assert (out.get("title_right") or 0) > 0, (
-        "find with an exact window_title + the real owner process name "
-        f"must answer elements, got {out.get('title_right')!r}")
 
 
 def test_helper_response_serializer_depth_pinned(tmp_path):
