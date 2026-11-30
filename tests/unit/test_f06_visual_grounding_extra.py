@@ -1045,3 +1045,94 @@ def test_a_late_final_failure_is_a_timeout(monkeypatch, tmp_path):
     answer = grounding.locate(cfg, "vm-a", _TARGET)
 
     assert answer["status"] == "timeout", answer
+
+
+def test_the_disabled_arm_validates_the_region_bounds(monkeypatch,
+                                                       tmp_path):
+    """AC9: an out-of-frame region is the CALLER's mistake, disabled or not.
+
+    The round-6 implementation returned `disabled` before the region's
+    BOUNDS were checked, so an out-of-frame region came back as a
+    `disabled` answer and was copied into the audit row — an invalid region
+    reported as a backend state. The bounds are validated against the
+    observed frame before the disabled arm answers, and the shared
+    invalid-input fault is what leaves."""
+    grounding = _grounding("extra disabled out-of-frame region")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _disabled_cfg(audit=str(tmp_path / "audit.jsonl"))
+    from hyperv_mcp import errors
+
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+
+    with pytest.raises(ValueError) as caught:
+        grounding.locate(cfg, "vm-a", _TARGET, region=[100, 100, 5000, 5000])
+
+    assert errors.envelope(caught.value)["error_class"] == "invalid"
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_a_policy_refusal_reports_no_region(monkeypatch, tmp_path):
+    """AC7: a PRE-SEARCH policy refusal searched nothing, so it names no
+    region.
+
+    The region the caller bounded is evidence of WHAT was searched. A
+    refused click refuses before the search — before the capture and before
+    the backend — so there is no search to report and the row carries the
+    fault, not a region."""
+    grounding = _grounding("extra refusal carries no region")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog, policy
+
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(policy.PolicyDenied):
+        grounding.click_target(cfg, "vm-a", _TARGET, region=[100, 200, 700, 600],
+                               confirm=False)
+
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    assert click_rows[-1]["result"]["status"] == "refused", click_rows[-1]
+    assert "region" not in click_rows[-1]["result"], click_rows[-1]
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+@pytest.mark.parametrize("order", [
+    ("unavailable", "timeout"),
+    ("timeout", "unavailable"),
+])
+def test_the_timeout_precedence_reaches_the_error_class(monkeypatch,
+                                                         tmp_path, order):
+    """AC4: the class FOLLOWS the status, in either arrival order.
+
+    The round-6 implementation applied the timeout precedence to the
+    STATUS only, so a failure that arrived first kept its class: an
+    answer could say `timeout` and carry the class of the failure that
+    happened to come first, and the audit row recorded both. The class
+    now follows the status."""
+    grounding = _grounding("extra timeout precedence")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), timeout_s=5, samples=2)
+    import httpx2
+
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    specs = {"unavailable": httpx2.ConnectError("connection refused"),
+             "timeout": httpx2.TimeoutException("read timeout")}
+    calls = {"n": 0}
+
+    def ordered_failures(url, payload, headers, timeout_s):
+        spec = order[min(calls["n"], len(order) - 1)]
+        calls["n"] += 1
+        raise specs[spec]
+
+    monkeypatch.setattr(grounding, "_post_json", ordered_failures)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "timeout", answer
+    assert answer["error_class"] == "timeout", answer

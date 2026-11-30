@@ -549,6 +549,23 @@ def _region_shape(region: list[int] | None) -> tuple[int, int, int, int] | None:
     return left, top, right, bottom
 
 
+def _validate_region_bounds(box: tuple[int, int, int, int], meta: dict) -> None:
+    """The region's BOUNDS against the observed frame.
+
+    A region that does not describe a rectangle inside the captured frame
+    is the CALLER's mistake, not a backend fault: it raises the
+    repository's shared invalid-input fault, so the public envelope says
+    ``invalid`` instead of reporting a backend that was never asked. The
+    check is local — it costs no backend round trip and no egress.
+    """
+    left, top, right, bottom = box
+    width = int(meta.get("width") or 0)
+    height = int(meta.get("height") or 0)
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise ValueError(
+            "the requested region is outside the captured frame")
+
+
 def _crop(frame: Any, meta: dict, region: list[int] | None):
     """The part of the frame that may leave the host, and its offset.
 
@@ -560,12 +577,8 @@ def _crop(frame: Any, meta: dict, region: list[int] | None):
     box = _region_shape(region)
     if box is None:
         return frame, (0, 0)
+    _validate_region_bounds(box, meta)
     left, top, right, bottom = box
-    width = int(meta.get("width") or 0)
-    height = int(meta.get("height") or 0)
-    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-        raise ValueError(
-            "the requested region is outside the captured frame")
     return frame.crop((left, top, right, bottom)), (left, top)
 
 
@@ -732,6 +745,24 @@ def _worse(current: str | None, candidate: str) -> str:
     return current
 
 
+def _note_failure(failure: str | None, failure_class: str, candidate: str,
+                  candidate_class: str) -> tuple[str, str]:
+    """Record a failure and its class together.
+
+    The class FOLLOWS the status: when a timeout wins — in either arrival
+    order — the answer and the audit row say `timeout`, not the class of
+    the failure that happened to arrive first. A status and a class that
+    disagree are two readings of one fault, and the row would contradict
+    the answer it records.
+    """
+    status = _worse(failure, candidate)
+    if status == STATUS_TIMEOUT:
+        return status, "timeout"
+    if failure is None:
+        return status, candidate_class
+    return status, failure_class
+
+
 def locate(cfg: Config, vm_name: str = "", target: str = "",
            *, region: list[int] | None = None, vm_id: str = "") -> dict:
     """Locate ``target`` on the VM's console and answer a point.
@@ -742,12 +773,20 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     """
     grounder = cfg.grounder
     box: tuple[int, int, int, int] | None = None
+    identity: dict[str, Any] | None = None
     try:
         # The region's SHAPE is the caller's mistake and is checked BEFORE
         # the capture: an empty or malformed region must never be read as
         # "no region", which would send the whole frame to the backend.
         box = _region_shape(region)
         frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
+        if box is not None:
+            # The region's BOUNDS are validated against the OBSERVED frame
+            # before anything else happens - including the disabled arm,
+            # which would otherwise answer `disabled` and carry an
+            # out-of-frame region into the answer and the audit row. The
+            # check is local: no backend round trip, no egress.
+            _validate_region_bounds(box, meta)
     except GrounderError as exc:
         answer = _failure(exc.status, exc.message, exc.frame or _empty_frame(),
                           region=list(box) if box else None)
@@ -759,7 +798,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         # says ``invalid`` rather than inventing a backend status.
         answer = _failure(STATUS_INVALID,
                            "the grounding request was invalid",
-                           _empty_frame(), error_class="invalid")
+                           identity or _empty_frame(), error_class="invalid")
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
                error_class="invalid")
         raise
@@ -796,7 +835,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     for _ in range(samples):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            failure = _worse(failure, STATUS_TIMEOUT)
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_TIMEOUT, "timeout")
             break
         raw: Any = None
         failed: str | None = None
@@ -814,12 +854,12 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         # arrives after the budget expired is not evidence, and a timeout
         # outranks the fault it arrived with.
         if time.monotonic() > deadline:
-            failure = _worse(failure, STATUS_TIMEOUT)
-            failure_class = failure_class or "timeout"
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_TIMEOUT, "timeout")
             break
         if failed is not None:
-            failure = _worse(failure, failed)
-            failure_class = failure_class or failed_class
+            failure, failure_class = _note_failure(
+                failure, failure_class, failed, failed_class)
             continue
         decoded = _model_answer(raw)
         found = decoded.get("found")
@@ -831,8 +871,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             # answer with NO `found` field, or with one that is not the
             # boolean, is MALFORMED: it is not a negative result and it
             # must never become a click-eligible point.
-            failure = _worse(failure, STATUS_UNAVAILABLE)
-            failure_class = failure_class or "transport"
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_UNAVAILABLE, "transport")
             continue
         model_size = _model_size(decoded)
         if model_size is None:
@@ -840,8 +880,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             # normalized adapter does not use it, so its absence is not a
             # reason to reject an otherwise usable answer.
             if grounder.coord_format == "qwen25vl":
-                failure = _worse(failure, STATUS_UNAVAILABLE)
-                failure_class = failure_class or "transport"
+                failure, failure_class = _note_failure(
+                    failure, failure_class, STATUS_UNAVAILABLE, "transport")
                 continue
             model_size = (0, 0)
         mapped = map_point(_raw_point(decoded),
@@ -849,8 +889,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
                             model_size=model_size,
                             frame_size=crop_size)
         if mapped is None:
-            failure = _worse(failure, STATUS_UNAVAILABLE)
-            failure_class = failure_class or "transport"
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_UNAVAILABLE, "transport")
             continue
         frame_point = (mapped[0] + offset[0], mapped[1] + offset[1])
         if not _in_content(frame_point, meta):
@@ -858,8 +898,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             # nothing, so the answer has no head-space meaning. It is an
             # UNUSABLE answer, refused here rather than at the head
             # mapping, so the failure is a status and not an exception.
-            failure = _worse(failure, STATUS_UNAVAILABLE)
-            failure_class = failure_class or "transport"
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_UNAVAILABLE, "transport")
             continue
         points.append(frame_point)
     if failure is not None:
