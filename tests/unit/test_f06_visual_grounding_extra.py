@@ -1259,20 +1259,25 @@ def test_a_badly_typed_coordinate_is_malformed(monkeypatch, tmp_path, point):
     assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
 
 
-@pytest.mark.parametrize("image_size", [
-    ["960", "540"],
-    [True, True],
-    [960.9, 540.9],
+@pytest.mark.parametrize("image_size,point", [
+    (["960", "540"], [240, 135]),
+    # A divisor of 1 makes the model's own box 1x1, so the point has to be
+    # inside it for the case to reach the boolean branch it is named for.
+    ([True, True], [0, 0]),
+    ([960.9, 540.9], [240, 135]),
+    ([10 ** 400, 10 ** 400], [240, 135]),
 ])
 def test_a_badly_typed_divisor_is_malformed(monkeypatch, tmp_path,
-                                             image_size):
+                                             image_size, point):
     """AC3: the divisor is a JSON INTEGER, or the answer is malformed.
 
     The image size is the qwen25vl scale factor between the image the
     model saw and the frame. A numeric STRING or a BOOLEAN divisor was
     coerced into a number - `int("960")` is 960 and `int(True)` is 1 - and
     a non-integral float was truncated, so a badly-typed answer could
-    still become a located, and therefore click-eligible, point."""
+    still become a located, and therefore click-eligible, point. A divisor
+    beyond any real image is bounded out for the same reason: it is not a
+    size, and it overflows the scaling arithmetic."""
     grounding = _grounding("extra badly typed divisor")
     monkeypatch.setenv(_KEY_ENV, _SECRET)
     audit = tmp_path / "audit.jsonl"
@@ -1282,7 +1287,7 @@ def test_a_badly_typed_divisor_is_malformed(monkeypatch, tmp_path,
     auditlog.init(cfg)
     fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
     _install_backend(monkeypatch, grounding,
-                      [{"found": True, "point": [240, 135],
+                      [{"found": True, "point": point,
                         "image_size": image_size}])
 
     answer = grounding.locate(cfg, "vm-a", _TARGET)

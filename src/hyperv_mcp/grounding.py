@@ -105,6 +105,11 @@ TOLERANCE_PX = 12
 #: body is read, so an oversized answer never reaches memory in full.
 MAX_RESPONSE_BYTES = 64 * 1024
 
+#: The largest image dimension the adapter will believe. A real capture is
+#: far below it, and a divisor beyond it is malformed backend data - one
+#: that also overflows the scaling arithmetic.
+MAX_IMAGE_DIMENSION = 100_000
+
 #: How much of the grounding target is recorded in the audit row.
 TARGET_DETAIL_LIMIT = 256
 
@@ -263,7 +268,9 @@ def _as_integer(value: Any) -> int | None:
     non-integral float and a non-finite value are all malformed backend
     data, and accepting or truncating them would silently misplace the
     point - a 960.9 divisor truncates to 960, and a boolean divisor of
-    1 scales the point into a corner.
+    1 scales the point into a corner. The divisor is also BOUNDED: a
+    dimension beyond MAX_IMAGE_DIMENSION is not a real image, and one that
+    large overflows the scaling arithmetic instead of moving the point.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -273,7 +280,7 @@ def _as_integer(value: Any) -> int | None:
         if value != int(value):
             return None
     number = int(value)
-    if number <= 0:
+    if number <= 0 or number > MAX_IMAGE_DIMENSION:
         return None
     return number
 
