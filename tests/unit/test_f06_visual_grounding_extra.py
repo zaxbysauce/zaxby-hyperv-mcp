@@ -115,6 +115,7 @@ def test_a_failed_observation_answers_unavailable_and_is_audited_once(
     cfg = _cfg(audit=str(audit))
     from hyperv_mcp import auditlog
     from hyperv_mcp import console as cm
+
     auditlog.init(cfg)
 
     fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
@@ -176,7 +177,9 @@ def test_every_terminal_outcome_is_audited(monkeypatch, tmp_path):
     assert grounding.locate(disabled_cfg, "vm-a", _TARGET)["status"] == "disabled"
 
     # An UNCONFIRMED click is a terminal outcome too.
-    with pytest.raises(Exception):
+    from hyperv_mcp import policy
+
+    with pytest.raises(policy.PolicyDenied):
         grounding.click_target(cfg, "vm-a", _TARGET, confirm=False)
 
     rows = _audit_rows(str(audit))
@@ -389,15 +392,15 @@ def test_the_click_row_is_console_input_and_shares_the_envelope_class(
     monkeypatch.setenv(_KEY_ENV, _SECRET)
     audit = tmp_path / "audit.jsonl"
     cfg = _cfg(audit=str(audit))
-    from hyperv_mcp import auditlog
+    from hyperv_mcp import auditlog, errors
     from hyperv_mcp import console as cm
-    from hyperv_mcp import errors
     auditlog.init(cfg)
     fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
     _install_backend(monkeypatch, grounding, [_answer()])
 
     def broken_wait(cfg, vm_name="", **kw):
         raise cm.ConsoleError("the settle never returned a frame")
+
 
     monkeypatch.setattr(cm, "wait_frame_stable", broken_wait)
 
@@ -415,6 +418,9 @@ def test_the_click_row_is_console_input_and_shares_the_envelope_class(
     assert row["error_class"] == envelope["error_class"], (row, envelope)
     assert row["error_class"] == "transport", row
     assert row["result"]["clicked"] is True, row
+    # The click WAS dispatched; only the settle failed, so the row must say
+    # so rather than claim the action never happened.
+    assert len(fleet["clicks"]) == 1, fleet
 
 
 def test_a_missing_final_frame_is_an_audited_partial_failure(
@@ -494,9 +500,7 @@ def test_an_unconfirmed_click_is_the_shared_policy_fault(monkeypatch, tmp_path):
     monkeypatch.setenv(_KEY_ENV, _SECRET)
     audit = tmp_path / "audit.jsonl"
     cfg = _cfg(audit=str(audit))
-    from hyperv_mcp import auditlog
-    from hyperv_mcp import errors
-    from hyperv_mcp import policy
+    from hyperv_mcp import auditlog, errors, policy
     auditlog.init(cfg)
     fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
     _install_backend(monkeypatch, grounding, [_answer()])

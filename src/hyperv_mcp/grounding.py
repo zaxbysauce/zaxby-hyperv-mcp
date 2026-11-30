@@ -42,9 +42,8 @@ import os
 import time
 from typing import Any
 
-from . import auditlog
+from . import auditlog, policy
 from . import console as console_module
-from . import policy
 from .config import Config, GrounderConfig
 
 #: The status vocabulary. Six closed values; anything else is a bug.
