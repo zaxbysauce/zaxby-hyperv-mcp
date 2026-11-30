@@ -3020,7 +3020,7 @@ is reported, and `samples: 1` never locates anything.
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | the searched crop as an IMAGE (the region the model was shown, with the agreed point marked on it) plus `{ok, status, point, frame_point, agreement, frame, backend}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
+| `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | the searched crop as an IMAGE (the region the model was shown, with the agreed point marked on it) plus `{ok, status, point, frame_point, agreement, frame, backend, region?}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
 | `hyperv_console_click_target` | `target` (required), `confirm` (must be true — the confirm is never waived), `region?`, `vm_name`/`vm_id`, `lease_id`, `fencing_token`, `detach`, `idempotency_key` | the click rides the existing console input path with the observed frame hash; `{ok, status, click, before_hash, after_hash, stop_reason, frame}` |
 
 `status` is one of `located`, `not_found`, `disabled`, `unavailable`,
@@ -3038,8 +3038,10 @@ as `unavailable` rather than mapped by guesswork.
 
 Two faults are NOT grounding statuses and keep the server's shared classes: a
 `region` that is not a rectangle inside the captured frame is an invalid-input
-error, and a click without `confirm: true` is a policy error. `disabled`
-means exactly one thing — no `grounder` block configured.
+error, and a click without `confirm: true` (or with the `console_input`
+category disabled) is a policy error — refused before the capture, so a
+refused click never screenshots the screen and never sends a frame to the
+backend. `disabled` means exactly one thing — no `grounder` block configured.
 
 **Known limitation.** For the `qwen25vl` adapter the divisor is the image
 size the BACKEND reports in its answer (`model_size`), and the model that
