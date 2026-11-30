@@ -6,9 +6,11 @@ row and the composite click. This file closes what it deliberately does not
 assert, because a false green is still possible without it.
 
 The Phase-3 round-3 critic (R3-001..R3-010) found ten defects that the
-frozen file could not see. Each one now has a DISCRIMINATING regression here
-— a test that fails against the round-2 implementation and passes against the
-current one:
+frozen file could not see. Every CODE defect among them now has a
+DISCRIMINATING regression here — a test that fails against the round-2
+implementation and passes against the current one. R3-009 is the ONE
+exception: it is a generated-artifact repair, validated by `verify-generated`
+and `verify-checkpoint`, and it carries no pytest regression by nature.
 
   * R3-001 the DISABLED arm must carry the observed frame's canonical
     identity, hash and dimensions — not an empty frame;
@@ -26,7 +28,7 @@ current one:
   * R3-007 an invalid region and an unconfirmed click must be the SHARED
     invalid-input and policy faults, not grounding statuses;
   * R3-008 the locate must return the annotated crop;
-  * R3-010 these regressions must exist and must not over-claim.
+  * R3-010 the coverage claim must match what this file actually carries.
 
 The Phase-3 round-4 critic then found six more defects in the round-3
 implementation, and each of those has a discriminating regression here too:
@@ -43,8 +45,24 @@ implementation, and each of those has a discriminating regression here too:
     the capture — nothing may leave the host;
   * R4-005 an answer with no `found` field is MALFORMED and must never become
     a click-eligible point;
-  * R4-006 the plan's coverage claim must match what this file actually
-    carries.
+  * R4-006 a shared caller fault must not borrow a VISUAL status in its audit
+    row: `unavailable` says the backend or the capture failed, which is not
+    what happened.
+
+R4-007 (the plan's coverage claim) and R4-008 (a stale disabled-arm
+sentence) are DOCUMENTATION findings: they are closed in the plan and the
+issue summary, and they carry no code regression here.
+
+The Phase-3 round-5 critic then found two more code defects and one
+documentation defect:
+
+  * R5-001 the region the caller bounded must be reported on EVERY terminal
+    answer and carried into the audit result — it is the evidence of what was
+    searched, and a negative outcome must carry it too;
+  * R5-002 a late FINAL response that FAILED must be a timeout, not the fault
+    it arrived with: the deadline is checked whether a sample returned or
+    raised;
+  * R5-003 the plan's disposition rows and this file's prose must agree.
 
 These are ADDITIVE checks authored after the red checkpoint, in their own new
 file, so no frozen file is touched.
@@ -964,3 +982,66 @@ def test_an_answer_without_a_found_field_is_malformed(monkeypatch, tmp_path):
     assert answer["status"] == "unavailable", answer
     assert "point" not in answer, answer
     assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_the_region_is_reported_on_every_terminal_answer(monkeypatch,
+                                                           tmp_path):
+    """AC9: the region the caller bounded is EVIDENCE, on every path.
+
+    The round-5 implementation reported the region only on a located
+    answer and never copied it into the audit result, so the plan's promise
+    — the region is reported in the answer and in the structured result —
+    held only on the happy path. The region names what was searched, and
+    that is exactly the evidence a negative outcome must also carry."""
+    grounding = _grounding("extra region evidence")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    region = [100, 200, 700, 600]
+
+    _install_backend(monkeypatch, grounding, [_answer()])
+    located = grounding.locate(cfg, "vm-a", _TARGET, region=region)
+    assert located["status"] == "located", located
+    assert located["region"] == region, located
+
+    _install_backend(monkeypatch, grounding, [_answer(found=False)])
+    negative = grounding.locate(cfg, "vm-a", _TARGET, region=region)
+    assert negative["status"] == "not_found", negative
+    assert negative["region"] == region, negative
+
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert len(locate_rows) == 2, rows
+    for row in locate_rows:
+        assert row["result"]["region"] == region, row
+
+
+def test_a_late_final_failure_is_a_timeout(monkeypatch, tmp_path):
+    """AC4: the deadline outranks the fault a late response arrived with.
+
+    The round-5 implementation checked the deadline only when a sample
+    RETURNED: both exception handlers continued without checking it, so a
+    final sample that failed after the budget expired was reported as
+    `unavailable` — the timeout precedence the plan promises applies to
+    every response, not only to a successful one."""
+    grounding = _grounding("extra late final failure")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), timeout_s=1, samples=1)
+
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    import httpx2
+
+    def late_failure(url, payload, headers, timeout_s):
+        time.sleep(1.2)
+        raise httpx2.ConnectError("the connection dropped")
+
+    monkeypatch.setattr(grounding, "_post_json", late_failure)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "timeout", answer

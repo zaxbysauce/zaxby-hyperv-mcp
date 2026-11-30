@@ -660,6 +660,12 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
     agreement = answer.get("agreement")
     if agreement is not None:
         result["agreement"] = float(agreement)
+    region = answer.get("region")
+    if region is not None:
+        # The region the caller bounded is part of the structured result: it
+        # names WHAT was searched, and it is the evidence that the bound was
+        # honoured on every terminal path, not only on a located one.
+        result["region"] = [int(v) for v in region]
     if "click_ok" in answer:
         result["click_ok"] = bool(answer["click_ok"])
         result["clicked"] = bool(answer.get("clicked"))
@@ -685,10 +691,16 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
 # ---------------------------------------------------------------------------
 
 def _failure(status: str, message: str, frame: dict[str, Any],
-             error_class: str = "") -> dict:
-    return {"status": status, "ok": False,
-            "error_class": error_class or status,
-            "error": message, "frame": frame}
+             error_class: str = "", region: list[int] | None = None) -> dict:
+    answer = {"status": status, "ok": False,
+              "error_class": error_class or status,
+              "error": message, "frame": frame}
+    if region is not None:
+        # The region the caller bounded is reported on EVERY applicable
+        # terminal answer, not only on the located one: it is the evidence
+        # of what was searched, and it is what left the host.
+        answer["region"] = [int(v) for v in region]
+    return answer
 
 
 def _transport_status(exc: BaseException) -> str:
@@ -729,6 +741,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     AUDITED exactly once and carries the frame reference it is bound to.
     """
     grounder = cfg.grounder
+    box: tuple[int, int, int, int] | None = None
     try:
         # The region's SHAPE is the caller's mistake and is checked BEFORE
         # the capture: an empty or malformed region must never be read as
@@ -736,7 +749,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         box = _region_shape(region)
         frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
     except GrounderError as exc:
-        answer = _failure(exc.status, exc.message, exc.frame or _empty_frame())
+        answer = _failure(exc.status, exc.message, exc.frame or _empty_frame(),
+                          region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     except ValueError:
@@ -752,14 +766,15 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     if grounder is None:
         answer = _failure(
             STATUS_DISABLED,
-            "no grounder block is configured", identity)
+            "no grounder block is configured", identity,
+            region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     try:
         crop, offset = _crop(frame, meta, region)
     except ValueError as exc:
         answer = _failure(STATUS_INVALID, str(exc), identity,
-                           error_class="invalid")
+                           error_class="invalid", region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
                error_class="invalid")
         raise
@@ -783,22 +798,29 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         if remaining <= 0:
             failure = _worse(failure, STATUS_TIMEOUT)
             break
+        raw: Any = None
+        failed: str | None = None
+        failed_class = ""
         try:
             raw = _post_json(url, payload, headers, remaining)
         except GrounderError as exc:
-            failure = _worse(failure, exc.status)
-            failure_class = failure_class or exc.status
-            continue
+            failed = exc.status
+            failed_class = exc.status
         except Exception as exc:
-            failure = _worse(failure, _transport_status(exc))
-            failure_class = failure_class or _error_class(exc)
-            continue
-        # The deadline bounds the WHOLE exchange: a sample that arrives
-        # after it expired is not evidence, so its point is discarded.
+            failed = _transport_status(exc)
+            failed_class = _error_class(exc)
+        # The deadline bounds the WHOLE exchange, and it is checked whether
+        # the sample RETURNED or FAILED: a response (or a failure) that
+        # arrives after the budget expired is not evidence, and a timeout
+        # outranks the fault it arrived with.
         if time.monotonic() > deadline:
             failure = _worse(failure, STATUS_TIMEOUT)
             failure_class = failure_class or "timeout"
             break
+        if failed is not None:
+            failure = _worse(failure, failed)
+            failure_class = failure_class or failed_class
+            continue
         decoded = _model_answer(raw)
         found = decoded.get("found")
         if found is False:
@@ -843,7 +865,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     if failure is not None:
         answer = _failure(failure,
                           "the grounding backend did not answer usably",
-                          identity, error_class=failure_class)
+                          identity, error_class=failure_class,
+                          region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     if not points:
@@ -851,7 +874,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         message = ("the grounding backend reported no point for this target"
                    if not_found else
                    "the grounding backend's samples did not agree on a point")
-        answer = _failure(status, message, identity)
+        answer = _failure(status, message, identity,
+                          region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     point, score = consensus(points, samples)
@@ -862,14 +886,15 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         answer = _failure(
             STATUS_LOW_CONFIDENCE,
             "the grounding backend's samples did not agree on a point",
-            identity)
+            identity, region=list(box) if box else None)
         answer["agreement"] = score
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     try:
         head_point = _to_head(point, meta, head)
     except GrounderError as exc:
-        answer = _failure(exc.status, exc.message, identity)
+        answer = _failure(exc.status, exc.message, identity,
+                          region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
         return answer
     answer = {
