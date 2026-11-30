@@ -261,10 +261,13 @@ def _finite_pair(raw: Any) -> tuple[float, float] | None:
         elif "bbox" in raw:
             box = raw["bbox"]
             if isinstance(box, (list, tuple)) and len(box) == 4:
-                corners = [_as_number(item) for item in box]
-                if any(item is None for item in corners):
+                left = _as_number(box[0])
+                top = _as_number(box[1])
+                right = _as_number(box[2])
+                bottom = _as_number(box[3])
+                if (left is None or top is None or right is None
+                        or bottom is None):
                     return None
-                left, top, right, bottom = corners
                 raw = ((left + right) / 2.0, (top + bottom) / 2.0)
     if not isinstance(raw, (list, tuple)) or len(raw) != 2:
         return None
