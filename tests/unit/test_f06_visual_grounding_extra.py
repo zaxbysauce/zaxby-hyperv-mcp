@@ -1224,3 +1224,34 @@ def test_a_non_finite_model_size_is_a_malformed_answer(monkeypatch, tmp_path):
                    if r.get("tool") == "hyperv_console_locate"]
     assert len(locate_rows) == 1, rows
     assert locate_rows[0]["ok"] is False, locate_rows[0]
+
+
+@pytest.mark.parametrize("point", [
+    ["240", "135"],
+    [True, False],
+    ["240", 135],
+])
+def test_a_badly_typed_coordinate_is_malformed(monkeypatch, tmp_path, point):
+    """AC3: the point is a JSON NUMBER, or the answer is malformed.
+
+    `float("240")` is 240.0 and `float(True)` is 1.0, so a numeric STRING or
+    a boolean passed the conversion and became a located - and therefore
+    click-eligible - point. The answer grammar says the point is a number,
+    so a badly-typed answer is refused."""
+    grounding = _grounding("extra badly typed coordinate")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding,
+                      [{"found": True, "point": point,
+                        "image_size": [480, 270]}])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet

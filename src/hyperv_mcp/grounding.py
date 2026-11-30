@@ -232,6 +232,23 @@ def _read_answer(url: str, payload: dict, headers: dict,
 # coordinate adapters
 # ---------------------------------------------------------------------------
 
+def _as_number(value: Any) -> float | None:
+    """A JSON number, or None when the value is not one.
+
+    A boolean IS an int in Python (``float(True)`` is 1.0) and a numeric
+    STRING is not a number at all (``float("240")`` is 240.0). The answer
+    grammar says the point is a JSON number, so anything else is MALFORMED
+    backend data: coercing it would let a badly-typed answer become a
+    click-eligible point.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
 def _finite_pair(raw: Any) -> tuple[float, float] | None:
     """The (x, y) a raw answer carries, or None when it carries none."""
     if isinstance(raw, dict):
@@ -244,19 +261,16 @@ def _finite_pair(raw: Any) -> tuple[float, float] | None:
         elif "bbox" in raw:
             box = raw["bbox"]
             if isinstance(box, (list, tuple)) and len(box) == 4:
-                try:
-                    raw = ((float(box[0]) + float(box[2])) / 2.0,
-                           (float(box[1]) + float(box[3])) / 2.0)
-                except (TypeError, ValueError):
+                corners = [_as_number(item) for item in box]
+                if any(item is None for item in corners):
                     return None
+                left, top, right, bottom = corners
+                raw = ((left + right) / 2.0, (top + bottom) / 2.0)
     if not isinstance(raw, (list, tuple)) or len(raw) != 2:
         return None
-    try:
-        x = float(raw[0])
-        y = float(raw[1])
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(x) and math.isfinite(y)):
+    x = _as_number(raw[0])
+    y = _as_number(raw[1])
+    if x is None or y is None:
         return None
     return x, y
 

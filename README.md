@@ -3021,7 +3021,7 @@ is reported, and `samples: 1` never locates anything.
 | Tool | Parameters | Returns |
 |---|---|---|
 | `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | the searched crop as an IMAGE (the region the model was shown, with the agreed point marked on it) plus `{ok, status, point, frame_point, agreement, frame, backend, region?}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
-| `hyperv_console_click_target` | `target` (required), `confirm` (must be true — the confirm is never waived), `region?`, `vm_name`/`vm_id`, `lease_id`, `fencing_token`, `detach`, `idempotency_key` | the click rides the existing console input path with the observed frame hash; `{ok, status, click, before_hash, after_hash, stop_reason, frame}` |
+| `hyperv_console_click_target` | `target` (required), `confirm` (must be true — the confirm is never waived), `region?`, `vm_name`/`vm_id`, `lease_id`, `fencing_token`, `detach`, `idempotency_key` | the click rides the existing console input path with the observed frame hash; the POST-CLICK frame travels as an IMAGE beside `{ok, status, click, before_hash, after_hash, stop_reason, frame}` |
 
 `status` is one of `located`, `not_found`, `disabled`, `unavailable`,
 `timeout`, `low_confidence`. `not_found` is a NEGATIVE VISUAL RESULT — the
