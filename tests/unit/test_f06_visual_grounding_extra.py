@@ -281,3 +281,23 @@ def test_a_grounder_block_without_a_coordinate_format_is_refused():
         Config.from_dict({"grounder": dict(block)})
     with pytest.raises(ConfigError):
         Config.from_dict({"grounder": dict(block, coord_format="llava")})
+
+
+def test_a_normalized_answer_without_an_image_size_still_locates(
+        monkeypatch, tmp_path):
+    """AC3: the normalized adapter must not require a field it never asked for.
+
+    The request grammar for `qwen3vl` asks for a normalized point only, so
+    requiring the image size would reject every answer the backend gives and
+    the configured backend could never locate or click anything."""
+    grounding = _grounding("extra normalized without image size")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), coord_format="qwen3vl")
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding,
+                      [{"found": True, "point": [500, 500]}])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "located", answer
+    assert tuple(answer["frame_point"]) == (960, 540), answer

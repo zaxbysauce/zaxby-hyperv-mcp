@@ -446,11 +446,13 @@ def _to_head(point: tuple[int, int], meta: dict,
 # ---------------------------------------------------------------------------
 
 def _audit(cfg: Config, tool: str, vm_name: str, target: str,
-           answer: dict) -> None:
+           answer: dict, ok: bool | None = None) -> None:
     """Record the grounding target and the structured result.
 
     The target is BOUNDED, the API key and the backend body never reach the
-    row, and the row is written for EVERY terminal outcome.
+    row, and the row is written for EVERY terminal outcome. ``ok`` overrides
+    the answer's own flag - the click path passes the ACTION's outcome, so a
+    click whose dispatch or settle failed is never audited as a success.
     """
     detail = target[:TARGET_DETAIL_LIMIT]
     result = {
@@ -463,9 +465,15 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
     agreement = answer.get("agreement")
     if agreement is not None:
         result["agreement"] = float(agreement)
+    if "click_ok" in answer:
+        result["click_ok"] = bool(answer["click_ok"])
+        result["clicked"] = bool(answer.get("clicked"))
+    if answer.get("click_error_class"):
+        result["click_error_class"] = str(answer["click_error_class"])
     auditlog.log_operation(
         tool=tool, vm_name=vm_name, category="read",
-        ok=bool(answer.get("ok")), duration_ms=0,
+        ok=bool(answer.get("ok")) if ok is None else bool(ok),
+        duration_ms=0,
         error_class=str(answer.get("error_class") or ""),
         detail=detail, result=result)
 
@@ -524,8 +532,13 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
                     continue
                 model_size = _model_size(decoded)
                 if model_size is None:
-                    failure = _worse(failure, STATUS_UNAVAILABLE)
-                    continue
+                    # The image size is only the qwen25vl adapter's divisor;
+                    # the normalized adapter does not use it, so its absence is
+                    # not a reason to reject an otherwise usable answer.
+                    if grounder.coord_format == "qwen25vl":
+                        failure = _worse(failure, STATUS_UNAVAILABLE)
+                        continue
+                    model_size = (0, 0)
                 mapped = map_point(_raw_point(decoded),
                                    coord_format=grounder.coord_format,
                                    model_size=model_size,
@@ -634,38 +647,58 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer = {"status": STATUS_DISABLED, "ok": False,
                   "error_class": "confirm",
                   "error": "the grounding click requires an explicit confirm",
-                  "clicked": False, "frame": _empty_frame()}
-        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+                  "clicked": False, "click_ok": False, "click_error_class": "confirm",
+                  "frame": _empty_frame()}
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+               ok=False)
         return answer
-    located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
+    try:
+        located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
+    except Exception as exc:
+        # A locate that raised is still a CLICK attempt, and it is audited as
+        # a failed one.
+        answer = {"status": STATUS_UNAVAILABLE, "ok": False,
+                  "error_class": "console",
+                  "error": f"the click path failed: {exc}",
+                  "clicked": False, "click_ok": False,
+                  "click_error_class": "console", "frame": _empty_frame()}
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+               ok=False)
+        raise
     if not located.get("ok"):
         # The locate refused. The CLICK attempt is still audited, so the row
         # says what was asked for and why nothing was dispatched.
-        answer = dict(located, clicked=False)
-        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+        answer = dict(located, clicked=False, click_ok=False)
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+               ok=False)
         return answer
     identity = located["frame"]
     frame_point = located["frame_point"]
     width = int(identity.get("width") or 0)
     height = int(identity.get("height") or 0)
     before_hash = str(identity.get("frame_hash") or "")
+    dispatched = False
     try:
         click = console_module.click(
             cfg, vm_name, x=int(frame_point[0]), y=int(frame_point[1]),
             frame_width=width, frame_height=height, vm_id=vm_id,
             frame_hash=before_hash, commit_guard=True,
             verified_frame_hash=before_hash)
+        dispatched = True
         wait = console_module.wait_frame_stable(
             cfg, vm_name, stable_ms=SETTLE_STABLE_MS,
             timeout_s=SETTLE_TIMEOUT_S, width=width, height=height,
             baseline_hash=before_hash, vm_id=vm_id)
     except Exception as exc:
-        answer = dict(located, clicked=False, error_class="console",
+        answer = dict(located, ok=False, clicked=dispatched, click_ok=False,
+                      click_error_class="console", error_class="console",
                       error=f"the click path failed: {exc}")
-        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+               ok=False)
         raise
     answer = dict(located)
     answer["clicked"] = True
+    answer["click_ok"] = True
     answer["click"] = click
     answer["before_hash"] = before_hash
     answer["after_hash"] = str(wait.get("frame_hash") or "")
@@ -673,10 +706,17 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     answer["stable"] = bool(wait.get("stable"))
     if click.get("head_x") is not None:
         answer["head_point"] = [int(click["head_x"]), int(click["head_y"])]
-    # The settle's frame is the POST-CLICK frame the issue asks for. It is
-    # handed back under its own key so the tool layer can return it as image
-    # content instead of the pre-click observation in `frame`.
+    # The settle's frame is the POST-CLICK frame the issue asks for. The
+    # settle only carries an image on a STABLE outcome, so an unchanged or
+    # deadline settle is completed with a fresh capture; if that capture
+    # fails too, the answer says so explicitly rather than looking complete.
     final = wait.get("image")
+    if final is None:
+        try:
+            final, _final_meta, _h, _e = _observe(cfg, vm_name, vm_id)
+        except Exception as exc:
+            answer["final_frame_error"] = (
+                f"the post-click frame could not be captured: {exc}")
     if final is not None:
         answer["final_frame"] = final
     _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
