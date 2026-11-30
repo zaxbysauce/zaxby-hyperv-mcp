@@ -94,6 +94,8 @@ def log_operation(
     admission_class: object = _UNSET_AGENT,
     admission_wait_ms: object = _UNSET_AGENT,
     retry_after_ms: object = _UNSET_AGENT,
+    detail: str | None = None,
+    result: dict | None = None,
 ) -> None:
     if _config is None:
         return
@@ -158,6 +160,14 @@ def log_operation(
         # consumers keep reading duration_ms. A caller with no collector of its
         # own (the pre-body rejection writer) reports the honest zeroes.
         "timing": timing if timing is not None else timing_mod.zeroed(),
+        # Issue #46: the grounding payload. `detail` names WHAT was asked for
+        # (the bounded grounding target) and `result` carries the structured
+        # outcome (the status, the located point, the frame identity). Both
+        # are additive and optional: every other audited path leaves them
+        # None, and the API key and the backend response body never reach
+        # them.
+        "detail": None if detail is None else r(str(detail)),
+        "result": result,
     }
     _emit(json.dumps(record, ensure_ascii=False))
 
@@ -208,6 +218,10 @@ class operation:  # noqa: N801 - context manager reads like a decorator
         self.job_id = job_id
         self.relay_id = relay_id
         self.lease_ref = lease_ref
+        # Issue #46: the optional grounding payload. A caller sets these
+        # inside the `with` block; the row carries them verbatim.
+        self.detail: str | None = None
+        self.result: dict | None = None
         self.agent_id: str | None = None
         self.request_id: str = ""
         self._tool_token: object | None = None
@@ -277,5 +291,7 @@ class operation:  # noqa: N801 - context manager reads like a decorator
             relay_id=self.relay_id,
             lease_ref=self.lease_ref,
             timing=timing,
+            detail=self.detail,
+            result=self.result,
         )
         return False  # never swallow

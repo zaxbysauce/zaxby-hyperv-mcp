@@ -144,7 +144,26 @@ _OPERATIONS_DESTRUCTIVE_GATES: dict[str, Callable[[Config, dict], None]] = {
             f"run an elevated script on '{a.get('vm_name') or a.get('vm_id')}'")
         if a.get("elevated") else None
     ),
+    # Issue #46: the grounding click's coordinates are MODEL-PROPOSED, so
+    # its confirm is UNCONDITIONAL - the destructive policy's require_confirm
+    # switch must not be able to waive it, and the console_input category
+    # still has to be enabled.
+    "hyperv_console_click_target": lambda cfg, a: _require_grounding_click(
+        cfg, a),
 }
+
+
+def _require_grounding_click(cfg: Config, arguments: dict) -> None:
+    """The detached preflight gate of the grounding click (issue #46)."""
+    if arguments.get("confirm") is not True:
+        raise policy.PolicyDenied(
+            "confirm",
+            "the grounding click requires confirm=true (its coordinates are "
+            "model-proposed; the confirm is never waived)")
+    policy.require_category(
+        cfg, "console_input",
+        f"click the grounding target on "
+        f"'{arguments.get('vm_name') or arguments.get('vm_id')}' console")
 
 
 def _operations_preflight(name: str, arguments: dict, tool_obj: Any = None) -> None:
@@ -319,7 +338,7 @@ def bootstrap(
     # on for the shared controller; standalone stdio stays opt-in.
     vmlocks.set_store_provider(lambda: CFG)
     vmlocks.set_scope_resolver(
-        lambda: TOOL_SCOPES.get(vmlocks.current_tool() or "", "call")
+        lambda: _tool_scope(vmlocks.current_tool() or "") or "call"
     )
     vmlocks.set_agent_resolver(auditlog.current_agent_id)
     # issue #21: install the reusable PS Direct session pool. A no-op when the
@@ -331,7 +350,11 @@ def bootstrap(
     evidencejournal.reset_for_tests()
     evidencejournal.install(
         get_config=_cfg,
-        is_mutating=lambda name: name in TOOL_SCOPES,
+        # Issue #46: the optional grounding click is mutating too - it
+        # dispatches console input - so the journal must record it like any
+        # other console tool. The optional scope table is consulted for the
+        # same reason the lease gate consults it.
+        is_mutating=lambda name: _tool_scope(name) is not None,
         screenshot=_journal_screenshot,
     )
     auth = None
@@ -1841,6 +1864,37 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
     # ImageContent + TextContent). Input tools use the {ok,...} envelope on
     # success; every failure leaves as the shared failure envelope
     # (+ holder on busy).
+
+    def _run_grounding_tool(tool: str, vm: str, target: str,
+                            region: list[int] | None, vm_id: str,
+                            confirm: bool | None) -> Any:
+        """Dispatch one grounding tool (issue #46).
+
+        The LOCATE leg is a read: it never dispatches input. The CLICK leg
+        rides the console input path, so it is gated by the console_input
+        destructive category, and it requires an UNCONDITIONAL confirm -
+        the coordinates are model-proposed, and the destructive policy's
+        require_confirm switch must not be able to waive that.
+
+        The grounding module writes its own audit row (the bounded target
+        and the structured result), so this wrapper does not add a second
+        row for the same call.
+        """
+        from . import grounding  # late import: grounding imports console
+
+        cfg = _cfg()
+        if confirm is True:
+            policy.require_category(
+                cfg, "console_input",
+                f"click '{target}' on '{vm}' console")
+        try:
+            if confirm is None:
+                return grounding.locate(cfg, vm, target, region=region,
+                                        vm_id=vm_id)
+            return grounding.click_target(cfg, vm, target, region=region,
+                                          vm_id=vm_id, confirm=confirm)
+        except Exception as exc:
+            return errors.failure_result(errors.envelope(exc))
 
     def _run_console_tool(tool: str, vm: str, category: str, fn, *args, **kwargs) -> Any:
         op = _audit(tool, vm, category)
@@ -5597,6 +5651,87 @@ Args:
                 _cfg(), auditlog.current_agent_id() or "", after, limit
             )
 
+    # ---- optional visual grounding backend (issue #46) --------------------
+    #
+    # Registered ONLY when the operator configured a grounder block. The
+    # default tool surface is therefore UNCHANGED: the tool inventory, the
+    # tool count and every schema pin keep their current meaning, and a
+    # deployment that does not use the backend never sees these tools.
+    if cfg.grounder is not None:
+
+        @mcp.tool()
+        def hyperv_console_locate(
+            target: str, region: list[int] | None = None,
+            vm_name: str = "", vm_id: str = "",
+            detach: bool = False, idempotency_key: str = "",
+        ) -> dict:
+            """Locate a named target on the VM's console frame (issue #46).
+
+            UI Automation can only reach screens that expose elements. This
+            asks an EXTERNAL model where the target sits in a captured
+            console frame - for screens UIA cannot reach at all (firmware,
+            WinPE/MDT wizards, OOBE, the logon screen, UAC's secure
+            desktop). The model is never hosted in-process: the endpoint is
+            the operator's own OpenAI-compatible service.
+
+            The answer is a BOUNDED SUGGESTION tied to one frame: it carries
+            the frame identity it was derived from, and the status says
+            whether a point was agreed ("located"), whether the model said
+            the target is absent ("not_found" - a negative visual result),
+            or whether the backend could not answer ("unavailable",
+            "timeout", "low_confidence"). A locate NEVER dispatches input.
+
+            Args:
+                target: What to look for, in the model's own words ("the Next button")
+                region: Optional [left, top, right, bottom] in frame space;
+                        only that region is sent to the backend, and the
+                        returned point maps back through the offset
+                vm_name: VM name (must match allowed_vm_patterns)
+                vm_id: Optional VM GUID; exactly one of vm_name/vm_id must be given
+                detach: Detach: report the accepted operation and finish in background
+                idempotency_key: Optional caller-managed key for idempotent retries
+            Returns: {ok, status, point, frame_point, agreement, frame, backend}"""
+            return _run_grounding_tool(
+                "hyperv_console_locate", vm_name, target, region, vm_id,
+                confirm=None)
+
+        @mcp.tool()
+        def hyperv_console_click_target(
+            target: str, confirm: bool = False,
+            region: list[int] | None = None,
+            vm_name: str = "", vm_id: str = "",
+            lease_id: str = "", fencing_token: int = 0,
+            detach: bool = False, idempotency_key: str = "",
+        ) -> dict:
+            """Locate a named target on the console and click it (issue #46).
+
+            The composite action: capture the frame, ask the external model
+            where the target sits, and click that point through the EXISTING
+            console input path - carrying the observed frame hash so the
+            click refuses a frame that has moved on. The click is ALWAYS
+            confirmed explicitly (confirm=true), independently of the
+            destructive policy's require_confirm switch: these are model-
+            proposed coordinates, and a caller that did not ask for the click
+            must never get one.
+
+            A locate that did not agree on a point NEVER clicks.
+
+            Args:
+                target: What to click, in the model's own words
+                confirm: Must be true - the click is never implicit
+                region: Optional [left, top, right, bottom] in frame space;
+                        only that region is sent to the backend
+                vm_name: VM name (must match allowed_vm_patterns)
+                vm_id: Optional VM GUID; exactly one of vm_name/vm_id must be given
+                lease_id: Lease handle authorizing this call
+                fencing_token: The lease's fencing token, with lease_id
+                detach: Detach: report the accepted operation and finish in background
+                idempotency_key: Optional caller-managed key for idempotent retries
+            Returns: {ok, status, point, click, before_hash, after_hash, stop_reason, frame}"""
+            return _run_grounding_tool(
+                "hyperv_console_click_target", vm_name, target, region, vm_id,
+                confirm=confirm)
+
     _harden_tools(mcp)
     # Issue #86: the docstring is the source of truth for parameter
     # descriptions. mcp 2.x builds each inputSchema from the signature alone,
@@ -5665,6 +5800,27 @@ TOOL_SCOPES: dict[str, str] = {
     "hyperv_ui_act": "console",
     "hyperv_ui_helper_provision": "console",
 }
+
+# Issue #46: the scopes of the tools that exist only when the operator
+# configured the grounding backend. They are kept OUT of TOOL_SCOPES because
+# that map describes the DEFAULT tool surface, and the seam census asserts
+# every entry there names a registered tool - a grounding tool is absent
+# unless the block is configured. The scope is the same one the equivalent
+# console tool carries, and BOTH consumers of the scope map (the pre-body
+# lease gate and the vm_lock scope resolver) consult this table too, so an
+# optional tool is excluded by a console lease exactly like the console tools
+# it rides with.
+OPTIONAL_TOOL_SCOPES: dict[str, str] = {
+    "hyperv_console_click_target": "console",
+}
+
+
+def _tool_scope(name: str) -> str | None:
+    """The lease scope of a tool - default surface or optional surface."""
+    scope = TOOL_SCOPES.get(name)
+    if scope is None:
+        scope = OPTIONAL_TOOL_SCOPES.get(name)
+    return scope
 
 
 def _uia_prevalidate(tool: str, arguments: dict) -> None:
@@ -5792,7 +5948,7 @@ def _lease_gate(name: str, arguments: dict) -> tuple[dict | None, object | None]
     refusal; then the unleased path, which is a no-op whenever nobody else
     holds a lease on the VM -- the default state of a fresh deployment.
     """
-    scope = TOOL_SCOPES.get(name)
+    scope = _tool_scope(name)
     if scope is None:
         return None, None
     if name in _SELF_GATED_TOOLS:

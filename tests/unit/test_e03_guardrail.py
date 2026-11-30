@@ -38,7 +38,12 @@ def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
     input schema. RED on the pre-fix base (the schema check ran against a
     server whose detachable tools declared neither), GREEN after the fix —
     and GREEN means zero drift between the detachable set and the declared
-    parameters forever after."""
+    parameters forever after.
+
+    Issue #46 added two grounding tools to the detachable set. They are
+    registered ONLY when the operator configured the grounder block, so they
+    are checked against a CONFIGURED server: a detachable tool that is
+    absent from the default surface must still declare both parameters."""
     p = tmp_path / "e03-guardrail-config.json"
     p.write_text(json.dumps({"allowed_vm_patterns": ["test-*"], "unrestricted": True}),
                  encoding="utf-8")
@@ -46,10 +51,25 @@ def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
     mod.bootstrap({"HYPERV_MCP_CONFIG": str(p)})
     tools = {t.name: t for t in asyncio.run(mod.get_mcp().list_tools())}
 
-    assert len(operations.DETACHABLE_TOOLS) == 14
+    configured = tmp_path / "e03-guardrail-configured.json"
+    configured.write_text(json.dumps({
+        "allowed_vm_patterns": ["test-*"], "unrestricted": True,
+        "grounder": {"base_url": "http://127.0.0.1:9/v1", "model": "m",
+                     "api_key_env": "E03_KEY", "coord_format": "qwen25vl",
+                     "timeout_s": 5, "samples": 3},
+    }), encoding="utf-8")
+    mod2 = importlib.reload(server_module)
+    mod2.bootstrap({"HYPERV_MCP_CONFIG": str(configured)})
+    tools2 = {t.name: t for t in asyncio.run(mod2.get_mcp().list_tools())}
+
+    assert len(operations.DETACHABLE_TOOLS) == 16
     missing = []
     for name in sorted(operations.DETACHABLE_TOOLS):
-        props = (getattr(tools[name], "input_schema", None) or {}).get("properties", {})
+        tool = tools2.get(name) or tools.get(name)
+        assert tool is not None, (
+            f"detachable tool {name!r} is registered in neither the default "
+            "nor the configured surface")
+        props = (getattr(tool, "input_schema", None) or {}).get("properties", {})
         for param in ("detach", "idempotency_key"):
             if param not in props:
                 missing.append(f"{name}.{param}")

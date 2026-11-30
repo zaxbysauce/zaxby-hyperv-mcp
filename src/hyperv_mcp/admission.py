@@ -118,6 +118,11 @@ _ACTOR_KEYED_TOOLS = frozenset({
     "hyperv_console_scroll",
     "hyperv_console_sequence",
     "hyperv_console_unlock",
+    # Issue #46: the grounding click dispatches console input, so it is
+    # actor-keyed exactly like the console input tools it rides with - a
+    # same-VM input from another actor must not slip past the admission
+    # stage because the tool arrived through a different route.
+    "hyperv_console_click_target",
 })
 
 #: Park-tick for both admit flavors: small enough that cancellation and

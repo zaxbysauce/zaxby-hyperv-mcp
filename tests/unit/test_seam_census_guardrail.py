@@ -124,14 +124,20 @@ def test_lease_citing_tools_have_a_scope_entry(tmp_path):
     is a silent no-op. Stale scope entries (tool never registered) fail
     too."""
     mod, schemas = _bootstrapped_schemas(tmp_path)
-    scopes = mod.TOOL_SCOPES
+    # Issue #46: the grounding tools live on the OPTIONAL scope table - they
+    # are registered only when the operator configured the grounder block, so
+    # they are absent from the default surface and a static TOOL_SCOPES entry
+    # for them would read as stale. The lease gate and the vm_lock scope
+    # resolver consult BOTH tables, so the scope coverage is the same.
+    scopes = dict(mod.TOOL_SCOPES)
+    scopes.update(getattr(mod, "OPTIONAL_TOOL_SCOPES", {}) or {})
     leased = {name for name, sch in schemas.items()
               if "lease_id" in sch.get("properties", {})}
     missing = sorted(leased - set(scopes) - _LEASE_SUBJECT_TOOLS)
     assert not missing, (
         "lease-citing tools with no TOOL_SCOPES entry (the lease gate is a "
         f"silent no-op for them): {missing}")
-    stale = sorted(set(scopes) - set(schemas))
+    stale = sorted(set(mod.TOOL_SCOPES) - set(schemas))
     assert not stale, f"stale TOOL_SCOPES entries: {stale}"
 
 
