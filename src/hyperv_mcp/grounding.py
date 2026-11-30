@@ -711,13 +711,29 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     # deadline settle is completed with a fresh capture; if that capture
     # fails too, the answer says so explicitly rather than looking complete.
     final = wait.get("image")
-    if final is None:
+    if final is not None:
+        answer["final_frame"] = final
+        answer["final_frame_hash"] = answer["after_hash"]
+        answer["final_frame_source"] = "settle"
+    else:
         try:
-            final, _final_meta, _h, _e = _observe(cfg, vm_name, vm_id)
+            final, final_meta, _fh, _fe = _observe(cfg, vm_name, vm_id)
         except Exception as exc:
             answer["final_frame_error"] = (
                 f"the post-click frame could not be captured: {exc}")
-    if final is not None:
-        answer["final_frame"] = final
+        else:
+            # The fallback capture is a LATER observation than the settle, so
+            # it reports its OWN hash and canonical identity - the settle's
+            # hash stays in after_hash. A consumer can therefore always tie
+            # the returned image to the observation that produced it.
+            answer["final_frame"] = final
+            answer["final_frame_hash"] = str(final_meta.get("frame_hash") or "")
+            answer["final_frame_identity"] = {
+                "vm_id": str(final_meta.get("vm_id") or ""),
+                "vm_name": str(final_meta.get("vm_name") or ""),
+                "width": int(final_meta.get("width") or 0),
+                "height": int(final_meta.get("height") or 0),
+            }
+            answer["final_frame_source"] = "capture"
     _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
     return answer
