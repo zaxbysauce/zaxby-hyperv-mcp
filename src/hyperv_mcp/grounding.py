@@ -243,7 +243,13 @@ def _as_number(value: Any) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # A huge integer (a 400-digit coordinate) overflows the conversion
+        # to float; it is malformed backend data, not an exception that may
+        # escape the answer path.
+        return None
     if not math.isfinite(number):
         return None
     return number

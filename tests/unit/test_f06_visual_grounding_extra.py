@@ -1230,14 +1230,16 @@ def test_a_non_finite_model_size_is_a_malformed_answer(monkeypatch, tmp_path):
     ["240", "135"],
     [True, False],
     ["240", 135],
+    [10 ** 400, 135],
 ])
 def test_a_badly_typed_coordinate_is_malformed(monkeypatch, tmp_path, point):
     """AC3: the point is a JSON NUMBER, or the answer is malformed.
 
     `float("240")` is 240.0 and `float(True)` is 1.0, so a numeric STRING or
     a boolean passed the conversion and became a located - and therefore
-    click-eligible - point. The answer grammar says the point is a number,
-    so a badly-typed answer is refused."""
+    click-eligible - point. A 400-digit INTEGER overflows the conversion
+    and raised out of the answer path entirely. The answer grammar says the
+    point is a number, so a badly-typed answer is refused."""
     grounding = _grounding("extra badly typed coordinate")
     monkeypatch.setenv(_KEY_ENV, _SECRET)
     audit = tmp_path / "audit.jsonl"
