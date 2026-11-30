@@ -1156,12 +1156,12 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
         request = None
 
         def iter_bytes(self):
-            # A slow drip: each chunk arrives well inside the client's
-            # read timeout, but the whole answer takes longer than the
-            # aggregate budget.
-            for _ in range(200):
-                time.sleep(0.05)
-                yield b"x" * 8
+            # A BLOCKING read: the first chunk never arrives inside the
+            # budget, so a check that only runs BETWEEN chunks would
+            # never see it. The aggregate bound must end the call even
+            # though the transport is stuck inside one read.
+            time.sleep(30)
+            yield b"x" * 8
 
         def __enter__(self):
             return self
@@ -1191,4 +1191,6 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
     elapsed = time.monotonic() - started
 
     assert caught.value.status == "timeout", caught.value
-    assert elapsed < 5, (elapsed, caught.value)
+    # The budget is ONE second: the call must end promptly even though the
+    # transport is stuck inside a single blocking read.
+    assert elapsed < 2.5, (elapsed, caught.value)

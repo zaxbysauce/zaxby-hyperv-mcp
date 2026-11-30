@@ -39,6 +39,7 @@ import io
 import json
 import math
 import os
+import threading
 import time
 from typing import Any
 
@@ -148,17 +149,45 @@ def _error_class(exc: BaseException) -> str:
 def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict:
     """The ONE outbound seam. Every backend call goes through it.
 
-    The response body is read through a STREAM with an explicit cap, so an
-    oversized answer is refused while it is being received instead of
-    after it has been buffered in full.
+    ``timeout_s`` is the REMAINING aggregate budget, and it bounds the WHOLE
+    exchange — the response headers AND every byte of the body. A transport
+    timeout alone cannot do that: an HTTP client's read timeout bounds the
+    inactivity BETWEEN reads, so a backend that dribbles bytes, or whose read
+    blocks just before the deadline, can hold the call open for far longer
+    than the budget the caller was promised. The request therefore runs on a
+    worker thread that is JOINED against the budget: if it has not finished
+    when the budget is spent, the answer is a timeout and the worker is
+    abandoned (it is a daemon thread, so it cannot keep the process alive).
 
-    ``timeout_s`` is the REMAINING aggregate budget, and it is enforced
-    WHILE the body streams: an HTTP client's read timeout bounds the
-    inactivity BETWEEN reads, not the elapsed time, so a backend that keeps
-    dribbling bytes could otherwise hold the call open past the budget the
-    caller was promised. The deadline is therefore checked on every chunk
-    and once more after the last one.
+    The body is also read through a STREAM with an explicit cap, so an
+    oversized answer is refused while it is being received instead of after
+    it has been buffered in full.
     """
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["value"] = _read_answer(url, payload, headers, timeout_s)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True,
+                              name="grounding-backend")
+    thread.start()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        raise GrounderError(
+            STATUS_TIMEOUT,
+            "the grounding backend did not answer within the aggregate "
+            "budget")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _read_answer(url: str, payload: dict, headers: dict,
+                 timeout_s: float) -> dict:
+    """Read one backend answer, bounded by the remaining budget."""
     import httpx2
 
     started = time.monotonic()
