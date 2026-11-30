@@ -261,7 +261,9 @@ the task-spawned controller reads it from the environment.
   through the existing console input path, carrying the observed frame hash.
   `not_found` (the model said the target is absent) is a negative visual
   result and stays distinct from `unavailable`, `timeout` and
-  `low_confidence`.
+  `low_confidence`. Every answer carries the frame reference it was taken
+  against, and the locate returns the searched crop with the agreed point
+  marked on it as an image.
 - **Audit rows carry the grounding target and result (#46):** the audit record
   gains two optional fields — `detail` (the BOUNDED grounding target) and
   `result` (the status, the located point and the frame identity). The API key
@@ -3018,7 +3020,7 @@ is reported, and `samples: 1` never locates anything.
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | `{ok, status, point, frame_point, agreement, frame, backend}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
+| `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | the searched crop as an IMAGE (the region the model was shown, with the agreed point marked on it) plus `{ok, status, point, frame_point, agreement, frame, backend}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
 | `hyperv_console_click_target` | `target` (required), `confirm` (must be true — the confirm is never waived), `region?`, `vm_name`/`vm_id`, `lease_id`, `fencing_token`, `detach`, `idempotency_key` | the click rides the existing console input path with the observed frame hash; `{ok, status, click, before_hash, after_hash, stop_reason, frame}` |
 
 `status` is one of `located`, `not_found`, `disabled`, `unavailable`,
@@ -3026,6 +3028,18 @@ is reported, and `samples: 1` never locates anything.
 model answered and reported the target absent — and stays distinct from the
 failure classes. A locate never acts; only the explicitly confirmed click
 does, and a locate that did not agree on a point never clicks.
+
+Every answer carries the **frame reference** it was taken against — the
+canonical VM GUID and name, the frame hash, the captured dimensions, the boot
+epoch and the head — including the `disabled` arm: the screen really was
+photographed, and the answer names it. A frame whose head is unknown, or
+whose capture did not come back at the head's native resolution, is refused
+as `unavailable` rather than mapped by guesswork.
+
+Two faults are NOT grounding statuses and keep the server's shared classes: a
+`region` that is not a rectangle inside the captured frame is an invalid-input
+error, and a click without `confirm: true` is a policy error. `disabled`
+means exactly one thing — no `grounder` block configured.
 
 **Known limitation.** For the `qwen25vl` adapter the divisor is the image
 size the BACKEND reports in its answer (`model_size`), and the model that
