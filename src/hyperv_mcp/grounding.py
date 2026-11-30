@@ -255,6 +255,29 @@ def _as_number(value: Any) -> float | None:
     return number
 
 
+def _as_integer(value: Any) -> int | None:
+    """A JSON integer, or None when the value is not one.
+
+    The image size is the qwen25vl DIVISOR: the scale factor between the
+    image the model saw and the frame. A numeric STRING, a BOOLEAN, a
+    non-integral float and a non-finite value are all malformed backend
+    data, and accepting or truncating them would silently misplace the
+    point - a 960.9 divisor truncates to 960, and a boolean divisor of
+    1 scales the point into a corner.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value != int(value):
+            return None
+    number = int(value)
+    if number <= 0:
+        return None
+    return number
+
+
 def _finite_pair(raw: Any) -> tuple[float, float] | None:
     """The (x, y) a raw answer carries, or None when it carries none."""
     if isinstance(raw, dict):
@@ -401,7 +424,9 @@ def _raw_point(answer: dict) -> Any:
     if "x" in answer and "y" in answer:
         return (answer["x"], answer["y"])
     if "bbox" in answer:
-        return answer["bbox"]
+        # The bbox handler lives in the coordinate adapter, so the box is
+        # handed over in the shape it expects.
+        return {"bbox": answer["bbox"]}
     return None
 
 
@@ -417,13 +442,11 @@ def _model_size(answer: dict) -> tuple[int, int] | None:
     for key in ("model_size", "image_size"):
         value = answer.get(key)
         if isinstance(value, (list, tuple)) and len(value) == 2:
-            try:
-                size = (int(value[0]), int(value[1]))
-            except (TypeError, ValueError, OverflowError):
+            width = _as_integer(value[0])
+            height = _as_integer(value[1])
+            if width is None or height is None:
                 return None
-            if size[0] <= 0 or size[1] <= 0:
-                return None
-            return size
+            return (width, height)
     return None
 
 

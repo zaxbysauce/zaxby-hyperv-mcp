@@ -1257,3 +1257,36 @@ def test_a_badly_typed_coordinate_is_malformed(monkeypatch, tmp_path, point):
     assert answer["status"] == "unavailable", answer
     assert "point" not in answer, answer
     assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+@pytest.mark.parametrize("image_size", [
+    ["960", "540"],
+    [True, True],
+    [960.9, 540.9],
+])
+def test_a_badly_typed_divisor_is_malformed(monkeypatch, tmp_path,
+                                             image_size):
+    """AC3: the divisor is a JSON INTEGER, or the answer is malformed.
+
+    The image size is the qwen25vl scale factor between the image the
+    model saw and the frame. A numeric STRING or a BOOLEAN divisor was
+    coerced into a number - `int("960")` is 960 and `int(True)` is 1 - and
+    a non-integral float was truncated, so a badly-typed answer could
+    still become a located, and therefore click-eligible, point."""
+    grounding = _grounding("extra badly typed divisor")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding,
+                      [{"found": True, "point": [240, 135],
+                        "image_size": image_size}])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
