@@ -195,3 +195,89 @@ def test_the_click_is_actor_keyed_and_console_scoped():
         "actor-keyed")
     scope = server_module._tool_scope("hyperv_console_click_target")
     assert scope == "console", scope
+
+
+def test_the_request_grammar_matches_the_configured_adapter(monkeypatch, tmp_path):
+    """AC3: the instruction and the adapter must agree.
+
+    A model asked for pixels whose answer is read as normalized coordinates
+    (or the other way round) is silently MISLOCATED, and a confirmed click
+    would then act on the wrong point. The instruction is selected by the
+    same coord_format the adapter reads."""
+    grounding = _grounding("extra request grammar")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), coord_format="qwen25vl")
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    backend = _install_backend(monkeypatch, grounding, [_answer()])
+
+    grounding.locate(cfg, "vm-a", _TARGET)
+    sent = json.dumps(backend["payloads"][0]).lower()
+    assert "pixels" in sent, sent
+    assert "normalized" not in sent, sent
+
+    cfg3 = _cfg(audit=str(tmp_path / "audit.jsonl"), coord_format="qwen3vl")
+    backend3 = _install_backend(monkeypatch, grounding, [_answer()])
+    grounding.locate(cfg3, "vm-a", _TARGET)
+    sent3 = json.dumps(backend3["payloads"][0]).lower()
+    assert "normalized" in sent3, sent3
+    assert "pixels" not in sent3, sent3
+
+
+def test_an_out_of_range_normalized_point_is_refused(monkeypatch, tmp_path):
+    """AC3: an unusable answer is refused, never clamped to an edge.
+
+    A clamped edge point is a plausible-looking coordinate a confirmed click
+    could act on, so the refusal has to happen in the adapter."""
+    grounding = _grounding("extra out-of-range normalized")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), coord_format="qwen3vl")
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer(point=[-500, 500])])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_the_click_attempt_is_audited_even_when_the_locate_refuses(
+        monkeypatch, tmp_path):
+    """AC6: the CLICK's own terminal outcome is audited.
+
+    A confirmed click whose locate refused must not leave only a locate row
+    behind - the action's identity and outcome are the record that matters."""
+    grounding = _grounding("extra click audit")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer(found=False)])
+
+    refused = grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    assert refused["clicked"] is False, refused
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    assert click_rows[-1]["result"]["status"] == "not_found", click_rows[-1]
+    assert click_rows[-1]["detail"], click_rows[-1]
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_a_grounder_block_without_a_coordinate_format_is_refused():
+    """AC2: a misconfigured backend fails at LOAD time.
+
+    Without a format the tools would publish and then fail every answer as
+    'unavailable' — a failure at the point of use, not at the point of
+    configuration."""
+    from hyperv_mcp.config import Config, ConfigError
+
+    block = {"base_url": "http://127.0.0.1:9/v1", "model": "m",
+             "api_key_env": _KEY_ENV, "timeout_s": 5, "samples": 3}
+    with pytest.raises(ConfigError):
+        Config.from_dict({"grounder": dict(block)})
+    with pytest.raises(ConfigError):
+        Config.from_dict({"grounder": dict(block, coord_format="llava")})

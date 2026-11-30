@@ -1891,10 +1891,21 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             if confirm is None:
                 return grounding.locate(cfg, vm, target, region=region,
                                         vm_id=vm_id)
-            return grounding.click_target(cfg, vm, target, region=region,
-                                          vm_id=vm_id, confirm=confirm)
+            answer = grounding.click_target(cfg, vm, target, region=region,
+                                            vm_id=vm_id, confirm=confirm)
         except Exception as exc:
             return errors.failure_result(errors.envelope(exc))
+        # The composite click's POST-CLICK frame travels as image content, so
+        # the caller sees what the screen looks like after the click (the
+        # pre-click observation stays in the metadata's frame block).
+        final = answer.pop("final_frame", None)
+        if final is not None:
+            return errors.success_result([
+                Image(data=final.encoded, format=final.pil_format)
+                .to_image_content(),
+                answer,
+            ])
+        return answer
 
     def _run_console_tool(tool: str, vm: str, category: str, fn, *args, **kwargs) -> Any:
         op = _audit(tool, vm, category)

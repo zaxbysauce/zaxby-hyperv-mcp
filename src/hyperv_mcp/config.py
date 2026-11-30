@@ -1081,6 +1081,16 @@ class Config:
             )
         if not grounder.model:
             raise ConfigError("grounder.model must name the model to ask")
+        if grounder.coord_format not in _GROUNDER_COORD_FORMATS:
+            # The adapter is selected by this value and the request grammar
+            # follows it, so an absent or unknown format would publish the
+            # tools and then fail every answer as "unavailable". It is
+            # refused at load time instead.
+            raise ConfigError(
+                "grounder.coord_format must be one of "
+                f"{sorted(_GROUNDER_COORD_FORMATS)} — got "
+                f"{grounder.coord_format!r}"
+            )
         object.__setattr__(self, "grounder", grounder)
 
     def _set_admission(self, value: Any) -> None:

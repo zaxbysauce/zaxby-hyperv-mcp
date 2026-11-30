@@ -151,8 +151,10 @@ def map_point(raw: Any, *, coord_format: str, model_size: tuple[int, int],
     ``qwen3vl``: the point is normalized to 0..1000 and the image size is
     irrelevant.
 
-    A point outside the model's own image is refused: it cannot describe
-    anything in the frame.
+    A point outside the model's own space is REFUSED, in BOTH formats: it
+    cannot describe anything in the frame, and clamping it would turn an
+    unusable answer into a plausible-looking edge point that a confirmed
+    click could then act on.
     """
     pair = _finite_pair(raw)
     if pair is None:
@@ -171,6 +173,10 @@ def map_point(raw: Any, *, coord_format: str, model_size: tuple[int, int],
         x = pair[0] * frame_w / model_w
         y = pair[1] * frame_h / model_h
     else:
+        # A normalized coordinate outside 0..1000 is not a point in the image
+        # at all - it is refused, never clamped to an edge.
+        if not (0 <= pair[0] <= NORMALIZED_SPAN and 0 <= pair[1] <= NORMALIZED_SPAN):
+            return None
         x = pair[0] * frame_w / NORMALIZED_SPAN
         y = pair[1] * frame_h / NORMALIZED_SPAN
     return (max(0, min(int(round(x)), frame_w - 1)),
@@ -268,21 +274,42 @@ def _model_size(answer: dict) -> tuple[int, int] | None:
     return None
 
 
+def _request_instruction(coord_format: str) -> str:
+    """The instruction that matches the CONFIGURED adapter.
+
+    The instruction and the adapter must agree: a model asked for pixels
+    whose answer is read as normalized coordinates (or the other way round)
+    would be silently mislocated, and a confirmed click would then act on the
+    wrong point. The grammar is therefore selected by the SAME
+    ``coord_format`` the adapter reads.
+    """
+    if coord_format == "qwen25vl":
+        return (
+            "Point at the target in this image. Answer with JSON: "
+            '{"found": true, "point": [x, y], "model_size": [w, h]} where x and '
+            "y are PIXELS in the image you were given and model_size is the "
+            'size of that image, or {"found": false} if it is not there.'
+        )
+    return (
+        "Point at the target in this image. Answer with JSON: "
+        '{"found": true, "point": [x, y]} where x and y are NORMALIZED to '
+        "0..1000 (0 is the left edge, 1000 the right edge), or "
+        '{"found": false} if it is not there.'
+    )
+
+
 def _endpoint(grounder: GrounderConfig, target: str, image_b64: str
               ) -> tuple[str, dict, dict]:
     """The request URL, payload and headers for one sample."""
     url = grounder.base_url.rstrip("/") + "/chat/completions"
+    instruction = _request_instruction(grounder.coord_format)
     payload = {
         "model": grounder.model,
         "messages": [{
             "role": "user",
             "content": [
                 {"type": "text",
-                 "text": (
-                     f"Point at the '{target}' in this image. Answer with JSON: "
-                     '{"found": true, "point": [x, y], "model_size": [w, h]} '
-                     'where x and y are pixels in the image you were given, or '
-                     '{"found": false} if it is not there.')},
+                 "text": f"{instruction} The target is: {target}."},
                 {"type": "image_url",
                  "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
             ],
@@ -598,31 +625,45 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     the console layer performs the only conversion inside its input lock and
     can refuse a frame that has moved on. A locate that did not agree on a
     point NEVER clicks.
+
+    EVERY exit is audited as a CLICK attempt - the refusal, the locate
+    failure and the completed click alike - so the action's identity and
+    outcome are never lost behind the locate's own row.
     """
     if confirm is not True:
         answer = {"status": STATUS_DISABLED, "ok": False,
                   "error_class": "confirm",
                   "error": "the grounding click requires an explicit confirm",
-                  "frame": _empty_frame()}
+                  "clicked": False, "frame": _empty_frame()}
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
         return answer
     located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
     if not located.get("ok"):
-        return dict(located, clicked=False)
+        # The locate refused. The CLICK attempt is still audited, so the row
+        # says what was asked for and why nothing was dispatched.
+        answer = dict(located, clicked=False)
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+        return answer
     identity = located["frame"]
     frame_point = located["frame_point"]
     width = int(identity.get("width") or 0)
     height = int(identity.get("height") or 0)
     before_hash = str(identity.get("frame_hash") or "")
-    click = console_module.click(
-        cfg, vm_name, x=int(frame_point[0]), y=int(frame_point[1]),
-        frame_width=width, frame_height=height, vm_id=vm_id,
-        frame_hash=before_hash, commit_guard=True,
-        verified_frame_hash=before_hash)
-    wait = console_module.wait_frame_stable(
-        cfg, vm_name, stable_ms=SETTLE_STABLE_MS,
-        timeout_s=SETTLE_TIMEOUT_S, width=width, height=height,
-        baseline_hash=before_hash, vm_id=vm_id)
+    try:
+        click = console_module.click(
+            cfg, vm_name, x=int(frame_point[0]), y=int(frame_point[1]),
+            frame_width=width, frame_height=height, vm_id=vm_id,
+            frame_hash=before_hash, commit_guard=True,
+            verified_frame_hash=before_hash)
+        wait = console_module.wait_frame_stable(
+            cfg, vm_name, stable_ms=SETTLE_STABLE_MS,
+            timeout_s=SETTLE_TIMEOUT_S, width=width, height=height,
+            baseline_hash=before_hash, vm_id=vm_id)
+    except Exception as exc:
+        answer = dict(located, clicked=False, error_class="console",
+                      error=f"the click path failed: {exc}")
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+        raise
     answer = dict(located)
     answer["clicked"] = True
     answer["click"] = click
@@ -632,5 +673,11 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     answer["stable"] = bool(wait.get("stable"))
     if click.get("head_x") is not None:
         answer["head_point"] = [int(click["head_x"]), int(click["head_y"])]
+    # The settle's frame is the POST-CLICK frame the issue asks for. It is
+    # handed back under its own key so the tool layer can return it as image
+    # content instead of the pre-click observation in `frame`.
+    final = wait.get("image")
+    if final is not None:
+        answer["final_frame"] = final
     _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
     return answer
