@@ -68,6 +68,25 @@ STATUSES = (
 #: never reaches a caller (the refusal is raised as a ``PolicyDenied``).
 STATUS_REFUSED = "refused"
 
+#: The row-level marker for an INVALID caller argument. Like
+#: :data:`STATUS_REFUSED` it names a fault, not a visual answer — the six
+#: grounding statuses describe what the backend and the capture did.
+STATUS_INVALID = "invalid"
+
+
+def _fault_status(error_class: str) -> str:
+    """The row marker for a fault that is not a visual answer.
+
+    A shared caller fault (an invalid region, a refused click) is never
+    reported as a grounding status: `unavailable` says the backend or the
+    capture failed, which is not what happened.
+    """
+    if error_class == "policy":
+        return STATUS_REFUSED
+    if error_class == "invalid":
+        return STATUS_INVALID
+    return STATUS_UNAVAILABLE
+
 #: The coordinate adapters. "qwen25vl" reports absolute pixels in the
 #: model's own resized image; "qwen3vl" reports coordinates normalized to
 #: 0..1000.
@@ -138,7 +157,11 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     with httpx2.Client(timeout=timeout_s) as client:
         with client.stream("POST", url, json=payload,
                            headers=headers) as response:
-            if response.status_code >= 400:
+            # Every non-2xx status is refused, not only the 4xx and 5xx
+            # ones: a 3xx carries no answer, and decoding its body could
+            # turn a redirect's error object into a "the target is
+            # absent" answer.
+            if not 200 <= response.status_code < 300:
                 raise httpx2.HTTPStatusError(
                     f"the grounding backend refused the request "
                     f"({response.status_code})",
@@ -497,7 +520,33 @@ def _observe(cfg: Config, vm_name: str, vm_id: str):
         "head_resolution": {"horizontal": capture_head[0],
                             "vertical": capture_head[1]},
     }
+    # The content rectangle decides where the visible pixels are, so a
+    # MALFORMED one is refused here - before the frame can leave the host -
+    # instead of being parsed optimistically at each use.
+    _content_rect(meta)
     return frame, meta, identity, capture_head
+
+
+def _region_shape(region: list[int] | None) -> tuple[int, int, int, int] | None:
+    """The caller's region, validated as a rectangle.
+
+    ``None`` means "no region". Anything else must be FOUR integers: an
+    EMPTY list is not "no region" — it is a region that describes nothing,
+    and treating it as "no region" would send the WHOLE frame to the
+    backend, which is exactly the bound the caller narrowed.
+    """
+    if region is None:
+        return None
+    if not isinstance(region, (list, tuple)) or len(region) != 4:
+        raise ValueError(
+            "the requested region must be [left, top, right, bottom]")
+    try:
+        left, top, right, bottom = (int(v) for v in region)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "the requested region must be [left, top, right, bottom]"
+        ) from None
+    return left, top, right, bottom
 
 
 def _crop(frame: Any, meta: dict, region: list[int] | None):
@@ -508,15 +557,55 @@ def _crop(frame: Any, meta: dict, region: list[int] | None):
     repository's shared invalid-input fault, so the public envelope says
     ``invalid`` instead of reporting a backend that was never asked.
     """
-    if not region:
+    box = _region_shape(region)
+    if box is None:
         return frame, (0, 0)
-    left, top, right, bottom = (int(v) for v in region)
+    left, top, right, bottom = box
     width = int(meta.get("width") or 0)
     height = int(meta.get("height") or 0)
     if not (0 <= left < right <= width and 0 <= top < bottom <= height):
         raise ValueError(
             "the requested region is outside the captured frame")
     return frame.crop((left, top, right, bottom)), (left, top)
+
+
+def _content_rect(meta: dict) -> tuple[int, int, int, int] | None:
+    """The capture's content rectangle, validated.
+
+    A MALFORMED rectangle means the capture's metadata cannot be trusted
+    for the frame-to-head mapping, so it is refused at the observation
+    seam rather than parsed optimistically at each use.
+    """
+    rect = meta.get("content_rect")
+    if rect is None:
+        return None
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the capture reported a malformed content rectangle")
+    try:
+        left, top, right, bottom = (int(v) for v in rect)
+    except (TypeError, ValueError):
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the capture reported a malformed content rectangle") from None
+    return left, top, right, bottom
+
+
+def _in_content(point: tuple[int, int], meta: dict) -> bool:
+    """Whether a frame-space point is on the CAPTURED CONTENT.
+
+    A capture whose content rectangle is smaller than the frame (a letterbox
+    band) has pixels that show nothing. A point in that band has no
+    head-space meaning — the console layer refuses it — so the backend's
+    answer is unusable rather than a point.
+    """
+    rect = _content_rect(meta)
+    if rect is None:
+        return True
+    left, top, right, bottom = rect
+    x, y = int(point[0]), int(point[1])
+    return left <= x < right and top <= y < bottom
 
 
 def _to_head(point: tuple[int, int], meta: dict,
@@ -531,10 +620,17 @@ def _to_head(point: tuple[int, int], meta: dict,
         raise GrounderError(
             STATUS_UNAVAILABLE,
             "the frame-to-head mapping has no head to map into")
-    return console_module._scale_to_head(
-        point[0], point[1], int(meta.get("width") or 0),
-        int(meta.get("height") or 0), head,
-        content_rect=meta.get("content_rect"))
+    try:
+        return console_module._scale_to_head(
+            point[0], point[1], int(meta.get("width") or 0),
+            int(meta.get("height") or 0), head,
+            content_rect=_content_rect(meta))
+    except (console_module.ConsoleError, ValueError) as exc:
+        # The console layer refuses a point that lands in a letterbox band
+        # (it has no head-space meaning) and a malformed rectangle. Both
+        # are unusable answers, not exceptions that escape the grounding
+        # call with no audit row.
+        raise GrounderError(STATUS_UNAVAILABLE, str(exc)) from None
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +730,10 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     """
     grounder = cfg.grounder
     try:
+        # The region's SHAPE is the caller's mistake and is checked BEFORE
+        # the capture: an empty or malformed region must never be read as
+        # "no region", which would send the whole frame to the backend.
+        box = _region_shape(region)
         frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
     except GrounderError as exc:
         answer = _failure(exc.status, exc.message, exc.frame or _empty_frame())
@@ -643,8 +743,9 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         # An invalid caller argument is the repository's shared invalid-input
         # fault: it is audited here and re-raised so the public envelope
         # says ``invalid`` rather than inventing a backend status.
-        answer = _failure(STATUS_UNAVAILABLE, "the grounding request was invalid",
-                           identity, error_class="invalid")
+        answer = _failure(STATUS_INVALID,
+                           "the grounding request was invalid",
+                           _empty_frame(), error_class="invalid")
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
                error_class="invalid")
         raise
@@ -657,7 +758,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     try:
         crop, offset = _crop(frame, meta, region)
     except ValueError as exc:
-        answer = _failure(STATUS_UNAVAILABLE, str(exc), identity,
+        answer = _failure(STATUS_INVALID, str(exc), identity,
                            error_class="invalid")
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
                error_class="invalid")
@@ -665,9 +766,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     # The model's point describes the CROP it was shown, so the adapter
     # maps into the crop's own space and the crop offset carries the
     # point back into the full frame.
-    if region:
-        crop_size = (int(region[2]) - int(region[0]),
-                     int(region[3]) - int(region[1]))
+    if box is not None:
+        crop_size = (box[2] - box[0], box[3] - box[1])
     else:
         crop_size = (int(meta.get("width") or 0), int(meta.get("height") or 0))
     image_b64 = base64.b64encode(_png_bytes(crop)).decode("ascii")
@@ -700,8 +800,17 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             failure_class = failure_class or "timeout"
             break
         decoded = _model_answer(raw)
-        if decoded.get("found") is False:
+        found = decoded.get("found")
+        if found is False:
             not_found = True
+            continue
+        if found is not True:
+            # The answer grammar is `{"found": true, "point": [...]}`. An
+            # answer with NO `found` field, or with one that is not the
+            # boolean, is MALFORMED: it is not a negative result and it
+            # must never become a click-eligible point.
+            failure = _worse(failure, STATUS_UNAVAILABLE)
+            failure_class = failure_class or "transport"
             continue
         model_size = _model_size(decoded)
         if model_size is None:
@@ -721,7 +830,16 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             failure = _worse(failure, STATUS_UNAVAILABLE)
             failure_class = failure_class or "transport"
             continue
-        points.append((mapped[0] + offset[0], mapped[1] + offset[1]))
+        frame_point = (mapped[0] + offset[0], mapped[1] + offset[1])
+        if not _in_content(frame_point, meta):
+            # The point lands in a letterbox band: those pixels show
+            # nothing, so the answer has no head-space meaning. It is an
+            # UNUSABLE answer, refused here rather than at the head
+            # mapping, so the failure is a status and not an exception.
+            failure = _worse(failure, STATUS_UNAVAILABLE)
+            failure_class = failure_class or "transport"
+            continue
+        points.append(frame_point)
     if failure is not None:
         answer = _failure(failure,
                           "the grounding backend did not answer usably",
@@ -765,8 +883,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         "backend": {"model": grounder.model,
                     "coord_format": grounder.coord_format},
     }
-    if region:
-        answer["region"] = [int(v) for v in region]
+    if box is not None:
+        answer["region"] = [int(v) for v in box]
     # The annotated crop is what the CALLER gets: the region the model
     # searched, with the agreed point marked on it.
     answer["annotated_crop"] = _annotated_crop(
@@ -808,19 +926,40 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
                ok=False, category="console_input", error_class="policy")
         raise exc
     try:
+        # The console_input category is checked HERE, before the capture and
+        # before the frame can leave the host for the external backend: a
+        # click the operator has not enabled must not cost a screen
+        # capture, a backend round trip or an audit row that reads like an
+        # attempt. The console layer enforces the same category on the
+        # dispatch itself; this is the fail-fast in front of it.
+        policy.require_category(
+            cfg, "console_input",
+            f"click the grounding target on '{vm_name}' console")
+    except policy.PolicyDenied as exc:
+        answer = _failure(STATUS_REFUSED, str(exc), _empty_frame(),
+                          error_class="policy")
+        answer["clicked"] = False
+        answer["click_ok"] = False
+        answer["click_error_class"] = "policy"
+        _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+               ok=False, category="console_input", error_class="policy")
+        raise
+    try:
         located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
     except Exception as exc:
         # The locate audited its own terminal path; the CLICK attempt is a
-        # separate action and gets its own row.
-        answer = _failure(STATUS_UNAVAILABLE,
+        # separate action and gets its own row. Its marker follows the
+        # shared class: an invalid region is `invalid`, not a grounding
+        # status.
+        error_class = _error_class(exc)
+        answer = _failure(_fault_status(error_class),
                           f"the click path failed: {exc}",
-                          _empty_frame(), error_class=_error_class(exc))
+                          _empty_frame(), error_class=error_class)
         answer["clicked"] = False
         answer["click_ok"] = False
-        answer["click_error_class"] = _error_class(exc)
+        answer["click_error_class"] = error_class
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input",
-               error_class=_error_class(exc))
+               ok=False, category="console_input", error_class=error_class)
         raise
     if not located.get("ok"):
         # The locate refused. The CLICK attempt is still audited, so the row

@@ -28,6 +28,24 @@ current one:
   * R3-008 the locate must return the annotated crop;
   * R3-010 these regressions must exist and must not over-claim.
 
+The Phase-3 round-4 critic then found six more defects in the round-3
+implementation, and each of those has a discriminating regression here too:
+
+  * R4-001 a point that lands in a LETTERBOX BAND must be refused as an
+    unusable answer, not raise the console layer's ConsoleError out of the
+    locate with no audit row;
+  * R4-002 an EMPTY region is not "no region": it must be refused as invalid
+    input rather than silently sending the whole frame to the backend;
+  * R4-003 a non-2xx response (a 3xx redirect included) must be refused, not
+    decoded into an answer;
+  * R4-004 a click whose console_input category is DISABLED must be the
+    shared policy fault, audited as a grounding refusal, and refused BEFORE
+    the capture — nothing may leave the host;
+  * R4-005 an answer with no `found` field is MALFORMED and must never become
+    a click-eligible point;
+  * R4-006 the plan's coverage claim must match what this file actually
+    carries.
+
 These are ADDITIVE checks authored after the red checkpoint, in their own new
 file, so no frozen file is touched.
 """
@@ -478,8 +496,10 @@ def test_an_invalid_region_is_the_shared_invalid_fault(monkeypatch, tmp_path):
     received."""
     grounding = _grounding("extra invalid region")
     monkeypatch.setenv(_KEY_ENV, _SECRET)
-    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
-    from hyperv_mcp import errors
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog, errors
+    auditlog.init(cfg)
     _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
     _install_backend(monkeypatch, grounding, [_answer()])
 
@@ -488,6 +508,43 @@ def test_an_invalid_region_is_the_shared_invalid_fault(monkeypatch, tmp_path):
 
     envelope = errors.envelope(caught.value)
     assert envelope["error_class"] == "invalid", envelope
+    # The ROW must not borrow a grounding status either: `unavailable` says
+    # the backend or the capture failed, which is not what happened.
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    assert locate_rows[-1]["error_class"] == "invalid", locate_rows[-1]
+    assert locate_rows[-1]["result"]["status"] == "invalid", locate_rows[-1]
+
+
+def test_an_invalid_region_on_the_click_is_the_shared_invalid_fault(
+        monkeypatch, tmp_path):
+    """AC7/AC9: the click's own row names the shared fault too.
+
+    The composite click audits its own attempt, so a caller fault that
+    reaches it must not be recorded as a grounding status in that row
+    either."""
+    grounding = _grounding("extra invalid region on the click")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(ValueError):
+        grounding.click_target(cfg, "vm-a", _TARGET,
+                               region=[100, 100, 5000, 5000], confirm=True)
+
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    assert click_rows[-1]["error_class"] == "invalid", click_rows[-1]
+    assert click_rows[-1]["result"]["status"] == "invalid", click_rows[-1]
+    assert click_rows[-1]["category"] == "console_input", click_rows[-1]
 
 
 def test_an_unconfirmed_click_is_the_shared_policy_fault(monkeypatch, tmp_path):
@@ -716,3 +773,194 @@ def test_a_normalized_answer_without_an_image_size_still_locates(
 
     assert answer["status"] == "located", answer
     assert tuple(answer["frame_point"]) == (960, 540), answer
+
+
+# ---------------------------------------------------------------------------
+# R4-001..R4-005 — the round-4 critic's findings
+# ---------------------------------------------------------------------------
+
+def test_a_letterbox_band_point_is_refused_as_an_unusable_answer(
+        monkeypatch, tmp_path):
+    """AC4: a point on pixels that show nothing is not a point.
+
+    The round-3 implementation mapped the agreed point into head space
+    without checking the capture's content rectangle, so a point in a
+    letterbox band made the console layer RAISE — out of the locate, with
+    no audit row and no status. The band is refused as an unusable answer,
+    so the call ends as a status with a row."""
+    grounding = _grounding("extra letterbox band")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    # A 1920x1080 frame whose VISIBLE content is only 1920x1000: the last
+    # eighty rows are a letterbox band that shows nothing.
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]},
+                   rect=[0, 0, 1920, 1000])
+    # The model points at (960, 1040) — inside the frame, inside the band.
+    _install_backend(monkeypatch, grounding,
+                      [_answer(point=[240, 260])])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert len(locate_rows) == 1, rows
+    assert locate_rows[0]["ok"] is False, locate_rows[0]
+
+
+def test_an_empty_region_is_refused_and_sends_nothing(monkeypatch, tmp_path):
+    """AC9: an empty region is not "no region".
+
+    The round-3 implementation read an empty region as "no region", so a
+    caller that narrowed the frame got the WHOLE frame sent to the
+    backend — the bound the caller set, silently dropped. An empty region
+    describes nothing, so it is the caller's mistake: the shared
+    invalid-input fault."""
+    grounding = _grounding("extra empty region")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    from hyperv_mcp import errors
+
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    backend = _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(ValueError) as caught:
+        grounding.locate(cfg, "vm-a", _TARGET, region=[])
+
+    assert errors.envelope(caught.value)["error_class"] == "invalid"
+    assert backend["calls"] == 0, (
+        "nothing may be sent to the backend for an invalid region")
+
+
+def test_a_non_2xx_response_is_refused_and_not_decoded(monkeypatch):
+    """AC4: only a 2xx response carries an answer.
+
+    The round-3 implementation refused only the 4xx and 5xx statuses, so a
+    3xx redirect's body was decoded like an answer — and a redirect that
+    carried `{"found": false}` would have been reported as "the target is
+    absent", a NEGATIVE VISUAL RESULT the backend never made."""
+    import httpx2
+
+    grounding = _grounding("extra non-2xx")
+
+    class _Response:
+        def __init__(self, status, body):
+            self.status_code = status
+            self.request = None
+            self._body = body
+
+        def iter_bytes(self):
+            yield self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, status, body):
+            self._status = status
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response(self._status, self._body)
+
+    monkeypatch.setattr(
+        httpx2, "Client",
+        lambda *a, **k: _Client(302, b'{"found": false}'))
+
+    with pytest.raises(httpx2.HTTPStatusError):
+        grounding._post_json("http://127.0.0.1:9/v1/chat/completions", {},
+                             {}, 5)
+
+
+def test_a_disabled_console_category_refuses_before_the_capture(
+        monkeypatch, tmp_path):
+    """AC5: a click the operator has not enabled never costs a capture.
+
+    The round-3 implementation gated the console_input category in the
+    SERVER wrapper, outside the wrapper's own try: the denial escaped as a
+    raw exception, and the only audit row it produced carried no category,
+    no target and no structured result. The gate belongs to the grounding
+    module: it refuses before the capture, writes a grounding row, and
+    leaves as the shared policy fault."""
+    grounding = _grounding("extra disabled category")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    from hyperv_mcp import auditlog, errors, policy
+    from hyperv_mcp import console as cm
+    from hyperv_mcp.config import Config
+
+    # A config with the grounder block but WITHOUT the console_input
+    # category: the click is not enabled.
+    data = {"allowed_vm_patterns": ["*"],
+            "grounder": {"base_url": "http://127.0.0.1:9/v1",
+                         "model": "f06-fixture-model",
+                         "api_key_env": _KEY_ENV,
+                         "coord_format": "qwen25vl",
+                         "timeout_s": 5, "samples": 3},
+            "audit_log_path": str(audit)}
+    cfg = Config.from_dict(data)
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    backend = _install_backend(monkeypatch, grounding, [_answer()])
+    captures = {"n": 0}
+    real_shot = cm.screenshot
+
+    def counting_shot(*args, **kwargs):
+        captures["n"] += 1
+        return real_shot(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "screenshot", counting_shot)
+
+    with pytest.raises(policy.PolicyDenied) as caught:
+        grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    assert errors.envelope(caught.value)["error_class"] == "policy"
+    assert captures["n"] == 0, "a refused click must not capture the screen"
+    assert backend["calls"] == 0, "a refused click must not egress the frame"
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    row = click_rows[-1]
+    assert row["category"] == "console_input", row
+    assert row["ok"] is False, row
+    assert row["error_class"] == "policy", row
+    assert row["detail"] == _TARGET, row
+    assert row["result"]["status"] == "refused", row
+
+
+def test_an_answer_without_a_found_field_is_malformed(monkeypatch, tmp_path):
+    """AC3: the answer grammar requires `found`.
+
+    The round-3 implementation excluded only an explicit `found: false`, so
+    an answer that carried a point and NO `found` field was accepted as a
+    located point — and a click would have acted on a point the backend
+    never claimed. A malformed answer is `unavailable`."""
+    grounding = _grounding("extra answer without found")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding,
+                      [{"point": [240, 135], "image_size": [480, 270]}])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet

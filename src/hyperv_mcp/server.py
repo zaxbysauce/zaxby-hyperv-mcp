@@ -1871,10 +1871,12 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         """Dispatch one grounding tool (issue #46).
 
         The LOCATE leg is a read: it never dispatches input. The CLICK leg
-        rides the console input path, so it is gated by the console_input
-        destructive category, and it requires an UNCONDITIONAL confirm -
+        rides the console input path, so the MODULE gates it on the
+        console_input destructive category and on an UNCONDITIONAL confirm -
         the coordinates are model-proposed, and the destructive policy's
-        require_confirm switch must not be able to waive that.
+        require_confirm switch must not be able to waive that. The module
+        gates them before the capture, so a click the operator has not
+        enabled never costs a frame, a backend round trip or an egress.
 
         The grounding module writes its own audit row (the bounded target
         and the structured result), so this wrapper does not add a second
@@ -1883,10 +1885,6 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         from . import grounding  # late import: grounding imports console
 
         cfg = _cfg()
-        if confirm is True:
-            policy.require_category(
-                cfg, "console_input",
-                f"click '{target}' on '{vm}' console")
         try:
             if confirm is None:
                 answer = grounding.locate(cfg, vm, target, region=region,
@@ -1895,9 +1893,10 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
                 answer = grounding.click_target(cfg, vm, target, region=region,
                                                 vm_id=vm_id, confirm=confirm)
         except Exception as exc:
-            # An invalid region or a missing confirmation is the
-            # repository's SHARED fault: it leaves as a failure envelope
-            # carrying the shared error class, never as a grounding status.
+            # An invalid region, a missing confirmation and a disabled
+            # console_input category are the repository's SHARED faults:
+            # they leave as a failure envelope carrying the shared error
+            # class, never as a grounding status.
             return errors.failure_result(errors.envelope(exc))
         # The composite click's POST-CLICK frame travels as image content, so
         # the caller sees what the screen looks like after the click (the
