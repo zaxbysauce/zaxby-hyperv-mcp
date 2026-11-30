@@ -517,6 +517,10 @@ def test_an_unconfirmed_click_is_the_shared_policy_fault(monkeypatch, tmp_path):
     assert click_rows, rows
     assert click_rows[-1]["error_class"] == "policy", click_rows[-1]
     assert click_rows[-1]["ok"] is False, click_rows[-1]
+    # The row must not borrow `disabled` — that status means "no grounder
+    # block", and a refusal is a fault, not a visual answer.
+    assert click_rows[-1]["result"]["status"] != "disabled", click_rows[-1]
+    assert click_rows[-1]["result"]["status"] == "refused", click_rows[-1]
 
 
 # ---------------------------------------------------------------------------

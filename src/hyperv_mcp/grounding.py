@@ -63,6 +63,11 @@ STATUSES = (
     STATUS_LOW_CONFIDENCE,
 )
 
+#: The row-level marker for a CLICK the policy refused. It is NOT one of the
+#: six grounding statuses: it names a fault, not a visual answer, and it
+#: never reaches a caller (the refusal is raised as a ``PolicyDenied``).
+STATUS_REFUSED = "refused"
+
 #: The coordinate adapters. "qwen25vl" reports absolute pixels in the
 #: model's own resized image; "qwen3vl" reports coordinates normalized to
 #: 0..1000.
@@ -790,7 +795,10 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
             "console_input",
             "the grounding click requires an explicit confirm: its "
             "coordinates are model-proposed")
-        answer = _failure(STATUS_DISABLED,
+        # The six grounding statuses describe a VISUAL ANSWER. A refused
+        # click never produced one, so the row says `refused` — `disabled`
+        # means one thing only: no grounder block is configured.
+        answer = _failure(STATUS_REFUSED,
                           "the grounding click requires an explicit confirm",
                           _empty_frame(), error_class="policy")
         answer["clicked"] = False
