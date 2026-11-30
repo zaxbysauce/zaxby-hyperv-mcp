@@ -3,23 +3,30 @@
 The frozen file `tests/unit/test_f06_visual_grounding.py` pins the contract:
 the six statuses, the adapters, the consensus, the frame identity, the audit
 row and the composite click. This file closes what it deliberately does not
-assert, because the Phase-3 plan critic showed a false green is still
-possible without it:
+assert, because a false green is still possible without it.
 
-  * EVERY terminal status must carry the immutable frame identity and must
-    attempt no input (the frozen file asserts the frame only for the
-    unavailable arm, and only that `frame` is a dict for the disabled arm);
-  * EVERY terminal outcome must write an audit row - the frozen file audits
-    only `located` and `not_found`, so the timeout, the unavailable, the
-    low-confidence, the click completion and the UNCONFIRMED refusal could
-    all go unaudited and stay green;
-  * the aggregate deadline must actually bound the samples: a delayed
-    backend must not be able to hold the call past the budget, and no later
-    sample may start after the expiry;
-  * the ACTION path must not bypass the policy: the grounding click is
-    actor-keyed, carries the console lease scope, is gated by the
-    console_input category, requires an UNCONDITIONAL confirm, and carries
-    the commit guard.
+The Phase-3 round-3 critic (R3-001..R3-010) found ten defects that the
+frozen file could not see. Each one now has a DISCRIMINATING regression here
+— a test that fails against the round-2 implementation and passes against the
+current one:
+
+  * R3-001 the DISABLED arm must carry the observed frame's canonical
+    identity, hash and dimensions — not an empty frame;
+  * R3-002 a FAILED OBSERVATION must be normalized to a grounding status and
+    audited exactly once, and every terminal path must be audited once;
+  * R3-003 a missing, mismatched or non-head-native head must be REFUSED —
+    never papered over with an identity conversion;
+  * R3-004 the deadline must be checked after EVERY response (a late LAST
+    sample is not evidence) and the response body must be read through a
+    bounded stream;
+  * R3-005 a click's audit row must be `console_input` and must carry the
+    SAME error class the public envelope carries;
+  * R3-006 a missing final frame must be an honest partial-action failure,
+    never an audited success;
+  * R3-007 an invalid region and an unconfirmed click must be the SHARED
+    invalid-input and policy faults, not grounding statuses;
+  * R3-008 the locate must return the annotated crop;
+  * R3-010 these regressions must exist and must not over-claim.
 
 These are ADDITIVE checks authored after the red checkpoint, in their own new
 file, so no frozen file is touched.
@@ -27,6 +34,7 @@ file, so no frozen file is touched.
 
 from __future__ import annotations
 
+import io
 import json
 import time
 
@@ -50,6 +58,493 @@ def _answer(point=None, found=True):
         body.update(point=list(point or [240, 135]), image_size=[480, 270])
     return body
 
+
+def _disabled_cfg(audit: str = ""):
+    """A Config with NO grounder block: the backend is switched off."""
+    from hyperv_mcp.config import Config
+
+    data = {"allowed_vm_patterns": ["*"], "destructive": {"console_input": True}}
+    if audit:
+        data["audit_log_path"] = audit
+    return Config.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# R3-001 — the disabled arm carries the OBSERVED frame
+# ---------------------------------------------------------------------------
+
+def test_the_disabled_arm_carries_the_observed_frame(monkeypatch, tmp_path):
+    """AC4: `disabled` names the frame it was taken against.
+
+    The round-2 implementation answered `disabled` with an ALL-EMPTY frame:
+    the status said "there is no backend" but carried no evidence of WHAT
+    was on screen when it said so. The disabled arm is a real observation, so
+    it carries the same canonical identity every other arm carries."""
+    grounding = _grounding("extra disabled frame")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _disabled_cfg(audit=str(tmp_path / "audit.jsonl"))
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "disabled", answer
+    assert answer["ok"] is False, answer
+    frame = answer["frame"]
+    assert frame["vm_id"] == _GUIDS["vm-a"], frame
+    assert frame["vm_name"] == "vm-a", frame
+    assert frame["frame_hash"] == "a" * 64, frame
+    assert frame["width"] == 1920 and frame["height"] == 1080, frame
+    assert frame["boot_epoch"] == 1700000000, frame
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+# ---------------------------------------------------------------------------
+# R3-002 — a failed observation is normalized and audited exactly once
+# ---------------------------------------------------------------------------
+
+def test_a_failed_observation_answers_unavailable_and_is_audited_once(
+        monkeypatch, tmp_path):
+    """AC4/AC6: a capture failure is a grounding status, not an escape.
+
+    The round-2 implementation let the console layer's ConsoleError escape
+    `locate()` entirely: the caller saw an exception with no audit row at
+    all, so the grounding attempt left no trace."""
+    grounding = _grounding("extra observation failure")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    from hyperv_mcp import console as cm
+    auditlog.init(cfg)
+
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+
+    def boom(cfg, vm_name="", vm_id=""):
+        raise cm.ConsoleError("the display adapter is not answering")
+
+    monkeypatch.setattr(cm, "get_display_info", boom)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert answer["ok"] is False, answer
+    assert "display adapter" in answer["error"], answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert len(locate_rows) == 1, rows
+    assert locate_rows[0]["ok"] is False, locate_rows[0]
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_every_terminal_outcome_is_audited(monkeypatch, tmp_path):
+    """AC6: the audit row exists for EVERY terminal outcome, not two.
+
+    The frozen file audits only `located` and `not_found`, so the timeout,
+    the unavailable, the low-confidence, the disabled arm, the click
+    completion and the UNCONFIRMED refusal could all go unaudited and stay
+    green."""
+    grounding = _grounding("extra audit coverage")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64, "b" * 64]})
+
+    _install_backend(monkeypatch, grounding, [_answer()])
+    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "located"
+
+    _install_backend(monkeypatch, grounding, [_answer(found=False)])
+    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "not_found"
+
+    _install_backend(monkeypatch, grounding, ["timeout"])
+    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "timeout"
+
+    _install_backend(monkeypatch, grounding, ["unavailable"])
+    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "unavailable"
+
+    # Three samples that describe three DIFFERENT points: no cluster reaches
+    # a strict majority, so the answer is low_confidence, not a point.
+    _install_backend(monkeypatch, grounding, [_answer(point=[10, 10]),
+                                              _answer(point=[200, 100]),
+                                              _answer(point=[400, 200])])
+    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "low_confidence"
+
+    # The DISABLED arm is a terminal outcome too.
+    disabled_cfg = _disabled_cfg(audit=str(audit))
+    assert grounding.locate(disabled_cfg, "vm-a", _TARGET)["status"] == "disabled"
+
+    # An UNCONFIRMED click is a terminal outcome too.
+    with pytest.raises(Exception):
+        grounding.click_target(cfg, "vm-a", _TARGET, confirm=False)
+
+    rows = _audit_rows(str(audit))
+    statuses = {
+        r["result"]["status"]
+        for r in rows
+        if isinstance(r.get("result"), dict) and "status" in r["result"]
+    }
+    assert {"located", "not_found", "timeout", "unavailable",
+            "low_confidence", "disabled"} <= statuses, statuses
+    assert len(rows) >= 7, rows
+    for row in rows:
+        assert _SECRET not in json.dumps(row, default=str), row
+        assert "F06-BACKEND-BODY-MARKER" not in json.dumps(row, default=str), row
+        assert isinstance(row.get("detail"), str) and row["detail"], row
+
+
+# ---------------------------------------------------------------------------
+# R3-003 — the head must be known, matching and native
+# ---------------------------------------------------------------------------
+
+def test_a_missing_head_is_refused(monkeypatch, tmp_path):
+    """AC3: without a known head there is no head space to map into.
+
+    The round-2 implementation fell back to an IDENTITY conversion, so a
+    frame whose head is unknown produced a point that looked like a
+    head-space coordinate but was in frame space — and a confirmed click
+    would have acted on it. Both the display read AND the capture must
+    report the head, and the two must agree."""
+    grounding = _grounding("extra missing head")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    from PIL import Image
+
+    from hyperv_mcp import console as cm
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    def headless(cfg, vm_name="", vm_id=""):
+        return {"ok": True, "vm_name": vm_name, "boot_epoch": 1700000000}
+
+    def headless_shot(cfg, vm_name="", width=0, height=0, save_path="",
+                      vm_id="", **kw):
+        key = vm_id or vm_name
+        meta = {"ok": True, "vm_id": _GUIDS[key], "vm_name": key,
+                "width": width, "height": height, "frame_hash": "a" * 64,
+                "used_fallback": False, "content_rect": [0, 0, width, height]}
+        return cm.Frame.from_image(Image.new("RGB", (width, height)),
+                                   "image/png"), meta
+
+    monkeypatch.setattr(cm, "get_display_info", headless)
+    monkeypatch.setattr(cm, "screenshot", headless_shot)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    assert "head" in answer["error"], answer
+
+
+def test_a_capture_that_is_not_head_native_is_refused(monkeypatch, tmp_path):
+    """AC3: a downsample is not a head-native observation.
+
+    A frame captured BELOW the head's native resolution grounds a small
+    target against pixels that are not the screen's, so the capture is
+    refused rather than accepted at the wrong scale."""
+    grounding = _grounding("extra non-native capture")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    from PIL import Image
+
+    from hyperv_mcp import console as cm
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    def small_shot(cfg, vm_name="", width=0, height=0, save_path="",
+                   vm_id="", **kw):
+        key = vm_id or vm_name
+        meta = {"ok": True, "vm_id": _GUIDS[key], "vm_name": key,
+                "width": 1280, "height": 720, "frame_hash": "a" * 64,
+                "used_fallback": False, "head_resolution": [1920, 1080],
+                "content_rect": [0, 0, 1280, 720]}
+        return cm.Frame.from_image(Image.new("RGB", (1280, 720)), "image/png"), meta
+
+    monkeypatch.setattr(cm, "screenshot", small_shot)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "native" in answer["error"], answer
+    assert "point" not in answer, answer
+
+
+# ---------------------------------------------------------------------------
+# R3-004 — the deadline bounds the WHOLE exchange, and the body is bounded
+# ---------------------------------------------------------------------------
+
+def test_a_late_last_sample_is_not_evidence(monkeypatch, tmp_path):
+    """AC4: a sample that arrives after the budget expired proves nothing.
+
+    The round-2 implementation checked the deadline only BEFORE a sample, so
+    a slow LAST sample could be accepted and the answer would be `located`
+    on a point that arrived after the configured budget was spent."""
+    grounding = _grounding("extra late final sample")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), timeout_s=1, samples=2)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    backend = _install_backend(monkeypatch, grounding, [_answer()],
+                                delays=[0.05, 1.5])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "timeout", answer
+    assert backend["calls"] == 2, backend
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_the_aggregate_deadline_bounds_the_samples(monkeypatch, tmp_path):
+    """AC4: the configured timeout bounds the WHOLE exchange.
+
+    A backend that answers slowly must not be asked again after the budget
+    expired: with a one-second budget and a backend that takes 1.5 s per
+    sample, exactly ONE sample may start and the answer must be a timeout."""
+    grounding = _grounding("extra aggregate deadline")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), timeout_s=1)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    backend = _install_backend(monkeypatch, grounding, [_answer()], delays=[1.5])
+
+    started = time.monotonic()
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+    elapsed = time.monotonic() - started
+
+    assert answer["status"] == "timeout", answer
+    assert backend["calls"] == 1, (
+        f"no sample may start after the budget expired; the backend was "
+        f"asked {backend['calls']} times")
+    assert elapsed < 4, (elapsed, answer)
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_the_backend_answer_is_read_through_a_bounded_stream(monkeypatch):
+    """AC4: the response body is capped WHILE it is read.
+
+    The round-2 implementation read the whole body and only then checked the
+    cap, so an oversized answer was buffered in full before it was
+    refused."""
+    import httpx2
+
+    grounding = _grounding("extra bounded response")
+
+    class _Response:
+        def __init__(self, body):
+            self.status_code = 200
+            self.request = None
+            self._body = body
+
+        def iter_bytes(self):
+            for index in range(0, len(self._body), 1024):
+                yield self._body[index:index + 1024]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, body):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response(self._body)
+
+    def install(body):
+        monkeypatch.setattr(
+            httpx2, "Client",
+            lambda *a, **k: _Client(body))
+
+    install(b"x" * (grounding.MAX_RESPONSE_BYTES + 1))
+    with pytest.raises(grounding.GrounderError) as caught:
+        grounding._post_json("http://127.0.0.1:9/v1/chat/completions", {},
+                             {}, 5)
+    assert caught.value.status == "unavailable", caught.value
+
+    install(b'{"ok": true}')
+    assert grounding._post_json("http://127.0.0.1:9/v1/chat/completions", {},
+                                {}, 5) == {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# R3-005 / R3-006 — the click's row and its honest outcome
+# ---------------------------------------------------------------------------
+
+def test_the_click_row_is_console_input_and_shares_the_envelope_class(
+        monkeypatch, tmp_path):
+    """AC5/AC6: the click's row names the INPUT it dispatched.
+
+    The round-2 implementation audited the click as a `read` with a
+    hard-coded `console` class, so the row disagreed with the public
+    envelope about the same fault — and mislabelled an input action as a
+    read."""
+    grounding = _grounding("extra click row category")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    from hyperv_mcp import console as cm
+    from hyperv_mcp import errors
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    def broken_wait(cfg, vm_name="", **kw):
+        raise cm.ConsoleError("the settle never returned a frame")
+
+    monkeypatch.setattr(cm, "wait_frame_stable", broken_wait)
+
+    with pytest.raises(cm.ConsoleError) as caught:
+        grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    envelope = errors.envelope(caught.value)
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    row = click_rows[-1]
+    assert row["category"] == "console_input", row
+    assert row["ok"] is False, row
+    assert row["error_class"] == envelope["error_class"], (row, envelope)
+    assert row["error_class"] == "transport", row
+    assert row["result"]["clicked"] is True, row
+
+
+def test_a_missing_final_frame_is_an_audited_partial_failure(
+        monkeypatch, tmp_path):
+    """AC7: the click's own evidence is reported honestly.
+
+    The round-2 implementation audited the click as `ok` even when the
+    post-click frame could not be captured, so the row claimed a complete
+    action whose evidence was missing."""
+    grounding = _grounding("extra missing final frame")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    from hyperv_mcp import console as cm
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    calls = {"n": 0}
+    real_shot = cm.screenshot
+
+    def flaky_shot(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise cm.ConsoleError("the post-click capture failed")
+        return real_shot(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "screenshot", flaky_shot)
+
+    answer = grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    assert answer["clicked"] is True, answer
+    assert answer["ok"] is False, answer
+    assert answer["final_frame_error"], answer
+    assert answer["before_hash"] == "a" * 64, answer
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    row = click_rows[-1]
+    assert row["ok"] is False, row
+    assert row["result"]["final_frame_error"], row
+
+
+# ---------------------------------------------------------------------------
+# R3-007 — the shared invalid-input and policy faults
+# ---------------------------------------------------------------------------
+
+def test_an_invalid_region_is_the_shared_invalid_fault(monkeypatch, tmp_path):
+    """AC9: a region outside the frame is the CALLER's mistake.
+
+    The round-2 implementation reported an invalid region as a backend
+    `unavailable` — a status that blames the backend for a request it never
+    received."""
+    grounding = _grounding("extra invalid region")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    from hyperv_mcp import errors
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(ValueError) as caught:
+        grounding.locate(cfg, "vm-a", _TARGET, region=[100, 100, 5000, 5000])
+
+    envelope = errors.envelope(caught.value)
+    assert envelope["error_class"] == "invalid", envelope
+
+
+def test_an_unconfirmed_click_is_the_shared_policy_fault(monkeypatch, tmp_path):
+    """AC7: the confirm is unconditional and the click never happens.
+
+    `disabled` means "no grounder block". A configured backend whose click
+    was not confirmed is the repository's shared POLICY fault, so the public
+    result must be an error, not a quiet `disabled` answer."""
+    grounding = _grounding("extra unconfirmed click")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+    from hyperv_mcp import errors
+    from hyperv_mcp import policy
+    auditlog.init(cfg)
+    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(policy.PolicyDenied) as caught:
+        grounding.click_target(cfg, "vm-a", _TARGET, confirm=False)
+
+    envelope = errors.envelope(caught.value)
+    assert envelope["error_class"] == "policy", envelope
+    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    assert click_rows[-1]["error_class"] == "policy", click_rows[-1]
+    assert click_rows[-1]["ok"] is False, click_rows[-1]
+
+
+# ---------------------------------------------------------------------------
+# R3-008 — the annotated crop
+# ---------------------------------------------------------------------------
+
+def test_the_locate_returns_an_annotated_crop(monkeypatch, tmp_path):
+    """AC4: the locate hands the caller the crop it searched.
+
+    Issue #46 promises an annotated crop of the chosen point; without it the
+    caller cannot see WHAT the answer refers to."""
+    from PIL import Image
+
+    grounding = _grounding("extra annotated crop")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    crop = answer.get("annotated_crop")
+    assert crop, sorted(answer)
+    marked = Image.open(io.BytesIO(crop))
+    assert marked.size == (1920, 1080), marked.size
+    colors = {pixel for _, pixel in marked.convert("RGB").getcolors(maxcolors=100000)}
+    assert (255, 0, 0) in colors, "the agreed point must be marked on the crop"
+
+
+# ---------------------------------------------------------------------------
+# the coverage the frozen file already pins
+# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("spec,expected", [
     ("timeout", "timeout"),
@@ -89,95 +584,6 @@ def test_a_malformed_answer_carries_the_frame_and_acts_on_nothing(
 
     assert answer["status"] == "unavailable", answer
     assert answer["frame"]["frame_hash"] == "a" * 64, answer
-    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
-
-
-def test_every_terminal_outcome_is_audited(monkeypatch, tmp_path):
-    """AC6: the audit row exists for EVERY terminal outcome, not two."""
-    grounding = _grounding("extra audit coverage")
-    monkeypatch.setenv(_KEY_ENV, _SECRET)
-    audit = tmp_path / "audit.jsonl"
-    cfg = _cfg(audit=str(audit))
-    from hyperv_mcp import auditlog
-    auditlog.init(cfg)
-    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64, "b" * 64]})
-
-    _install_backend(monkeypatch, grounding, [_answer()])
-    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "located"
-
-    _install_backend(monkeypatch, grounding, [_answer(found=False)])
-    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "not_found"
-
-    _install_backend(monkeypatch, grounding, ["timeout"])
-    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "timeout"
-
-    _install_backend(monkeypatch, grounding, ["unavailable"])
-    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "unavailable"
-
-    # Three samples that describe three DIFFERENT points: no cluster reaches
-    # a strict majority, so the answer is low_confidence, not a point.
-    _install_backend(monkeypatch, grounding, [_answer(point=[10, 10]),
-                                              _answer(point=[200, 100]),
-                                              _answer(point=[400, 200])])
-    assert grounding.locate(cfg, "vm-a", _TARGET)["status"] == "low_confidence"
-
-    # An UNCONFIRMED click is a terminal outcome too.
-    refused = grounding.click_target(cfg, "vm-a", _TARGET, confirm=False)
-    assert refused["ok"] is False, refused
-
-    rows = _audit_rows(str(audit))
-    statuses = {
-        r["result"]["status"]
-        for r in rows
-        if isinstance(r.get("result"), dict) and "status" in r["result"]
-    }
-    assert {"located", "not_found", "timeout", "unavailable",
-            "low_confidence"} <= statuses, statuses
-    assert len(rows) >= 6, rows
-    for row in rows:
-        assert _SECRET not in json.dumps(row, default=str), row
-        assert "F06-BACKEND-BODY-MARKER" not in json.dumps(row, default=str), row
-        assert isinstance(row.get("detail"), str) and row["detail"], row
-
-
-def test_the_aggregate_deadline_bounds_the_samples(monkeypatch, tmp_path):
-    """AC4: the configured timeout bounds the WHOLE exchange.
-
-    A backend that answers slowly must not be asked again after the budget
-    expired: with a one-second budget and a backend that takes 1.5 s per
-    sample, exactly ONE sample may start and the answer must be a timeout.
-    (The transport cannot interrupt a request already in flight - the
-    per-request timeout is the remaining budget - so the bound this proves
-    is on the NUMBER of samples, which is what would otherwise turn a slow
-    backend into an unbounded wait.)"""
-    grounding = _grounding("extra aggregate deadline")
-    monkeypatch.setenv(_KEY_ENV, _SECRET)
-    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"), timeout_s=1)
-    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
-    backend = _install_backend(monkeypatch, grounding, [_answer()], delays=[1.5])
-
-    started = time.monotonic()
-    answer = grounding.locate(cfg, "vm-a", _TARGET)
-    elapsed = time.monotonic() - started
-
-    assert answer["status"] == "timeout", answer
-    assert backend["calls"] == 1, (
-        f"no sample may start after the budget expired; the backend was "
-        f"asked {backend['calls']} times")
-    assert elapsed < 4, (elapsed, answer)
-    assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
-
-
-def test_the_click_refuses_without_an_explicit_confirm(monkeypatch, tmp_path):
-    """AC7: the confirm is unconditional and the click never happens."""
-    grounding = _grounding("extra unconfirmed click")
-    monkeypatch.setenv(_KEY_ENV, _SECRET)
-    cfg = _cfg(audit=str(tmp_path / "audit.jsonl"))
-    fleet = _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
-    _install_backend(monkeypatch, grounding, [_answer()])
-
-    refused = grounding.click_target(cfg, "vm-a", _TARGET)
-    assert refused["ok"] is False, refused
     assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
 
 
@@ -260,7 +666,8 @@ def test_the_click_attempt_is_audited_even_when_the_locate_refuses(
 
     assert refused["clicked"] is False, refused
     rows = _audit_rows(str(audit))
-    click_rows = [r for r in rows if r.get("tool") == "hyperv_console_click_target"]
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
     assert click_rows, rows
     assert click_rows[-1]["result"]["status"] == "not_found", click_rows[-1]
     assert click_rows[-1]["detail"], click_rows[-1]

@@ -1889,11 +1889,15 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
                 f"click '{target}' on '{vm}' console")
         try:
             if confirm is None:
-                return grounding.locate(cfg, vm, target, region=region,
-                                        vm_id=vm_id)
-            answer = grounding.click_target(cfg, vm, target, region=region,
-                                            vm_id=vm_id, confirm=confirm)
+                answer = grounding.locate(cfg, vm, target, region=region,
+                                          vm_id=vm_id)
+            else:
+                answer = grounding.click_target(cfg, vm, target, region=region,
+                                                vm_id=vm_id, confirm=confirm)
         except Exception as exc:
+            # An invalid region or a missing confirmation is the
+            # repository's SHARED fault: it leaves as a failure envelope
+            # carrying the shared error class, never as a grounding status.
             return errors.failure_result(errors.envelope(exc))
         # The composite click's POST-CLICK frame travels as image content, so
         # the caller sees what the screen looks like after the click (the
@@ -1903,6 +1907,15 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             return errors.success_result([
                 Image(data=final.encoded, format=final.pil_format)
                 .to_image_content(),
+                answer,
+            ])
+        # The locate's ANNOTATED CROP travels as image content: the region
+        # the model searched, with the agreed point marked on it, so the
+        # caller can see what the answer refers to.
+        crop = answer.pop("annotated_crop", None)
+        if crop:
+            return errors.success_result([
+                Image(data=crop, format="png").to_image_content(),
                 answer,
             ])
         return answer

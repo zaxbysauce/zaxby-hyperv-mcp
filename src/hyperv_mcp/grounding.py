@@ -10,18 +10,26 @@ The backend is OFF by default: without a ``grounder`` block in the config
 all. When it IS configured the model is still never hosted in-process -
 ``base_url`` names an OpenAI-compatible endpoint the operator runs.
 
-Three properties this module holds, each one a contract rather than a
+Five properties this module holds, each one a contract rather than a
 convention:
 
-* **A visual result is a bounded suggestion tied to one frame.** Every
-  answer carries the frame identity it was derived from, and a frame that
-  could not be captured is a failure, never a guess.
+* **A visual result is a bounded suggestion tied to one frame.** EVERY
+  answer - a located point, a negative result, a disabled backend, a
+  failed capture - carries the immutable identity of the frame it was
+  taken against (canonical VM GUID and name, frame hash, dimensions, boot
+  epoch when known). An empty frame is never presented as an observation.
 * **A failure is never a point.** The statuses are distinct: ``not_found``
   (the model answered and reported the target absent) is a NEGATIVE visual
   result, and ``unavailable`` / ``timeout`` / ``low_confidence`` /
   ``disabled`` are failures. Only ``located`` carries a point.
 * **A locate never acts.** Only :func:`click_target` dispatches input, and
   only after an explicit confirmation and an agreed point.
+* **Invalid input is not a grounding status.** A malformed ``region`` and
+  a missing confirmation are the repository's shared invalid-input and
+  policy faults; they never become a backend status.
+* **Every terminal path is audited exactly once**, with the target
+  bounded and the shared error class of the same fault the public envelope
+  carries.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ from typing import Any
 
 from . import auditlog
 from . import console as console_module
+from . import policy
 from .config import Config, GrounderConfig
 
 #: The status vocabulary. Six closed values; anything else is a bug.
@@ -68,7 +77,8 @@ NORMALIZED_SPAN = 1000
 #: answers describe the same point.
 TOLERANCE_PX = 12
 
-#: Hard cap on the backend's response body.
+#: Hard cap on the backend's response body. The cap is enforced WHILE the
+#: body is read, so an oversized answer never reaches memory in full.
 MAX_RESPONSE_BYTES = 64 * 1024
 
 #: How much of the grounding target is recorded in the audit row.
@@ -77,6 +87,9 @@ TARGET_DETAIL_LIMIT = 256
 #: The settle window after a click, in milliseconds, and its deadline.
 SETTLE_STABLE_MS = 1500
 SETTLE_TIMEOUT_S = 30
+
+#: The half-size of the marker drawn on the annotated crop.
+ANNOTATION_RADIUS_PX = 12
 
 
 class GrounderError(RuntimeError):
@@ -90,23 +103,51 @@ class GrounderError(RuntimeError):
         self.frame = frame or {}
 
 
+def _error_class(exc: BaseException) -> str:
+    """The shared error class of an exception.
+
+    The repository's :func:`hyperv_mcp.errors.classify` is the ONE mapping
+    from an exception to its class, so an audit row and the public envelope
+    can never disagree about the same fault. The one addition is the
+    backend's timeout exception: ``httpx2``'s ``TimeoutException`` does NOT
+    subclass the builtin ``TimeoutError``, so ``classify`` would report it
+    as a generic transport fault instead of the timeout it is.
+    """
+    import httpx2
+
+    from . import errors
+
+    if isinstance(exc, httpx2.TimeoutException):
+        return "timeout"
+    return errors.classify(exc)
+
+
 def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict:
-    """The ONE outbound seam. Every backend call goes through it."""
+    """The ONE outbound seam. Every backend call goes through it.
+
+    The response body is read through a STREAM with an explicit cap, so an
+    oversized answer is refused while it is being received instead of
+    after it has been buffered in full.
+    """
     import httpx2
 
     with httpx2.Client(timeout=timeout_s) as client:
-        response = client.post(url, json=payload, headers=headers)
-    if response.status_code >= 400:
-        raise httpx2.HTTPStatusError(
-            f"the grounding backend refused the request "
-            f"({response.status_code})",
-            request=response.request, response=response)
-    body = response.content
-    if len(body) > MAX_RESPONSE_BYTES:
-        raise GrounderError(
-            STATUS_UNAVAILABLE,
-            "the grounding backend's answer exceeds the response cap")
-    return response.json()
+        with client.stream("POST", url, json=payload,
+                           headers=headers) as response:
+            if response.status_code >= 400:
+                raise httpx2.HTTPStatusError(
+                    f"the grounding backend refused the request "
+                    f"({response.status_code})",
+                    request=response.request, response=response)
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                    raise GrounderError(
+                        STATUS_UNAVAILABLE,
+                        "the grounding backend's answer exceeds the "
+                        "response cap")
+                body += chunk
+    return json.loads(bytes(body))
 
 
 # ---------------------------------------------------------------------------
@@ -279,8 +320,8 @@ def _request_instruction(coord_format: str) -> str:
 
     The instruction and the adapter must agree: a model asked for pixels
     whose answer is read as normalized coordinates (or the other way round)
-    would be silently mislocated, and a confirmed click would then act on the
-    wrong point. The grammar is therefore selected by the SAME
+    would be silently mislocated, and a confirmed click would then act on
+    the wrong point. The grammar is therefore selected by the SAME
     ``coord_format`` the adapter reads.
     """
     if coord_format == "qwen25vl":
@@ -335,6 +376,23 @@ def _png_bytes(image: Any) -> bytes:
     return buffer.getvalue()
 
 
+def _annotated_crop(image: Any, point: tuple[int, int]) -> bytes:
+    """The crop with the located point marked, as PNG bytes.
+
+    The mark is drawn on a COPY: the pixels the backend saw are the pixels
+    it must keep seeing, and the annotation is for the CALLER.
+    """
+    from PIL import ImageDraw
+
+    marked = image.copy()
+    draw = ImageDraw.Draw(marked)
+    x, y = int(point[0]), int(point[1])
+    radius = ANNOTATION_RADIUS_PX
+    draw.rectangle((x - radius, y - radius, x + radius, y + radius),
+                   outline=(255, 0, 0), width=3)
+    return _png_bytes(marked)
+
+
 # ---------------------------------------------------------------------------
 # the observation seam
 # ---------------------------------------------------------------------------
@@ -342,7 +400,8 @@ def _png_bytes(image: Any) -> bytes:
 def _empty_frame() -> dict[str, Any]:
     return {"vm_id": "", "vm_name": "", "frame_hash": "", "width": 0,
             "height": 0, "boot_epoch": None, "content_rect": None,
-            "captured_at": None, "used_fallback": False}
+            "captured_at": None, "used_fallback": False,
+            "head_resolution": None}
 
 
 def _head_of(value: Any) -> tuple[int, int] | None:
@@ -369,72 +428,105 @@ def _observe(cfg: Config, vm_name: str, vm_id: str):
     resolve: a second read could name a different VM than the one that was
     actually photographed.
 
-    The head the mapping uses is the CAPTURE's own head, and a capture that
-    did not come back at the head's native resolution is REFUSED: a
-    downsample is not a head-native observation, and grounding a small
-    target in a downsampled frame misses it.
+    The head the mapping uses is the CAPTURE's own head, and BOTH the
+    display read and the capture must report one: a frame whose head is
+    unknown cannot be mapped into head space, and an identity conversion
+    would silently produce a point in the wrong coordinate system. A
+    capture that did not come back at the head's NATIVE resolution is
+    refused for the same reason: a downsample is not a head-native
+    observation, and grounding a small target in a downsampled frame
+    misses it.
     """
-    info = console_module.get_display_info(cfg, vm_name, vm_id)
-    display_head = None
     try:
-        display_head = (int(info["head_horizontal"]), int(info["head_vertical"]))
-    except (KeyError, TypeError, ValueError):
-        display_head = None
-    width = display_head[0] if display_head else 1024
-    height = display_head[1] if display_head else 768
-    frame, meta = console_module.screenshot(cfg, vm_name, width=width,
-                                            height=height, vm_id=vm_id)
+        info = console_module.get_display_info(cfg, vm_name, vm_id)
+    except console_module.ConsoleError as exc:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            f"the console display could not be read: {exc}") from None
+    display_head = _head_of({
+        "horizontal": info.get("head_horizontal"),
+        "vertical": info.get("head_vertical"),
+    })
+    if display_head is None:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the console display head is unknown; a frame-to-head mapping "
+            "cannot be proven")
+    try:
+        frame, meta = console_module.screenshot(
+            cfg, vm_name, width=display_head[0], height=display_head[1],
+            vm_id=vm_id)
+    except console_module.ConsoleError as exc:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            f"the console capture failed: {exc}") from None
     if frame is None:
         raise GrounderError(STATUS_UNAVAILABLE,
                             "the console capture returned no frame")
     capture_head = _head_of(meta.get("head_resolution"))
-    if capture_head and display_head and capture_head != display_head:
+    if capture_head is None:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the capture did not report the head it was taken against; a "
+            "frame-to-head mapping cannot be proven")
+    if capture_head != display_head:
         raise GrounderError(
             STATUS_UNAVAILABLE,
             "the display head changed between the display read and the "
             "capture; the frame cannot be mapped to head space")
-    head = capture_head or display_head
     captured = (int(meta.get("width") or 0), int(meta.get("height") or 0))
-    if head and captured and captured != head:
+    if captured != capture_head:
         raise GrounderError(
             STATUS_UNAVAILABLE,
             "the console capture did not come back at the head's native "
             "resolution; a downsample is not a head-native observation")
-    boot_epoch = info.get("boot_epoch")
     identity = {
         "vm_id": str(meta.get("vm_id") or ""),
         "vm_name": str(meta.get("vm_name") or ""),
         "frame_hash": str(meta.get("frame_hash") or ""),
         "width": captured[0],
         "height": captured[1],
-        "boot_epoch": boot_epoch,
+        "boot_epoch": info.get("boot_epoch"),
         "content_rect": meta.get("content_rect"),
         "captured_at": meta.get("captured_at"),
         "used_fallback": bool(meta.get("used_fallback")),
-        "head_resolution": ({"horizontal": head[0], "vertical": head[1]}
-                            if head else None),
+        "head_resolution": {"horizontal": capture_head[0],
+                            "vertical": capture_head[1]},
     }
-    return frame, meta, identity, head
+    return frame, meta, identity, capture_head
 
 
 def _crop(frame: Any, meta: dict, region: list[int] | None):
-    """The part of the frame that may leave the host, and its offset."""
+    """The part of the frame that may leave the host, and its offset.
+
+    A region that does not describe a rectangle inside the captured frame
+    is the CALLER's mistake, not a backend fault: it raises the
+    repository's shared invalid-input fault, so the public envelope says
+    ``invalid`` instead of reporting a backend that was never asked.
+    """
     if not region:
         return frame, (0, 0)
     left, top, right, bottom = (int(v) for v in region)
     width = int(meta.get("width") or 0)
     height = int(meta.get("height") or 0)
     if not (0 <= left < right <= width and 0 <= top < bottom <= height):
-        raise GrounderError(STATUS_UNAVAILABLE,
-                            "the requested region is outside the frame")
+        raise ValueError(
+            "the requested region is outside the captured frame")
     return frame.crop((left, top, right, bottom)), (left, top)
 
 
 def _to_head(point: tuple[int, int], meta: dict,
              head: tuple[int, int] | None) -> tuple[int, int]:
-    """Map a frame-space point into head space with the EXISTING mapping."""
-    if not head:
-        return point
+    """Map a frame-space point into head space with the EXISTING mapping.
+
+    There is no identity fallback: without a known head there is no head
+    space to map into, and returning the frame coordinates would report a
+    point in the wrong coordinate system as if it were a head-space one.
+    """
+    if head is None:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the frame-to-head mapping has no head to map into")
     return console_module._scale_to_head(
         point[0], point[1], int(meta.get("width") or 0),
         int(meta.get("height") or 0), head,
@@ -446,13 +538,16 @@ def _to_head(point: tuple[int, int], meta: dict,
 # ---------------------------------------------------------------------------
 
 def _audit(cfg: Config, tool: str, vm_name: str, target: str,
-           answer: dict, ok: bool | None = None) -> None:
+           answer: dict, ok: bool | None = None, category: str = "read",
+           error_class: str | None = None) -> None:
     """Record the grounding target and the structured result.
 
-    The target is BOUNDED, the API key and the backend body never reach the
-    row, and the row is written for EVERY terminal outcome. ``ok`` overrides
-    the answer's own flag - the click path passes the ACTION's outcome, so a
-    click whose dispatch or settle failed is never audited as a success.
+    The target is BOUNDED, the API key and the backend body never reach
+    the row, and the row is written for EVERY terminal outcome. ``ok``
+    overrides the answer's own flag - the click path passes the ACTION's
+    outcome, so a click whose dispatch or settle failed is never audited
+    as a success. The category names what the row did: a locate only
+    READS, while a click dispatches console input.
     """
     detail = target[:TARGET_DETAIL_LIMIT]
     result = {
@@ -470,11 +565,18 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
         result["clicked"] = bool(answer.get("clicked"))
     if answer.get("click_error_class"):
         result["click_error_class"] = str(answer["click_error_class"])
+    if answer.get("final_frame_error"):
+        result["final_frame_error"] = str(answer["final_frame_error"])
+    for key in ("before_hash", "after_hash", "stop_reason"):
+        if answer.get(key):
+            result[key] = str(answer[key])
+    if error_class is None:
+        error_class = str(answer.get("error_class") or "")
     auditlog.log_operation(
-        tool=tool, vm_name=vm_name, category="read",
+        tool=tool, vm_name=vm_name, category=category,
         ok=bool(answer.get("ok")) if ok is None else bool(ok),
         duration_ms=0,
-        error_class=str(answer.get("error_class") or ""),
+        error_class=str(error_class or ""),
         detail=detail, result=result)
 
 
@@ -482,126 +584,15 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
 # the public surface
 # ---------------------------------------------------------------------------
 
-def locate(cfg: Config, vm_name: str = "", target: str = "",
-           *, region: list[int] | None = None, vm_id: str = "") -> dict:
-    """Locate ``target`` on the VM's console and answer a point."""
-    grounder = cfg.grounder
-    if grounder is None:
-        answer = {"status": STATUS_DISABLED, "ok": False,
-                  "error_class": STATUS_DISABLED,
-                  "error": "no grounder block is configured",
-                  "frame": _empty_frame()}
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-        return answer
-    try:
-        frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
-    except GrounderError as exc:
-        answer = {"status": exc.status, "ok": False,
-                  "error_class": exc.status, "error": exc.message,
-                  "frame": exc.frame or _empty_frame()}
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-        return answer
-    try:
-        crop, offset = _crop(frame, meta, region)
-        # The model's point describes the CROP it was shown, so the adapter
-        # maps into the crop's own space and the crop offset carries the
-        # point back into the full frame.
-        if region:
-            crop_size = (int(region[2]) - int(region[0]),
-                         int(region[3]) - int(region[1]))
-        else:
-            crop_size = (int(meta.get("width") or 0),
-                         int(meta.get("height") or 0))
-        image_b64 = base64.b64encode(_png_bytes(crop)).decode("ascii")
-        url, payload, headers = _endpoint(grounder, target, image_b64)
-        deadline = time.monotonic() + float(grounder.timeout_s)
-        samples = max(1, int(grounder.samples))
-        points: list[tuple[int, int]] = []
-        not_found = False
-        failure: str | None = None
-        for _ in range(samples):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                failure = STATUS_TIMEOUT
-                break
-            try:
-                raw = _post_json(url, payload, headers, remaining)
-                decoded = _model_answer(raw)
-                if decoded.get("found") is False:
-                    not_found = True
-                    continue
-                model_size = _model_size(decoded)
-                if model_size is None:
-                    # The image size is only the qwen25vl adapter's divisor;
-                    # the normalized adapter does not use it, so its absence is
-                    # not a reason to reject an otherwise usable answer.
-                    if grounder.coord_format == "qwen25vl":
-                        failure = _worse(failure, STATUS_UNAVAILABLE)
-                        continue
-                    model_size = (0, 0)
-                mapped = map_point(_raw_point(decoded),
-                                   coord_format=grounder.coord_format,
-                                   model_size=model_size,
-                                   frame_size=crop_size)
-                if mapped is None:
-                    failure = _worse(failure, STATUS_UNAVAILABLE)
-                    continue
-            except GrounderError as exc:
-                failure = _worse(failure, exc.status)
-                continue
-            except Exception as exc:
-                failure = _worse(failure, _transport_status(exc))
-                continue
-            points.append((mapped[0] + offset[0], mapped[1] + offset[1]))
-    except ValueError:
-        raise
-    except Exception as exc:
-        failure = _transport_status(exc)
-    if failure is not None:
-        answer = {"status": failure, "ok": False, "error_class": failure,
-                  "error": "the grounding backend did not answer usably",
-                  "frame": identity}
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-        return answer
-    if not points:
-        status = STATUS_NOT_FOUND if not_found else STATUS_LOW_CONFIDENCE
-        answer = {"status": status, "ok": False, "error_class": status,
-                  "error": "the grounding backend reported no point for this "
-                           "target",
-                  "frame": identity}
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-        return answer
-    point, score = consensus(points, samples)
-    # A strict MAJORITY of the CONFIGURED samples must agree (the score is
-    # cluster_size / samples, so the majority is score > 0.5), and one sample
-    # is never a consensus.
-    if point is None or samples < 2 or score <= 0.5:
-        answer = {"status": STATUS_LOW_CONFIDENCE, "ok": False,
-                  "error_class": STATUS_LOW_CONFIDENCE,
-                  "error": "the grounding backend's samples did not agree on "
-                           "a point",
-                  "agreement": score, "frame": identity}
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-        return answer
-    answer = {
-        "status": STATUS_LOCATED,
-        "ok": True,
-        "error_class": "",
-        "frame_point": [int(point[0]), int(point[1])],
-        "point": [int(v) for v in _to_head(point, meta, head)],
-        "agreement": score,
-        "frame": identity,
-        "backend": {"model": grounder.model,
-                    "coord_format": grounder.coord_format},
-    }
-    if region:
-        answer["region"] = [int(v) for v in region]
-    _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
-    return answer
+def _failure(status: str, message: str, frame: dict[str, Any],
+             error_class: str = "") -> dict:
+    return {"status": status, "ok": False,
+            "error_class": error_class or status,
+            "error": message, "frame": frame}
 
 
 def _transport_status(exc: BaseException) -> str:
-    """The status a transport failure maps to.
+    """The grounding status a transport failure maps to.
 
     ``httpx2``'s timeout exception does NOT subclass the builtin
     ``TimeoutError``, so the mapping is explicit.
@@ -629,48 +620,208 @@ def _worse(current: str | None, candidate: str) -> str:
     return current
 
 
+def locate(cfg: Config, vm_name: str = "", target: str = "",
+           *, region: list[int] | None = None, vm_id: str = "") -> dict:
+    """Locate ``target`` on the VM's console and answer a point.
+
+    Every terminal outcome - a refusal, a failed capture, a backend
+    failure, a negative visual result and a located point alike - is
+    AUDITED exactly once and carries the frame reference it is bound to.
+    """
+    grounder = cfg.grounder
+    try:
+        frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
+    except GrounderError as exc:
+        answer = _failure(exc.status, exc.message, exc.frame or _empty_frame())
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    except ValueError:
+        # An invalid caller argument is the repository's shared invalid-input
+        # fault: it is audited here and re-raised so the public envelope
+        # says ``invalid`` rather than inventing a backend status.
+        answer = _failure(STATUS_UNAVAILABLE, "the grounding request was invalid",
+                           identity, error_class="invalid")
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               error_class="invalid")
+        raise
+    if grounder is None:
+        answer = _failure(
+            STATUS_DISABLED,
+            "no grounder block is configured", identity)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    try:
+        crop, offset = _crop(frame, meta, region)
+    except ValueError as exc:
+        answer = _failure(STATUS_UNAVAILABLE, str(exc), identity,
+                           error_class="invalid")
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               error_class="invalid")
+        raise
+    # The model's point describes the CROP it was shown, so the adapter
+    # maps into the crop's own space and the crop offset carries the
+    # point back into the full frame.
+    if region:
+        crop_size = (int(region[2]) - int(region[0]),
+                     int(region[3]) - int(region[1]))
+    else:
+        crop_size = (int(meta.get("width") or 0), int(meta.get("height") or 0))
+    image_b64 = base64.b64encode(_png_bytes(crop)).decode("ascii")
+    url, payload, headers = _endpoint(grounder, target, image_b64)
+    deadline = time.monotonic() + float(grounder.timeout_s)
+    samples = max(1, int(grounder.samples))
+    points: list[tuple[int, int]] = []
+    not_found = False
+    failure: str | None = None
+    failure_class = ""
+    for _ in range(samples):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            failure = _worse(failure, STATUS_TIMEOUT)
+            break
+        try:
+            raw = _post_json(url, payload, headers, remaining)
+        except GrounderError as exc:
+            failure = _worse(failure, exc.status)
+            failure_class = failure_class or exc.status
+            continue
+        except Exception as exc:
+            failure = _worse(failure, _transport_status(exc))
+            failure_class = failure_class or _error_class(exc)
+            continue
+        # The deadline bounds the WHOLE exchange: a sample that arrives
+        # after it expired is not evidence, so its point is discarded.
+        if time.monotonic() > deadline:
+            failure = _worse(failure, STATUS_TIMEOUT)
+            failure_class = failure_class or "timeout"
+            break
+        decoded = _model_answer(raw)
+        if decoded.get("found") is False:
+            not_found = True
+            continue
+        model_size = _model_size(decoded)
+        if model_size is None:
+            # The image size is only the qwen25vl adapter's divisor; the
+            # normalized adapter does not use it, so its absence is not a
+            # reason to reject an otherwise usable answer.
+            if grounder.coord_format == "qwen25vl":
+                failure = _worse(failure, STATUS_UNAVAILABLE)
+                failure_class = failure_class or "transport"
+                continue
+            model_size = (0, 0)
+        mapped = map_point(_raw_point(decoded),
+                            coord_format=grounder.coord_format,
+                            model_size=model_size,
+                            frame_size=crop_size)
+        if mapped is None:
+            failure = _worse(failure, STATUS_UNAVAILABLE)
+            failure_class = failure_class or "transport"
+            continue
+        points.append((mapped[0] + offset[0], mapped[1] + offset[1]))
+    if failure is not None:
+        answer = _failure(failure,
+                          "the grounding backend did not answer usably",
+                          identity, error_class=failure_class)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    if not points:
+        status = STATUS_NOT_FOUND if not_found else STATUS_LOW_CONFIDENCE
+        message = ("the grounding backend reported no point for this target"
+                   if not_found else
+                   "the grounding backend's samples did not agree on a point")
+        answer = _failure(status, message, identity)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    point, score = consensus(points, samples)
+    # A strict MAJORITY of the CONFIGURED samples must agree (the score is
+    # cluster_size / samples, so the majority is score > 0.5), and one
+    # sample is never a consensus.
+    if point is None or samples < 2 or score <= 0.5:
+        answer = _failure(
+            STATUS_LOW_CONFIDENCE,
+            "the grounding backend's samples did not agree on a point",
+            identity)
+        answer["agreement"] = score
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    try:
+        head_point = _to_head(point, meta, head)
+    except GrounderError as exc:
+        answer = _failure(exc.status, exc.message, identity)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        return answer
+    answer = {
+        "status": STATUS_LOCATED,
+        "ok": True,
+        "error_class": "",
+        "frame_point": [int(point[0]), int(point[1])],
+        "point": [int(v) for v in head_point],
+        "agreement": score,
+        "frame": identity,
+        "backend": {"model": grounder.model,
+                    "coord_format": grounder.coord_format},
+    }
+    if region:
+        answer["region"] = [int(v) for v in region]
+    # The annotated crop is what the CALLER gets: the region the model
+    # searched, with the agreed point marked on it.
+    answer["annotated_crop"] = _annotated_crop(
+        crop, (point[0] - offset[0], point[1] - offset[1]))
+    _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+    return answer
+
+
 def click_target(cfg: Config, vm_name: str = "", target: str = "",
                  *, region: list[int] | None = None, vm_id: str = "",
                  confirm: bool = False) -> dict:
     """Locate the target and click it, through the EXISTING console path.
 
     The click carries the FRAME-space point and the observed frame hash, so
-    the console layer performs the only conversion inside its input lock and
-    can refuse a frame that has moved on. A locate that did not agree on a
-    point NEVER clicks.
+    the console layer performs the only conversion inside its input lock
+    and can refuse a frame that has moved on. A locate that did not agree
+    on a point NEVER clicks, and an unconfirmed click is the shared POLICY
+    fault, never a grounding status.
 
     EVERY exit is audited as a CLICK attempt - the refusal, the locate
     failure and the completed click alike - so the action's identity and
     outcome are never lost behind the locate's own row.
     """
     if confirm is not True:
-        answer = {"status": STATUS_DISABLED, "ok": False,
-                  "error_class": "confirm",
-                  "error": "the grounding click requires an explicit confirm",
-                  "clicked": False, "click_ok": False, "click_error_class": "confirm",
-                  "frame": _empty_frame()}
+        exc = policy.PolicyDenied(
+            "console_input",
+            "the grounding click requires an explicit confirm: its "
+            "coordinates are model-proposed")
+        answer = _failure(STATUS_DISABLED,
+                          "the grounding click requires an explicit confirm",
+                          _empty_frame(), error_class="policy")
+        answer["clicked"] = False
+        answer["click_ok"] = False
+        answer["click_error_class"] = "policy"
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False)
-        return answer
+               ok=False, category="console_input", error_class="policy")
+        raise exc
     try:
         located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
     except Exception as exc:
-        # A locate that raised is still a CLICK attempt, and it is audited as
-        # a failed one.
-        answer = {"status": STATUS_UNAVAILABLE, "ok": False,
-                  "error_class": "console",
-                  "error": f"the click path failed: {exc}",
-                  "clicked": False, "click_ok": False,
-                  "click_error_class": "console", "frame": _empty_frame()}
+        # The locate audited its own terminal path; the CLICK attempt is a
+        # separate action and gets its own row.
+        answer = _failure(STATUS_UNAVAILABLE,
+                          f"the click path failed: {exc}",
+                          _empty_frame(), error_class=_error_class(exc))
+        answer["clicked"] = False
+        answer["click_ok"] = False
+        answer["click_error_class"] = _error_class(exc)
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False)
+               ok=False, category="console_input",
+               error_class=_error_class(exc))
         raise
     if not located.get("ok"):
         # The locate refused. The CLICK attempt is still audited, so the row
         # says what was asked for and why nothing was dispatched.
         answer = dict(located, clicked=False, click_ok=False)
+        answer.pop("annotated_crop", None)
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False)
+               ok=False, category="console_input")
         return answer
     identity = located["frame"]
     frame_point = located["frame_point"]
@@ -690,13 +841,17 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
             timeout_s=SETTLE_TIMEOUT_S, width=width, height=height,
             baseline_hash=before_hash, vm_id=vm_id)
     except Exception as exc:
+        # The click may already have been dispatched; the row says so.
+        error_class = _error_class(exc)
         answer = dict(located, ok=False, clicked=dispatched, click_ok=False,
-                      click_error_class="console", error_class="console",
+                      click_error_class=error_class, error_class=error_class,
                       error=f"the click path failed: {exc}")
+        answer.pop("annotated_crop", None)
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False)
+               ok=False, category="console_input", error_class=error_class)
         raise
     answer = dict(located)
+    answer.pop("annotated_crop", None)
     answer["clicked"] = True
     answer["click_ok"] = True
     answer["click"] = click
@@ -709,7 +864,7 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     # The settle's frame is the POST-CLICK frame the issue asks for. The
     # settle only carries an image on a STABLE outcome, so an unchanged or
     # deadline settle is completed with a fresh capture; if that capture
-    # fails too, the answer says so explicitly rather than looking complete.
+    # fails too, the answer says so rather than looking complete.
     final = wait.get("image")
     if final is not None:
         answer["final_frame"] = final
@@ -717,23 +872,28 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer["final_frame_source"] = "settle"
     else:
         try:
-            final, final_meta, _fh, _fe = _observe(cfg, vm_name, vm_id)
-        except Exception as exc:
-            answer["final_frame_error"] = (
-                f"the post-click frame could not be captured: {exc}")
-        else:
-            # The fallback capture is a LATER observation than the settle, so
-            # it reports its OWN hash and canonical identity - the settle's
-            # hash stays in after_hash. A consumer can therefore always tie
-            # the returned image to the observation that produced it.
-            answer["final_frame"] = final
-            answer["final_frame_hash"] = str(final_meta.get("frame_hash") or "")
-            answer["final_frame_identity"] = {
-                "vm_id": str(final_meta.get("vm_id") or ""),
-                "vm_name": str(final_meta.get("vm_name") or ""),
-                "width": int(final_meta.get("width") or 0),
-                "height": int(final_meta.get("height") or 0),
-            }
-            answer["final_frame_source"] = "capture"
-    _audit(cfg, "hyperv_console_click_target", vm_name, target, answer)
+            final, final_meta, _fid, _fhead = _observe(cfg, vm_name, vm_id)
+        except GrounderError as exc:
+            # The click DID happen; only the evidence is missing, so the
+            # answer is an honest partial-action failure.
+            answer["ok"] = False
+            answer["click_ok"] = False
+            answer["final_frame_error"] = exc.message
+            answer["error"] = exc.message
+            answer["error_class"] = _error_class(exc)
+            _audit(cfg, "hyperv_console_click_target", vm_name, target,
+                   answer, ok=False, category="console_input",
+                   error_class=answer["error_class"])
+            return answer
+        answer["final_frame"] = final
+        answer["final_frame_hash"] = str(final_meta.get("frame_hash") or "")
+        answer["final_frame_identity"] = {
+            "vm_id": str(final_meta.get("vm_id") or ""),
+            "vm_name": str(final_meta.get("vm_name") or ""),
+            "width": int(final_meta.get("width") or 0),
+            "height": int(final_meta.get("height") or 0),
+        }
+        answer["final_frame_source"] = "capture"
+    _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
+           category="console_input")
     return answer
