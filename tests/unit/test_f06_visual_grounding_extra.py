@@ -1136,3 +1136,59 @@ def test_the_timeout_precedence_reaches_the_error_class(monkeypatch,
 
     assert answer["status"] == "timeout", answer
     assert answer["error_class"] == "timeout", answer
+
+
+def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
+        monkeypatch):
+    """AC4: the budget bounds the STREAM, not just the wait for it.
+
+    An HTTP client's read timeout bounds the inactivity BETWEEN reads, so a
+    backend that keeps dribbling bytes could hold the call open past the
+    budget the caller was promised — the byte cap limits bytes, not
+    elapsed time. The deadline is therefore enforced while the body
+    streams."""
+    import httpx2
+
+    grounding = _grounding("extra streaming deadline")
+
+    class _Response:
+        status_code = 200
+        request = None
+
+        def iter_bytes(self):
+            # A slow drip: each chunk arrives well inside the client's
+            # read timeout, but the whole answer takes longer than the
+            # aggregate budget.
+            for _ in range(200):
+                time.sleep(0.05)
+                yield b"x" * 8
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response()
+
+    monkeypatch.setattr(httpx2, "Client", _Client)
+
+    started = time.monotonic()
+    with pytest.raises(grounding.GrounderError) as caught:
+        grounding._post_json("http://127.0.0.1:9/v1/chat/completions", {},
+                             {}, 1)
+    elapsed = time.monotonic() - started
+
+    assert caught.value.status == "timeout", caught.value
+    assert elapsed < 5, (elapsed, caught.value)

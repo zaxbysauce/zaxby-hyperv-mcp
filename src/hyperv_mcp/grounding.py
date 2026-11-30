@@ -151,8 +151,20 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     The response body is read through a STREAM with an explicit cap, so an
     oversized answer is refused while it is being received instead of
     after it has been buffered in full.
+
+    ``timeout_s`` is the REMAINING aggregate budget, and it is enforced
+    WHILE the body streams: an HTTP client's read timeout bounds the
+    inactivity BETWEEN reads, not the elapsed time, so a backend that keeps
+    dribbling bytes could otherwise hold the call open past the budget the
+    caller was promised. The deadline is therefore checked on every chunk
+    and once more after the last one.
     """
     import httpx2
+
+    started = time.monotonic()
+
+    def _expired() -> bool:
+        return time.monotonic() - started > timeout_s
 
     with httpx2.Client(timeout=timeout_s) as client:
         with client.stream("POST", url, json=payload,
@@ -168,12 +180,22 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
                     request=response.request, response=response)
             body = bytearray()
             for chunk in response.iter_bytes():
+                if _expired():
+                    raise GrounderError(
+                        STATUS_TIMEOUT,
+                        "the grounding backend's answer exceeded the "
+                        "aggregate budget while it was streaming")
                 if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
                     raise GrounderError(
                         STATUS_UNAVAILABLE,
                         "the grounding backend's answer exceeds the "
                         "response cap")
                 body += chunk
+            if _expired():
+                raise GrounderError(
+                    STATUS_TIMEOUT,
+                    "the grounding backend's answer exceeded the aggregate "
+                    "budget while it was streaming")
     return json.loads(bytes(body))
 
 
