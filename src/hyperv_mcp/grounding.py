@@ -383,13 +383,24 @@ def _raw_point(answer: dict) -> Any:
 
 
 def _model_size(answer: dict) -> tuple[int, int] | None:
+    """The image size the backend reported, or None when it is unusable.
+
+    A JSON number may decode to a non-finite float (``1e999`` is infinity),
+    and ``int(float("inf"))`` raises ``OverflowError`` - which is neither a
+    ``TypeError`` nor a ``ValueError``. Such a dimension is malformed
+    backend data, so it is refused here rather than allowed to escape the
+    answer path.
+    """
     for key in ("model_size", "image_size"):
         value = answer.get(key)
         if isinstance(value, (list, tuple)) and len(value) == 2:
             try:
-                return int(value[0]), int(value[1])
-            except (TypeError, ValueError):
+                size = (int(value[0]), int(value[1]))
+            except (TypeError, ValueError, OverflowError):
                 return None
+            if size[0] <= 0 or size[1] <= 0:
+                return None
+            return size
     return None
 
 
@@ -912,7 +923,14 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             failure, failure_class = _note_failure(
                 failure, failure_class, failed, failed_class)
             continue
-        decoded = _model_answer(raw)
+        try:
+            decoded = _model_answer(raw)
+        except Exception:
+            # A malformed answer is a STATUS, never an escape: the terminal
+            # path must end with an audited result.
+            failure, failure_class = _note_failure(
+                failure, failure_class, STATUS_UNAVAILABLE, "transport")
+            continue
         found = decoded.get("found")
         if found is False:
             not_found = True
@@ -925,7 +943,10 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             failure, failure_class = _note_failure(
                 failure, failure_class, STATUS_UNAVAILABLE, "transport")
             continue
-        model_size = _model_size(decoded)
+        try:
+            model_size = _model_size(decoded)
+        except Exception:
+            model_size = None
         if model_size is None:
             # The image size is only the qwen25vl adapter's divisor; the
             # normalized adapter does not use it, so its absence is not a

@@ -1194,3 +1194,33 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
     # The budget is ONE second: the call must end promptly even though the
     # transport is stuck inside a single blocking read.
     assert elapsed < 2.5, (elapsed, caught.value)
+
+
+def test_a_non_finite_model_size_is_a_malformed_answer(monkeypatch, tmp_path):
+    """AC3: a non-finite dimension is malformed backend data.
+
+    A JSON number may decode to infinity (`1e999`), and `int(inf)` raises
+    OverflowError - neither a TypeError nor a ValueError, so the malformed
+    answer path let it escape: the call ended with an exception, no status
+    and no audit row."""
+    grounding = _grounding("extra non-finite model size")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding,
+                      [{"found": True, "point": [240, 135],
+                        "image_size": [1e999, 1]}])
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert "point" not in answer, answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert len(locate_rows) == 1, rows
+    assert locate_rows[0]["ok"] is False, locate_rows[0]
