@@ -73,6 +73,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import time
 
 import pytest
@@ -85,8 +86,35 @@ from test_f06_visual_grounding import (
     _cfg,
     _grounding,
     _install_backend,
-    _install_fleet,
 )
+from test_f06_visual_grounding import _install_fleet as _install_fleet_by_name
+
+
+def _install_fleet(monkeypatch, vms, hashes, **kwargs):
+    """The frozen fleet, with a capture that resolves a GUID as well.
+
+    FB-017: the fallback post-click capture now captures by the clicked
+    frame's canonical `vm_id`, which is what the production capture does
+    (it addresses the VM by its GUID). The frozen fake looks the VM up by
+    `vm_id or vm_name`, so it can only answer a NAME - with the pin in
+    place the fallback capture raised a lookup failure and every click
+    looked like a partial action. This wrapper resolves a GUID to its VM
+    the way the console layer does, so the fleet keeps answering the
+    capture the module actually asks for."""
+    from hyperv_mcp import console as cm
+
+    state = _install_fleet_by_name(monkeypatch, vms, hashes=hashes, **kwargs)
+    by_id = {guid: name for name, guid in vms.items()}
+    real = cm.screenshot
+
+    def fake_shot(cfg, vm_name="", width=0, height=0, save_path="",
+                  vm_id="", **rest):
+        name = by_id.get(vm_id) or vm_name
+        return real(cfg, name, width=width, height=height,
+                    save_path=save_path, vm_id="", **rest)
+
+    monkeypatch.setattr(cm, "screenshot", fake_shot)
+    return state
 
 
 def _answer(point=None, found=True):
@@ -1139,6 +1167,18 @@ def test_the_timeout_precedence_reaches_the_error_class(monkeypatch,
     assert answer["error_class"] == "timeout", answer
 
 
+def _live_grounding_workers(before: set) -> list:
+    """The `grounding-backend` worker threads that are still running.
+
+    The exchange runs on a worker thread named `grounding-backend`, so the
+    thread's own liveness is the evidence that the abandoned exchange
+    ended. `before` holds the identities of the workers that were already
+    running when the call started, so only the worker THIS call started is
+    observed."""
+    return [t.name for t in threading.enumerate()
+            if t.name == "grounding-backend" and t.ident not in before]
+
+
 def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
         monkeypatch):
     """AC4: the budget bounds the STREAM, not just the wait for it.
@@ -1147,10 +1187,16 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
     backend that keeps dribbling bytes could hold the call open past the
     budget the caller was promised — the byte cap limits bytes, not
     elapsed time. The deadline is therefore enforced while the body
-    streams."""
+    streams.
+
+    FB-013: the deadline alone is not the whole claim. The abandoned
+    exchange must be RELEASED, so the blocking read ends and the worker
+    thread EXITS: a timeout that returns promptly while the worker keeps
+    its socket open passes the elapsed-time check and still leaks."""
     import httpx2
 
     grounding = _grounding("extra streaming deadline")
+    released = threading.Event()
 
     class _Response:
         status_code = 200
@@ -1160,8 +1206,10 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
             # A BLOCKING read: the first chunk never arrives inside the
             # budget, so a check that only runs BETWEEN chunks would
             # never see it. The aggregate bound must end the call even
-            # though the transport is stuck inside one read.
-            time.sleep(30)
+            # though the transport is stuck inside one read. The read
+            # ends when the caller RELEASES the exchange, so a released
+            # exchange lets the worker finish.
+            released.wait(timeout=30)
             yield b"x" * 8
 
         def __enter__(self):
@@ -1174,6 +1222,11 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
         def __init__(self, *a, **k):
             pass
 
+        def close(self):
+            # The release reaches the client, and the client unblocks the
+            # read that is stuck inside the response.
+            released.set()
+
         def __enter__(self):
             return self
 
@@ -1185,6 +1238,8 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
 
     monkeypatch.setattr(httpx2, "Client", _Client)
 
+    before = {t.ident for t in threading.enumerate()
+              if t.name == "grounding-backend"}
     started = time.monotonic()
     with pytest.raises(grounding.GrounderError) as caught:
         grounding._post_json("http://127.0.0.1:9/v1/chat/completions", {},
@@ -1195,6 +1250,22 @@ def test_a_streaming_backend_cannot_outlive_the_aggregate_budget(
     # The budget is ONE second: the call must end promptly even though the
     # transport is stuck inside a single blocking read.
     assert elapsed < 2.5, (elapsed, caught.value)
+    # And the worker must END: the timeout is a bound on the exchange, not
+    # only on the wait for it. A caller that gets its timeout promptly while
+    # the worker keeps its socket open has leaked the exchange.
+    deadline = time.monotonic() + 5.0
+    alive = _live_grounding_workers(before)
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.05)
+        alive = _live_grounding_workers(before)
+    assert not alive, (
+        "the grounding-backend worker must have exited after the timeout; "
+        f"still alive: {alive}")
+    # The exchange must be RELEASED: the caller closes the client it
+    # published, and the blocked read ends.
+    assert released.is_set(), (
+        "the abandoned exchange must be released, or the worker keeps its "
+        "socket open")
 
 
 def test_a_non_finite_model_size_is_a_malformed_answer(monkeypatch, tmp_path):

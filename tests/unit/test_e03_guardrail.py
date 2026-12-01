@@ -32,18 +32,12 @@ from hyperv_mcp import operations, pswindows, statestore
 GUID = "e953c649-dcab-438d-9a54-3af74a82b624"
 
 
-def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
-    """Schema-level guardrail for the issue-#24 defect class: each member of
-    operations.DETACHABLE_TOOLS carries detach AND idempotency_key in its
-    input schema. RED on the pre-fix base (the schema check ran against a
-    server whose detachable tools declared neither), GREEN after the fix —
-    and GREEN means zero drift between the detachable set and the declared
-    parameters forever after.
+def _detachable_surfaces(tmp_path):
+    """The default tool surface and the CONFIGURED one.
 
     Issue #46 added two grounding tools to the detachable set. They are
-    registered ONLY when the operator configured the grounder block, so they
-    are checked against a CONFIGURED server: a detachable tool that is
-    absent from the default surface must still declare both parameters."""
+    registered ONLY when the operator configured the grounder block, so the
+    configured surface is the one that must carry every detachable tool."""
     p = tmp_path / "e03-guardrail-config.json"
     p.write_text(json.dumps({"allowed_vm_patterns": ["test-*"], "unrestricted": True}),
                  encoding="utf-8")
@@ -61,14 +55,56 @@ def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
     mod2 = importlib.reload(server_module)
     mod2.bootstrap({"HYPERV_MCP_CONFIG": str(configured)})
     tools2 = {t.name: t for t in asyncio.run(mod2.get_mcp().list_tools())}
+    return tools, tools2
+
+
+def _detachable_surface_gaps(default_tools: dict, configured_tools: dict) -> list:
+    """The detachable tools the CONFIGURED surface fails to register.
+
+    FB-018: the guardrail used to resolve a detachable tool with
+    `configured or default`, so a tool the CONFIGURED server failed to
+    register was validated from the DEFAULT surface and a
+    configured-registration regression stayed green. A tool the default
+    surface registers must ALSO be registered by the configured server; the
+    union fallback stays only for a tool the default surface does not have
+    (the grounding tools are absent from the default surface when the
+    grounder is not configured)."""
+    gaps = []
+    for name in sorted(operations.DETACHABLE_TOOLS):
+        if name in default_tools:
+            if name not in configured_tools:
+                gaps.append(name)
+        elif name not in configured_tools:
+            gaps.append(name)
+    return gaps
+
+
+def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
+    """Schema-level guardrail for the issue-#24 defect class: each member of
+    operations.DETACHABLE_TOOLS carries detach AND idempotency_key in its
+    input schema. RED on the pre-fix base (the schema check ran against a
+    server whose detachable tools declared neither), GREEN after the fix —
+    and GREEN means zero drift between the detachable set and the declared
+    parameters forever after.
+
+    Issue #46 added two grounding tools to the detachable set. They are
+    registered ONLY when the operator configured the grounder block, so they
+    are checked against a CONFIGURED server: a detachable tool that is
+    absent from the default surface must still declare both parameters."""
+    tools, tools2 = _detachable_surfaces(tmp_path)
 
     assert len(operations.DETACHABLE_TOOLS) == 16
+    gaps = _detachable_surface_gaps(tools, tools2)
+    assert not gaps, (
+        "defect-class guardrail: a detachable tool the DEFAULT surface "
+        "registers must also be registered by the CONFIGURED server; "
+        f"missing from the configured surface: {gaps}")
     missing = []
     for name in sorted(operations.DETACHABLE_TOOLS):
-        tool = tools2.get(name) or tools.get(name)
-        assert tool is not None, (
-            f"detachable tool {name!r} is registered in neither the default "
-            "nor the configured surface")
+        # The CONFIGURED surface is the one that carries every detachable
+        # tool (the gap check above proves it), so its schema is the one
+        # that is validated.
+        tool = tools2[name]
         props = (getattr(tool, "input_schema", None) or {}).get("properties", {})
         for param in ("detach", "idempotency_key"):
             if param not in props:
@@ -77,6 +113,44 @@ def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
         "defect-class guardrail: every detachable tool must declare both "
         f"coordination parameters; missing {missing}"
     )
+
+
+def test_the_detachable_guardrail_reports_a_configured_registration_gap(
+        tmp_path):
+    """FB-018: the guardrail must not MASK a configured-registration gap.
+
+    The rule the guardrail now applies is driven here with a broken
+    configured surface: the gap is REPORTED, even though the tool is
+    present in the default surface - which is exactly what the old union
+    fallback (`configured or default`) resolved silently."""
+    tools, tools2 = _detachable_surfaces(tmp_path)
+    victim = "hyperv_checkpoint_create"
+    assert victim in tools, (
+        "the fixture must drop a tool the DEFAULT surface registers")
+    assert victim in tools2, (
+        "the configured surface must register the tool before the "
+        "regression is simulated")
+
+    broken = {name: tool for name, tool in tools2.items() if name != victim}
+
+    assert _detachable_surface_gaps(tools, broken) == [victim], (
+        "a detachable tool the default surface registers and the configured "
+        "server drops must be reported as a gap")
+    # The OLD rule hid exactly this: the union fallback resolved the
+    # missing tool from the default surface, so the guardrail stayed green.
+    assert (broken.get(victim) or tools.get(victim)) is not None, (
+        "the union fallback must find the tool in the default surface - "
+        "that is what masked the configured-registration regression")
+    # The rule applied to the REAL surfaces: a tool the default surface
+    # registers must also be registered by the configured server.
+    for name in sorted(operations.DETACHABLE_TOOLS):
+        if name in tools:
+            assert name in tools2, (
+                f"detachable tool {name!r} is registered by the default "
+                "surface but NOT by the configured server")
+    # And the real surfaces are clean.
+    assert _detachable_surface_gaps(tools, tools2) == [], (
+        "the shipped surfaces register every detachable tool")
 
 
 class _FakePS:

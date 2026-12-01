@@ -24,6 +24,7 @@ import math
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -76,6 +77,24 @@ def _emit(line: str) -> None:
         logemit.log_line(f"[hyperv-mcp audit] {line}")
 
 
+@contextmanager
+def tool_context(tool: str):
+    """The CURRENT TOOL name, without an audit row.
+
+    The vm_lock scope resolver reads the current tool name to decide the
+    scope a call row carries, so a tool that declares a scope must be
+    NAMED while it runs. Some tools write their own audit row (the
+    grounding module does), and opening an operation for them would
+    duplicate that row - so this sets the name for the duration of the
+    block, resets it afterwards, and logs nothing.
+    """
+    token = vmlocks._current_tool.set(tool)
+    try:
+        yield
+    finally:
+        vmlocks._current_tool.reset(token)
+
+
 def log_operation(
     *,
     tool: str,
@@ -100,6 +119,23 @@ def log_operation(
     if _config is None:
         return
     r = credentials.redact
+
+    def _redact_value(value):
+        """Every STRING inside a structured result, redacted.
+
+        The result is a free-form structure - a status, a point, a frame
+        identity, and (for a partial action) the text of an exception - so
+        a secret can reach it nested inside a dict or a list. The
+        redaction is applied RECURSIVELY, or the filter would only cover
+        the top-level strings.
+        """
+        if isinstance(value, str):
+            return r(value)
+        if isinstance(value, dict):
+            return {k: _redact_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_redact_value(v) for v in value]
+        return value
     if agent_id is _UNSET_AGENT:
         # Direct/out-of-band callers (e.g. the pre-tool rejection writer) get
         # the same identity resolution as context-managed operations.
@@ -167,7 +203,7 @@ def log_operation(
         # None, and the API key and the backend response body never reach
         # them.
         "detail": None if detail is None else r(str(detail)),
-        "result": result,
+        "result": _redact_value(result),
     }
     _emit(json.dumps(record, ensure_ascii=False))
 

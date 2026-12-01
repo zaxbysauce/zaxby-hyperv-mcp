@@ -113,6 +113,14 @@ MAX_IMAGE_DIMENSION = 100_000
 #: How much of the grounding target is recorded in the audit row.
 TARGET_DETAIL_LIMIT = 256
 
+# The target is a BOUNDED string: it is interpolated into the request the
+# backend receives, so an unbounded target would let a caller put an
+# arbitrary amount of text into the prompt and into the egress. The bound
+# is ABOVE the length the frozen acceptance check exercises (a 5011-character
+# target must still be accepted and answered), so it caps the absurd
+# without narrowing the contract.
+MAX_TARGET_CHARS = 8192
+
 #: The settle window after a click, in milliseconds, and its deadline.
 SETTLE_STABLE_MS = 1500
 SETTLE_TIMEOUT_S = 30
@@ -887,13 +895,34 @@ def _region_shape(region: list[int] | None) -> tuple[int, int, int, int] | None:
     if not isinstance(region, (list, tuple)) or len(region) != 4:
         raise ValueError(
             "the requested region must be [left, top, right, bottom]")
-    try:
-        left, top, right, bottom = (int(v) for v in region)
-    except (TypeError, ValueError):
-        raise ValueError(
-            "the requested region must be [left, top, right, bottom]"
-        ) from None
+    for value in region:
+        # A BOOLEAN is not an integer here (`bool` is an `int` subclass),
+        # and a FRACTIONAL float is not one either: coercing either would
+        # search a rectangle the caller did not ask for.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                "the requested region must be [left, top, right, bottom] "
+                "of four INTEGERS"
+            )
+    left, top, right, bottom = (int(v) for v in region)
     return left, top, right, bottom
+
+
+def _validate_target(target: str) -> None:
+    """The target's LENGTH, before anything is captured or sent.
+
+    The target is interpolated into the request the backend receives, so
+    an unbounded target would let a caller put an arbitrary amount of text
+    into the prompt and into the egress. The limit is the caller's own
+    mistake, so it is the repository's shared invalid-input fault.
+    """
+    if not isinstance(target, str):
+        raise ValueError("the grounding target must be a string")
+    if len(target) > MAX_TARGET_CHARS:
+        raise ValueError(
+            f"the grounding target must be at most {MAX_TARGET_CHARS} "
+            "characters"
+        )
 
 
 def _validate_region_bounds(box: tuple[int, int, int, int], meta: dict) -> None:
@@ -1144,6 +1173,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         # the capture: an empty or malformed region must never be read as
         # "no region", which would send the whole frame to the backend.
         box = _region_shape(region)
+        _validate_target(target)
         frame, meta, identity, head = _observe(cfg, vm_name, vm_id)
         if box is not None:
             # The region's BOUNDS are validated against the OBSERVED frame
@@ -1499,7 +1529,18 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer["final_frame_source"] = "settle"
     else:
         try:
-            final, final_meta, _fid, _fhead = _observe(cfg, vm_name, vm_id)
+            # The fallback frame must belong to the VM that was CLICKED:
+            # the capture is taken by the clicked frame's canonical vm_id,
+            # and a frame that resolves to another VM is refused rather
+            # than reported as this action's evidence.
+            clicked_id = str((identity or {}).get("vm_id") or vm_id or "")
+            final, final_meta, _fid, _fhead = _observe(
+                cfg, vm_name, clicked_id)
+            captured_id = str((_fid or {}).get("vm_id") or "")
+            if captured_id and clicked_id and captured_id != clicked_id:
+                raise GrounderError(
+                    STATUS_UNAVAILABLE,
+                    "the post-click frame belongs to a different VM")
         except GrounderError as exc:
             # The click DID happen; only the evidence is missing, so the
             # answer is an honest partial-action failure.

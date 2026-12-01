@@ -64,6 +64,37 @@ def _bootstrapped_schemas(tmp_path):
                  for t in asyncio.run(mod.get_mcp().list_tools())}
 
 
+def _bootstrapped_schemas_configured(tmp_path):
+    """The inventory of the CONFIGURED surface (issue #46).
+
+    The grounding tools exist only when the operator configured the
+    grounder block, so the OPTIONAL scope table can only be checked against
+    a surface that HAS them."""
+    p = tmp_path / "census-guardrail-configured.json"
+    p.write_text(json.dumps({
+        "allowed_vm_patterns": ["test-*"], "unrestricted": True,
+        "grounder": {"base_url": "http://127.0.0.1:9/v1", "model": "m",
+                     "api_key_env": "CENSUS_KEY", "coord_format": "qwen25vl",
+                     "timeout_s": 5, "samples": 3},
+    }), encoding="utf-8")
+    mod = importlib.reload(server_module)
+    mod.bootstrap({"HYPERV_MCP_CONFIG": str(p)})
+    return mod, {t.name: (getattr(t, "input_schema", None) or {})
+                 for t in asyncio.run(mod.get_mcp().list_tools())}
+
+
+def _merged_scope_map(mod) -> dict:
+    """The scope map the server consults: the default table plus the optional one."""
+    scopes = dict(mod.TOOL_SCOPES)
+    scopes.update(getattr(mod, "OPTIONAL_TOOL_SCOPES", {}) or {})
+    return scopes
+
+
+def _stale_scope_entries(scopes: dict, inventory) -> list:
+    """The scope entries that name a tool the inventory does not register."""
+    return sorted(set(scopes) - set(inventory))
+
+
 def test_host_capabilities_match_helper_report():
     """Kills census mutant M1: a capability added to the host side
     (uia.BASE_CAPABILITIES / ELECTRON_CAPABILITY) with no counterpart in
@@ -129,16 +160,60 @@ def test_lease_citing_tools_have_a_scope_entry(tmp_path):
     # they are absent from the default surface and a static TOOL_SCOPES entry
     # for them would read as stale. The lease gate and the vm_lock scope
     # resolver consult BOTH tables, so the scope coverage is the same.
-    scopes = dict(mod.TOOL_SCOPES)
-    scopes.update(getattr(mod, "OPTIONAL_TOOL_SCOPES", {}) or {})
+    scopes = _merged_scope_map(mod)
     leased = {name for name, sch in schemas.items()
               if "lease_id" in sch.get("properties", {})}
     missing = sorted(leased - set(scopes) - _LEASE_SUBJECT_TOOLS)
     assert not missing, (
         "lease-citing tools with no TOOL_SCOPES entry (the lease gate is a "
         f"silent no-op for them): {missing}")
-    stale = sorted(set(mod.TOOL_SCOPES) - set(schemas))
-    assert not stale, f"stale TOOL_SCOPES entries: {stale}"
+    # FB-019: the STALE check must cover the OPTIONAL table too, and the
+    # inventory it is checked against must be the CONFIGURED one - the
+    # grounding tools are registered only when the grounder is configured,
+    # so a scope entry naming a tool the configured server does not
+    # register is a stale entry this census has to catch.
+    _, configured = _bootstrapped_schemas_configured(tmp_path)
+    stale = _stale_scope_entries(scopes, configured)
+    assert not stale, f"stale scope entries: {stale}"
+
+
+def test_the_optional_scope_table_is_checked_against_the_configured_inventory(
+        tmp_path):
+    """FB-019: the OPTIONAL scope table must not be checked against a
+    surface that cannot hold it.
+
+    The census booted WITHOUT a grounder, so the grounding tools were
+    absent from the inventory and the optional table was never validated: a
+    stale OPTIONAL entry (a tool the configured server does not register)
+    passed the whole census. The inventory is therefore taken a SECOND time
+    with the grounder CONFIGURED, and the MERGED scope map is checked
+    against it."""
+    mod, configured = _bootstrapped_schemas_configured(tmp_path)
+    scopes = _merged_scope_map(mod)
+
+    # The shipped tables are clean against the configured inventory.
+    assert _stale_scope_entries(scopes, configured) == [], (
+        "the shipped scope map must name registered tools only")
+    # The rule applied to the REAL surfaces: every merged scope entry must
+    # name a tool the CONFIGURED server registers.
+    for name in scopes:
+        assert name in configured, (
+            f"scope entry {name!r} names a tool the configured server does "
+            "not register")
+    # The grounding tools ARE in the configured inventory, and their scope
+    # entry is on the optional table - which is why the check needs the
+    # configured surface.
+    assert "hyperv_console_click_target" in configured, (
+        "the configured surface must register the grounding tools")
+    assert mod.OPTIONAL_TOOL_SCOPES.get("hyperv_console_click_target") == "console", (
+        "the grounding click carries the console scope on the optional table")
+    # A stale OPTIONAL entry IS caught by the merged check.
+    stale = dict(scopes)
+    stale["hyperv_console_click_target_typo"] = "console"
+    assert _stale_scope_entries(stale, configured) == [
+        "hyperv_console_click_target_typo"], (
+        "an optional entry naming a tool the configured server does not "
+        "register must be reported as stale")
 
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 SCHEMA_VERSION = 1
 
@@ -1046,6 +1047,19 @@ class Config:
                     raise ConfigError(
                         "grounder.base_url must be an http:// or https:// URL "
                         "naming an OpenAI-compatible endpoint"
+                    )
+                # The route "/chat/completions" is APPENDED to this URL, so
+                # a URL without a host, or one carrying a query or a
+                # fragment, would produce an unusable request.
+                parts = urlsplit(trimmed)
+                if not parts.hostname:
+                    raise ConfigError(
+                        "grounder.base_url must name a host"
+                    )
+                if parts.query or parts.fragment:
+                    raise ConfigError(
+                        "grounder.base_url must not carry a query or a "
+                        "fragment: the request route is appended to it"
                     )
             if key == "api_key_env" and not _ENV_NAME_RE.fullmatch(trimmed):
                 raise ConfigError(

@@ -25,6 +25,7 @@ and runtime provenance (PowerShell probe, config digest, git revision).
 """
 
 import argparse
+import base64
 import dataclasses
 import importlib.metadata
 import json
@@ -1886,12 +1887,20 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
 
         cfg = _cfg()
         try:
-            if confirm is None:
-                answer = grounding.locate(cfg, vm, target, region=region,
-                                          vm_id=vm_id)
-            else:
-                answer = grounding.click_target(cfg, vm, target, region=region,
-                                                vm_id=vm_id, confirm=confirm)
+            # The vm_lock scope resolver reads the CURRENT TOOL name, so
+            # the grounding click's call row must carry the `console` scope
+            # this PR declares for it. The context is CONTEXT-ONLY: the
+            # grounding module writes its own audit row, so opening an
+            # operation here would duplicate it.
+            with auditlog.tool_context(tool):
+                if confirm is None:
+                    answer = grounding.locate(cfg, vm, target, region=region,
+                                              vm_id=vm_id)
+                else:
+                    answer = grounding.click_target(cfg, vm, target,
+                                                    region=region,
+                                                    vm_id=vm_id,
+                                                    confirm=confirm)
         except Exception as exc:
             # An invalid region, a missing confirmation and a disabled
             # console_input category are the repository's SHARED faults:
@@ -1903,6 +1912,12 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         # pre-click observation stays in the metadata's frame block).
         final = answer.pop("final_frame", None)
         if final is not None:
+            # The image travels as image content AND as a base64 field in
+            # the metadata: a DETACHED run persists the metadata text
+            # only, so an image that lived only in an image content block
+            # would be lost from the stored result.
+            answer["final_frame_png_b64"] = base64.b64encode(
+                final.encoded).decode("ascii")
             return errors.success_result([
                 Image(data=final.encoded, format=final.pil_format)
                 .to_image_content(),
@@ -1913,6 +1928,11 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         # caller can see what the answer refers to.
         crop = answer.pop("annotated_crop", None)
         if crop:
+            # The same reason as the post-click frame above: the DETACHED
+            # path keeps the metadata text, so the evidence travels in it
+            # as well as in the image content block.
+            answer["annotated_crop_png_b64"] = base64.b64encode(
+                crop).decode("ascii")
             return errors.success_result([
                 Image(data=crop, format="png").to_image_content(),
                 answer,
