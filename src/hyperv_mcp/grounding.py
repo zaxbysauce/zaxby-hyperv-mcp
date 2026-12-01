@@ -174,6 +174,13 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     finishes a connect after the release closes the stream it just opened
     and refuses to run the request on it.
 
+    The TLS handshake is one step further along the same road: it DETACHES
+    the socket it is given and returns a NEW stream wrapping the TLS
+    socket, so closing the recorded raw stream reaches nothing. The
+    recorded stream therefore also records what the handshake upgrades it
+    into (see :class:`_RecordingStream`), and the upgraded socket is
+    closed and refused the same way.
+
     Without that, a backend that dribbles one HEADER byte at a time held
     the worker (and its socket) for as long as it kept dribbling — measured
     at 12+ seconds against a 1-second budget, because the deadline check
@@ -243,6 +250,63 @@ def _release(outcome: dict[str, Any]) -> None:
         pass
 
 
+class _RecordingStream:
+    """A network stream that records the stream it is upgraded into.
+
+    The TLS handshake DETACHES the socket it is given and returns a NEW
+    stream wrapping the TLS socket (`httpcore2._backends.sync.SyncStream.
+    start_tls` calls `ssl_context.wrap_socket`, which detaches). A release
+    that only knows the raw TCP stream therefore cannot reach the socket
+    the request actually runs on: closing the recorded raw stream is a
+    no-op on a detached socket, and the client holds no connection yet, so
+    closing the client is a no-op too. The exchange then runs on a socket
+    nobody can close.
+
+    This wrapper forwards to the inner stream and records the UPGRADED
+    one, so the release reaches it as well.
+    """
+
+    def __init__(self, inner: Any, outcome: dict[str, Any]) -> None:
+        self._inner = inner
+        self._outcome = outcome
+
+    def _record(self, stream: Any) -> Any:
+        streams = self._outcome.setdefault("streams", [])
+        streams.append(stream)
+        if self._outcome.get("released"):
+            # The caller gave up while the handshake was in flight. The
+            # upgraded socket exists now, so it can be closed: nobody may
+            # run the request on a socket the caller has already
+            # abandoned.
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 - a failed close is not fatal
+                pass
+            raise GrounderError(
+                STATUS_TIMEOUT,
+                "the grounding backend did not answer within the aggregate "
+                "budget")
+        return stream
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._inner.read(max_bytes, timeout)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._inner.write(buffer, timeout)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+    def start_tls(self, ssl_context: Any, server_hostname: str | None = None,
+                  timeout: float | None = None) -> Any:
+        upgraded = self._inner.start_tls(ssl_context, server_hostname,
+                                         timeout)
+        return self._record(upgraded)
+
+
 class _ReleasingBackend:
     """The network backend that closes a socket the caller gave up on.
 
@@ -252,6 +316,10 @@ class _ReleasingBackend:
     backend records every stream it opens, so the caller can close it, and
     refuses to run the request on a stream that was opened after the
     release.
+
+    The stream it hands back also records what the TLS handshake upgrades
+    it into, because the handshake detaches the socket and returns a NEW
+    one — see :class:`_RecordingStream`.
 
     The real backend is wrapped rather than replaced, so the transport's
     own connect, TLS and socket-option behaviour is unchanged.
@@ -277,7 +345,7 @@ class _ReleasingBackend:
                 STATUS_TIMEOUT,
                 "the grounding backend did not answer within the aggregate "
                 "budget")
-        return stream
+        return _RecordingStream(stream, self._outcome)
 
     def connect_tcp(self, host: str, port: int, timeout: float | None = None,
                     local_address: str | None = None,

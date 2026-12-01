@@ -2167,3 +2167,273 @@ def test_the_mutating_map_docstrings_name_the_optional_scope_table():
             if "mutating map" in doc:
                 assert "OPTIONAL_TOOL_SCOPES" in doc, (rel, doc)
         assert any("OPTIONAL_TOOL_SCOPES" in d for d in docs), rel
+
+
+# A self-signed certificate for 127.0.0.1, used only by the TLS-window
+# regression below. It is a TEST fixture: the key is public in this file
+# and the server binds to the loopback interface only.
+_TLS_CERT = """-----BEGIN CERTIFICATE-----
+MIIDCTCCAfGgAwIBAgIUBov8HqqZRsT/smwAcwKjtKIxNuIwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MTIwMTA4NDkwNVoXDTI2MTIw
+MzA4NDkwNVowFDESMBAGA1UEAwwJMTI3LjAuMC4xMIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEApW18x9NwRjv8w+0olOHaylxqDeCoSj1oxpuydunBu9UV
+OxMzfp6oyaumF3g4OMG5RJpdTpzdt3rzxpm6lmXVVhrvNZ13isYZ25Q8bngL0M4V
+Jjh0Nv2ua3RymN6VQ8wxDOccdAVOXIFRYXYNxMzpZ9hMHrauN6SJN1/+ahyD4miY
+QBYR5QWmyuMKLUPnanUdsU973fdN3S3cRGDp2PuLzVE3a0HzOkgtlnt93c1yOBPp
+bphVwafnvdDg52cmxHe4qBTT1wikysoB9eoNYUF9JRM8luq3dWJ2IL3iDkhfTlFH
+CxSp3okZ9jmBjrhKzL12zVUCoYliTXnOPP8uBbGn1wIDAQABo1MwUTAdBgNVHQ4E
+FgQU/nIUDZVSBT9CiDRyBlj6rUWkcUIwHwYDVR0jBBgwFoAU/nIUDZVSBT9CiDRy
+Blj6rUWkcUIwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAkIeH
+2uon5Z5WYgju2XYlslugIe9/yBKGiirDJUUXwJEokYRfs64sUwHe5A2sR/vcYFI4
+n1AvOBGeMJRUV0mMCyHt85QIvZytPyWK+WuVBD2nlvw94iOtIm3NwmAwH86dllqa
+z4YBwLPpzqQ7RChmQ8Oh0cnxjrwmBh4MTDe6UPv9boGGKss2bNcGj07r07O0WUSg
+8tWbPUPbPIlBConbcAih8QztB9H9nYMEHCKfJdYYxLpQG8Oj92p3cS6sHIgG5pj8
+YKfdFGlwKrOZarrJ+1S5GcHE1PBzpuCPY1b2t4lXJdHjMN+/s4DkLcizsS67hrZk
+lZ++afAP4KOEkrktZQ==
+-----END CERTIFICATE-----
+"""
+
+_TLS_KEY = """-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQClbXzH03BGO/zD
+7SiU4drKXGoN4KhKPWjGm7J26cG71RU7EzN+nqjJq6YXeDg4wblEml1OnN23evPG
+mbqWZdVWGu81nXeKxhnblDxueAvQzhUmOHQ2/a5rdHKY3pVDzDEM5xx0BU5cgVFh
+dg3EzOln2Ewetq43pIk3X/5qHIPiaJhAFhHlBabK4wotQ+dqdR2xT3vd903dLdxE
+YOnY+4vNUTdrQfM6SC2We33dzXI4E+lumFXBp+e90ODnZybEd7ioFNPXCKTKygH1
+6g1hQX0lEzyW6rd1YnYgveIOSF9OUUcLFKneiRn2OYGOuErMvXbNVQKhiWJNec48
+/y4FsafXAgMBAAECggEAASVDc8d2jmie76UQ9Ar7rrgPcfN9fC91rh5o5iLomQo4
+4JUESnBYfzZa6uxbCKWVc1tVob7mAtMX+hGZda4p2TP24RpV4sD2xTWpv3gXA4X8
+e9cbPZWUeMuweXeHysA7Z2P4Ufixb2Q5MeFqkf4l8Ev9UZ8hO2MTzNgzf6edOtr3
+Yk0QeG7qmBMrkTAqfjYoi1sstM8+UM8HDQSQJXiKoDf6hmj6kG9uhZztFO8JQ/YO
+7OUkz+rbV4L3qmoMzLVvFJny+O+z6K1QHS6+LNgYB7qqIYAApsTaunEKTxcvGIZ9
+WqqYWEbTZhkyXel/14urUvmSQoo2yTj732yeLeBPjQKBgQDUExJSYjJ62tGXDLh6
+5w75jVmHacSN5LSYh32k+VBUBPnH2AyxsAVhc3sLn0F+wg0wKL66rh1BhemFxphV
+LTWCkECltS5t/BuU2ePIqmbGKEW4xLoNlBymI8uKO6IUOId/pDI7XPENX5P4pciX
+AQk1PeYBJd8yQjS4rW6HSCN7rQKBgQDHsQoU+Jgdjv2gbYErDfvy9oXC0s39hTT+
+5N+amGTvVs7KRGwUpl+W/l2ZJrHR/loVht5gqL2NeRGoARj4FatwFG15sKegvCEl
+qVBugFzOl0B6m95o84ITsv6Ef+vaPorDdZRMu8lOuRiIkQPFogyz5Nt1nx9tYHt2
+6sOMa3yiEwKBgGLBNsjyPTuEZhEGtWlV6109+zDZidPhak+U2GdYSZW2c3IiI1ci
+9n54vhWdZWxXhLimYJqhtbHrX+ERp6ISWVahQdloU2SX/2gDRtUMtKsV2dG+mjz0
+eZrMFF4cgs8Tu9Uuas3F6+IkXc1ttcjLjLQkTNTAA/1tYwuUh2GrsApJAoGBAKfp
+SuP1YNtB+Cwkx/8vBBL5jeITJhiuILDQPOEekYjbAoj73bHDcA9kFcoIym8cJB2D
+yYuXd8P08I7HVXqNphlZY/B2RY2Xg3vKkhJIp0Ej15kBZZP0ZgUwdmltsyFRg5b1
+UFzxbkVeyK1U2sodB/dgUdTmlyN+hHKq1wFFBIi3AoGADgPkemXQuzEJRVNYkzrE
+VjoZs6OXHOMbpTacUIzee4rwFYyJ59pj1tE7mLnLdlCw8DbudQz1GvWsbtDX8bnV
+uK5qvLD43nGKGECuf7hJQVe6SQN8wNcgZ7WrUCPMGjwdHekIp67yuG97AQscaF8Q
+Y3PAwETHah3vG6WBIqQxOZg=
+-----END PRIVATE KEY-----
+"""
+
+
+def test_a_release_during_the_tls_handshake_closes_the_socket(
+        monkeypatch, tmp_path):
+    """O8: the release must reach the socket the TLS handshake creates.
+
+    The TLS handshake DETACHES the socket it is given and returns a NEW
+    stream wrapping the TLS socket, so a release that only knows the raw
+    TCP stream closes a socket that is no longer the one: closing the
+    recorded raw stream is a no-op on a detached socket, and closing the
+    client is a no-op too while the client holds no connection. The
+    exchange then runs on a socket nobody can close, and the worker
+    outlives the budget — the same defect class as the connect window,
+    one step later. HTTPS is the normal setup for an external endpoint
+    that receives an API key.
+
+    The backend here trickles the handshake's response so the client's
+    handshake is still in flight when the caller's budget expires (a
+    silent server would hit the socket's own read timeout instead)."""
+    import socket
+    import ssl
+    import threading
+
+    grounding = _grounding("extra release during the tls handshake")
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text(_TLS_CERT, encoding="ascii")
+    key.write_text(_TLS_KEY, encoding="ascii")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    server_port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        try:
+            tls = context.wrap_socket(conn, server_side=True)
+        except OSError:
+            return
+        try:
+            tls.recv(65536)
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            while not stop.is_set():
+                tls.sendall(b"X-a: b\r\n")
+                time.sleep(0.1)
+        except OSError:
+            pass
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+    # The RELAY is what makes the window: the client's handshake response
+    # arrives in small pieces with a gap between them, so the client's
+    # socket read never times out and the handshake stays in flight.
+    relay = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    relay.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    relay.bind(("127.0.0.1", 0))
+    relay.listen(4)
+    relay_port = relay.getsockname()[1]
+
+    def pump(source, sink, chunk, delay):
+        try:
+            while True:
+                data = source.recv(chunk)
+                if not data:
+                    break
+                sink.sendall(data)
+                if delay:
+                    time.sleep(delay)
+        except OSError:
+            pass
+        for sock in (source, sink):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def relay_main():
+        try:
+            client, _ = relay.accept()
+        except OSError:
+            return
+        try:
+            upstream = socket.create_connection(("127.0.0.1", server_port))
+        except OSError:
+            return
+        threading.Thread(target=pump, args=(client, upstream, 65536, 0),
+                         daemon=True).start()
+        threading.Thread(target=pump, args=(upstream, client, 64, 0.12),
+                         daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    threading.Thread(target=relay_main, daemon=True).start()
+
+    import httpx2
+
+    real_init = httpx2.HTTPTransport.__init__
+
+    def _init(self, *args, **kwargs):
+        # The certificate above is self-signed; the certificate check is
+        # not what this regression is about.
+        kwargs.setdefault("verify", False)
+        real_init(self, *args, **kwargs)
+
+    # The METHOD is patched, not the class: the module builds the
+    # transport itself, so replacing the class would break the call.
+    monkeypatch.setattr(httpx2.HTTPTransport, "__init__", _init)
+
+    before = {id(t) for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    try:
+        with pytest.raises(grounding.GrounderError) as caught:
+            grounding._post_json(f"https://127.0.0.1:{relay_port}/v1",
+                                 {"x": 1}, {}, 1.0)
+        assert caught.value.status == "timeout", caught.value
+
+        # The worker must END: the release has to reach the socket the
+        # handshake created, not the one it detached.
+        deadline = time.monotonic() + 15.0
+        alive = False
+        while time.monotonic() < deadline:
+            mine = [t for t in threading.enumerate()
+                    if t.name == "grounding-backend" and id(t) not in before]
+            if not mine:
+                alive = False
+                break
+            alive = True
+            time.sleep(0.05)
+        assert alive is False, (
+            "the abandoned grounding worker was still alive: the release "
+            "did not reach the socket the TLS handshake created")
+    finally:
+        stop.set()
+        for sock in (server, relay):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def test_the_release_reaches_the_socket_the_tls_handshake_creates():
+    """O8: the release must reach the socket the TLS handshake creates.
+
+    httpcore2's TLS handshake DETACHES the socket it is given and returns
+    a NEW stream wrapping the TLS socket. A release that only knows the
+    raw TCP stream therefore closes a socket that is no longer the one:
+    the raw socket is inert after the detach, and the client holds no
+    connection yet, so closing the client is a no-op too. The exchange
+    then runs on a socket nobody can close.
+
+    The seam is therefore pinned here directly: the backend's stream is
+    given a `start_tls` with httpcore2's shape (a different stream comes
+    back), the caller gives up while the handshake is in flight, and the
+    upgraded socket must be closed and the request refused."""
+    grounding = _grounding("extra release reaches the tls stream")
+
+    class _Stream:
+        """A stream with httpcore2's detach-and-upgrade shape."""
+
+        def __init__(self):
+            self.closed = False
+            self.upgraded = None
+
+        def close(self):
+            self.closed = True
+
+        def read(self, max_bytes, timeout=None):
+            return b""
+
+        def write(self, buffer, timeout=None):
+            return None
+
+        def get_extra_info(self, info):
+            return None
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            # The handshake detaches this socket and returns a NEW one.
+            self.upgraded = _Stream()
+            return self.upgraded
+
+    class _Backend:
+        def __init__(self):
+            self.raw = _Stream()
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None,
+                        socket_options=None):
+            return self.raw
+
+    outcome = {}
+    backend = grounding._ReleasingBackend(_Backend(), outcome)
+    stream = backend.connect_tcp("127.0.0.1", 443)
+
+    # The caller gives up while the handshake is in flight.
+    outcome["released"] = True
+
+    with pytest.raises(grounding.GrounderError) as caught:
+        stream.start_tls(object(), "backend.invalid", 1.0)
+    assert caught.value.status == "timeout", caught.value
+
+    upgraded = backend._inner.raw.upgraded
+    assert upgraded is not None, "the handshake never ran"
+    assert upgraded.closed is True, (
+        "the upgraded socket was not closed: the release reached the raw "
+        "stream, which the handshake had already detached")
