@@ -2136,3 +2136,34 @@ def test_a_transport_without_the_release_seam_is_refused_not_used(
                    if r.get("tool") == "hyperv_console_locate"]
     assert locate_rows, rows
     assert locate_rows[-1]["error_class"] == "transport", locate_rows[-1]
+
+
+def test_the_mutating_map_docstrings_name_the_optional_scope_table():
+    """FB-006: a docstring must not go stale when the code it describes moves.
+
+    This PR added `server.OPTIONAL_TOOL_SCOPES` and made the mutating
+    predicate consult it, so the statement "`TOOL_SCOPES` is the
+    authoritative mutating map" became false IN THIS PR. Both docstrings
+    that made it now name the optional table.
+
+    The check parses every docstring in the two modules and requires that
+    each one that talks about the mutating map also names the optional
+    table, and that each module names it at least once."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("src/hyperv_mcp/evidencejournal.py", "src/hyperv_mcp/server.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        docs = [ast.get_docstring(tree)]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef)):
+                docs.append(ast.get_docstring(node))
+        docs = [d for d in docs if d]
+        assert docs, rel
+        for doc in docs:
+            if "mutating map" in doc:
+                assert "OPTIONAL_TOOL_SCOPES" in doc, (rel, doc)
+        assert any("OPTIONAL_TOOL_SCOPES" in d for d in docs), rel
