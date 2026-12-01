@@ -467,3 +467,33 @@ def test_taskkill_tree_spawns_with_sanitized_env(monkeypatch):
     assert captured["env"] is not None, "_taskkill_tree spawned without env="
     assert not _env_has(captured["env"], "HYPERV_GUEST_PASSWORD")
     assert not _env_has(captured["env"], "HYPERV_MCP_HTTP_TOKEN")
+
+
+def test_child_env_drops_the_configured_grounder_api_key(monkeypatch):
+    """The grounding backend's credential is a secret too (issue #46).
+
+    The grounding block names the ENVIRONMENT VARIABLE that carries the
+    backend's API key, and the module reads it into an Authorization header.
+    A spawned child PowerShell process must not inherit it, exactly like
+    the HTTP token and the agent bearer tokens are not inherited."""
+    monkeypatch.setattr(
+        pswindows, "_config",
+        Config.from_dict({
+            "grounder": {
+                "base_url": "http://127.0.0.1:9/v1",
+                "model": "probe-model",
+                "api_key_env": "CUSTOM_GROUNDER_KEY",
+                "coord_format": "qwen3vl",
+            },
+        }),
+    )
+    monkeypatch.setenv("CUSTOM_GROUNDER_KEY", "sentinel-grounding-key")
+    env = pswindows.child_env()
+    assert not _env_has(env, "CUSTOM_GROUNDER_KEY"), (
+        "child_env kept the grounding backend's credential"
+    )
+    # Control: the case-insensitive match must hold for a lower-case key too.
+    monkeypatch.delenv("CUSTOM_GROUNDER_KEY", raising=False)
+    monkeypatch.setenv("custom_grounder_key", "sentinel-grounding-key")
+    env = pswindows.child_env()
+    assert not _env_has(env, "CUSTOM_GROUNDER_KEY")

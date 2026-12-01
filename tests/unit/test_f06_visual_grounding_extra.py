@@ -1295,3 +1295,43 @@ def test_a_badly_typed_divisor_is_malformed(monkeypatch, tmp_path,
     assert answer["status"] == "unavailable", answer
     assert "point" not in answer, answer
     assert fleet["clicks"] == [] and fleet["inputs"] == [], fleet
+
+
+def test_a_successful_click_is_audited_with_its_outcome(monkeypatch,
+                                                          tmp_path):
+    """AC6/AC7: the SUCCESSFUL click writes a row of its own.
+
+    The locate's row says nothing about the ACTION: the row that matters for
+    a completed model-proposed click is the one that names the dispatch, the
+    settle's STOP REASON and the hashes around it. Nothing else in the suite
+    pins the successful click's row, and the settle's reason was only ever
+    asserted as a substring of the answer blob - which the always-present
+    `stable` key satisfies whatever the reason actually was."""
+    grounding = _grounding("extra successful click audit")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64, "b" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    answer = grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    assert answer["ok"] is True, answer
+    assert answer["clicked"] is True, answer
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert len(click_rows) == 1, rows
+    row = click_rows[0]
+    assert row["ok"] is True, row
+    assert row["category"] == "console_input", row
+    assert row["result"]["status"] == "located", row
+    assert row["result"]["clicked"] is True, row
+    assert row["result"]["click_ok"] is True, row
+    # The settle's reason, pinned by VALUE: the substring check the frozen
+    # check uses is satisfied by the always-present `stable` key.
+    assert row["result"]["stop_reason"] == answer["stop_reason"], row
+    assert answer["stop_reason"], answer

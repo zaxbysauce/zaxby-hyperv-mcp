@@ -217,8 +217,9 @@ def child_env() -> dict[str, str]:
     a whitespace-padded config value still matches), the literal default
     HYPERV_MCP_HTTP_TOKEN name even when token_env is customized, every env
     variable named by http.agents (the per-agent bearer-token variables,
-    issue #10), and GIT_DIR/GIT_WORK_TREE (they would redirect the git
-    provenance probe).
+    issue #10), the configured grounder.api_key_env name (the grounding
+    backend's credential, issue #46), and GIT_DIR/GIT_WORK_TREE (they would
+    redirect the git provenance probe).
 
     The child always receives a PowerShell 5.1-only PSModulePath: pwsh7 module
     directories and empty entries are dropped, the 5.1 system module directory
@@ -234,10 +235,22 @@ def child_env() -> dict[str, str]:
     token_name = _config.http.token_env if _config is not None else HttpPolicy().token_env
     agents = _config.http.agents if _config is not None else {}
     agent_env_names = {name.strip().upper() for name in agents.values()}
+    # The grounding backend's credential travels in the environment variable
+    # the config names (issue #46). It is a secret like any other, so it
+    # must not be inherited by a spawned child PowerShell process.
+    grounder_key = ""
+    if _config is not None:
+        grounder = getattr(_config, "grounder", None)
+        if isinstance(grounder, dict):
+            grounder_key = str(grounder.get("api_key_env") or "").strip().upper()
+        elif grounder is not None:
+            grounder_key = str(
+                getattr(grounder, "api_key_env", "") or "").strip().upper()
     secret_names = (
         _SECRET_ENV_NAMES
         | {"HYPERV_MCP_HTTP_TOKEN", token_name.strip().upper()}
         | agent_env_names
+        | ({grounder_key} if grounder_key else set())
     )
     strip_names = secret_names | _GIT_ENV_NAMES
     for key in [k for k in env if k.upper() in strip_names]:
