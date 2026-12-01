@@ -24,6 +24,7 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 SCHEMA_VERSION = 1
 
@@ -43,6 +44,12 @@ _RESERVED_AGENT_IDS = {"local-cli"}
 # Config values must BE environment variable NAMES: a token pasted here would
 # otherwise be echoed to stderr by the missing-variable startup error.
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Issue #46: the coordinate adapters the grounding backend understands.
+# "qwen25vl" models (UI-TARS-1.5, OpenCUA) report ABSOLUTE PIXELS in their
+# own resized image; "qwen3vl" models (UI-Venus-1.5/2) report coordinates
+# NORMALIZED to 0..1000. The adapter is named by the operator, never
+# guessed from the endpoint.
+_GROUNDER_COORD_FORMATS = ("qwen25vl", "qwen3vl")
 # An http.allowed_hosts entry is a HOST the operator's clients dial: a
 # hostname, an IPv4 literal, an IPv6 literal (optionally bracketed), each
 # optionally with a port. A scheme, a path, a wildcard or whitespace is a
@@ -367,6 +374,29 @@ class CredentialProfile:
 
 
 @dataclass
+class GrounderConfig:
+    """The optional visual grounding backend (issue #46).
+
+    The backend is OFF unless this block is present: ``Config.grounder`` is
+    ``None`` without it, and the grounding tools are not registered at all.
+    The model is never hosted in-process - ``base_url`` names an external
+    OpenAI-compatible endpoint the operator runs (vLLM, llama.cpp, Ollama,
+    LM Studio, or a hosted service).
+
+    The API key is NEVER stored here: ``api_key_env`` names the ENVIRONMENT
+    VARIABLE that carries it, exactly like ``http.token_env`` and
+    ``credential_profiles[*].password_env``.
+    """
+
+    base_url: str = ""
+    model: str = ""
+    api_key_env: str = ""
+    coord_format: str = ""
+    timeout_s: float = 20.0
+    samples: int = 3
+
+
+@dataclass
 class Config:
     allowed_vm_patterns: list[str] = field(default_factory=list)
     host_read_roots: list[str] = field(default_factory=list)
@@ -441,6 +471,10 @@ class Config:
     # Issue #68 supplement (workstream C): classed admission knobs. Appended
     # last for the same positional-compat reason as the groups above.
     admission: AdmissionSettings = field(default_factory=AdmissionSettings)
+    # Issue #46: the optional visual grounding backend. None means the
+    # backend is DISABLED and the grounding tools are not registered at all.
+    # Appended last for the same positional-compat reason as the groups above.
+    grounder: GrounderConfig | None = None
 
     # -- loading ---------------------------------------------------------
 
@@ -980,6 +1014,99 @@ class Config:
             raise ConfigError(f"operations.{name} must be between {low} and {high}")
         object.__setattr__(target, name, value)
 
+    def _set_grounder(self, value: Any) -> None:
+        """Validate the optional grounder section (issue #46).
+
+        Every bound is checked at load time, in the same startup-fail shape
+        as the other optional sections: a misconfigured grounding backend
+        must fail loudly at load, not at the first click.
+
+        The API key is NEVER stored here - ``api_key_env`` names the
+        ENVIRONMENT VARIABLE that carries it, exactly like http.token_env,
+        so a value pasted into the config is refused instead of echoed.
+        """
+        if not isinstance(value, dict):
+            raise ConfigError("grounder must be an object")
+        unknown = set(value) - set(GrounderConfig.__dataclass_fields__)
+        if unknown:
+            raise ConfigError(
+                f"unknown grounder key(s): {sorted(unknown)} — "
+                f"offending key: {sorted(unknown)[0]}"
+            )
+        grounder = GrounderConfig()
+        for key in ("base_url", "model", "api_key_env", "coord_format"):
+            if key not in value:
+                continue
+            item = value[key]
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"grounder.{key} must be a non-empty string")
+            trimmed = item.strip()
+            if key == "base_url":
+                scheme = trimmed.split("://", 1)[0].lower() if "://" in trimmed else ""
+                if scheme not in ("http", "https"):
+                    raise ConfigError(
+                        "grounder.base_url must be an http:// or https:// URL "
+                        "naming an OpenAI-compatible endpoint"
+                    )
+                # The route "/chat/completions" is APPENDED to this URL, so
+                # a URL without a host, or one carrying a query or a
+                # fragment, would produce an unusable request.
+                parts = urlsplit(trimmed)
+                if not parts.hostname:
+                    raise ConfigError(
+                        "grounder.base_url must name a host"
+                    )
+                if parts.query or parts.fragment:
+                    raise ConfigError(
+                        "grounder.base_url must not carry a query or a "
+                        "fragment: the request route is appended to it"
+                    )
+            if key == "api_key_env" and not _ENV_NAME_RE.fullmatch(trimmed):
+                raise ConfigError(
+                    "grounder.api_key_env must be a valid environment variable "
+                    "name (values are never printed — an operator-pasted key "
+                    "must be removed from the config)"
+                )
+            if key == "coord_format" and trimmed not in _GROUNDER_COORD_FORMATS:
+                raise ConfigError(
+                    "grounder.coord_format must be one of "
+                    f"{sorted(_GROUNDER_COORD_FORMATS)} — got {trimmed!r}"
+                )
+            setattr(grounder, key, trimmed)
+        if "timeout_s" in value:
+            timeout = value["timeout_s"]
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ConfigError("grounder.timeout_s must be a number")
+            if not 1 <= float(timeout) <= 300:
+                raise ConfigError(
+                    "grounder.timeout_s must be between 1 and 300 seconds"
+                )
+            grounder.timeout_s = float(timeout)
+        if "samples" in value:
+            samples = value["samples"]
+            if isinstance(samples, bool) or not isinstance(samples, int):
+                raise ConfigError("grounder.samples must be an integer")
+            if not 1 <= samples <= 8:
+                raise ConfigError("grounder.samples must be between 1 and 8")
+            grounder.samples = samples
+        if not grounder.base_url:
+            raise ConfigError(
+                "grounder.base_url must name an OpenAI-compatible endpoint"
+            )
+        if not grounder.model:
+            raise ConfigError("grounder.model must name the model to ask")
+        if grounder.coord_format not in _GROUNDER_COORD_FORMATS:
+            # The adapter is selected by this value and the request grammar
+            # follows it, so an absent or unknown format would publish the
+            # tools and then fail every answer as "unavailable". It is
+            # refused at load time instead.
+            raise ConfigError(
+                "grounder.coord_format must be one of "
+                f"{sorted(_GROUNDER_COORD_FORMATS)} — got "
+                f"{grounder.coord_format!r}"
+            )
+        object.__setattr__(self, "grounder", grounder)
+
     def _set_admission(self, value: Any) -> None:
         """Validate the optional admission section (issue #68 supplement).
 
@@ -1181,4 +1308,5 @@ Config._FIELD_MAP = {  # type: ignore[attr-defined]
     "credential_profiles": lambda c, v: c._set_credential_profiles(v),
     "agent_isolation": lambda c, v: c._set_agent_isolation(v),
     "admission": lambda c, v: c._set_admission(v),
+    "grounder": lambda c, v: c._set_grounder(v),
 }

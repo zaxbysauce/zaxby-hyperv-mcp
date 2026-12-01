@@ -2,7 +2,9 @@
 
 An opt-in append-only journal: while an evidence run is open, every MUTATING
 tool call (the tools the lease gate recognises via ``server.TOOL_SCOPES`` —
-the authoritative mutating map) appends one JSONL line to a journal file under
+the default mutating map — plus ``server.OPTIONAL_TOOL_SCOPES``, the map for
+the tools that exist only when the operator configured them) appends one JSONL
+line to a journal file under
 the run directory, recording the call, its raw result, and the frames captured
 immediately before and after it. Stopping the run writes a SHA-256 manifest
 covering every file in the directory, so a reviewer can prove a cited receipt

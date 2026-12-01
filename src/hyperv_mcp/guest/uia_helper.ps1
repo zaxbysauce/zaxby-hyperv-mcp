@@ -391,11 +391,18 @@ function Get-WindowScopeSet([hashtable]$selector) {
         $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$selector['window_title'])
         $found = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
         if ($null -ne $found -and $found.Count -gt 0) {
-            if ($null -ne $procNeedle) {
-                $pn = Get-ElementProcessName $found[0]
-                if ($null -eq $pn -or $pn -ne $procNeedle) { return @() }
+            if ($null -eq $procNeedle) { return @($found[0]) }
+            # Issue #171: the process filter applies to EVERY title match, not
+            # to the first enumerated one. A same-titled window owned by
+            # another process must not decide the answer - the
+            # window_title_contains branch below already filters every
+            # candidate this way, and the two title selectors must agree.
+            $owned = @()
+            foreach ($w in $found) {
+                $pn = Get-ElementProcessName $w
+                if ($null -ne $pn -and $pn -eq $procNeedle) { $owned += $w }
             }
-            return @($found[0])
+            return $owned
         }
         return @()
     }

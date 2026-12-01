@@ -467,3 +467,95 @@ def test_taskkill_tree_spawns_with_sanitized_env(monkeypatch):
     assert captured["env"] is not None, "_taskkill_tree spawned without env="
     assert not _env_has(captured["env"], "HYPERV_GUEST_PASSWORD")
     assert not _env_has(captured["env"], "HYPERV_MCP_HTTP_TOKEN")
+
+
+def test_child_env_drops_the_configured_grounder_api_key(monkeypatch):
+    """The grounding backend's credential is a secret too (issue #46).
+
+    The grounding block names the ENVIRONMENT VARIABLE that carries the
+    backend's API key, and the module reads it into an Authorization header.
+    A spawned child PowerShell process must not inherit it, exactly like
+    the HTTP token and the agent bearer tokens are not inherited."""
+    monkeypatch.setattr(
+        pswindows, "_config",
+        Config.from_dict({
+            "grounder": {
+                "base_url": "http://127.0.0.1:9/v1",
+                "model": "probe-model",
+                "api_key_env": "CUSTOM_GROUNDER_KEY",
+                "coord_format": "qwen3vl",
+            },
+        }),
+    )
+    monkeypatch.setenv("CUSTOM_GROUNDER_KEY", "sentinel-grounding-key")
+    env = pswindows.child_env()
+    assert not _env_has(env, "CUSTOM_GROUNDER_KEY"), (
+        "child_env kept the grounding backend's credential"
+    )
+    # Control: the case-insensitive match must hold for a lower-case key too.
+    monkeypatch.delenv("CUSTOM_GROUNDER_KEY", raising=False)
+    monkeypatch.setenv("custom_grounder_key", "sentinel-grounding-key")
+    env = pswindows.child_env()
+    assert not _env_has(env, "CUSTOM_GROUNDER_KEY")
+
+
+def test_child_env_drops_the_operations_key_and_the_profile_passwords(
+        monkeypatch):
+    """Every config-DERIVED secret name is stripped, not just the grounding one.
+
+    Three config sections name an environment variable that carries a
+    secret: the grounding block's `api_key_env` (issue #46), the operations
+    block's `key_env` (the idempotency fingerprint key), and each
+    credential profile's `password_env` / `victim_password_env` (the per-VM
+    admin and victim passwords). The console layer already refuses to TYPE
+    the latter two into a guest (`console._denied_env_names`), so a spawned
+    child PowerShell must not inherit them either.
+
+    The gap was pre-existing for the operations key and the profile
+    passwords; the grounding key was closed with issue #46 and the strip
+    set was extended here so the whole class is covered."""
+    monkeypatch.setattr(
+        pswindows, "_config",
+        Config.from_dict({
+            "operations": {"key_env": "CUSTOM_OPERATIONS_KEY"},
+            "credential_profiles": [
+                {
+                    "name": "probe-profile",
+                    "vm_patterns": ["vm-*"],
+                    "username": "probe-user",
+                    "password_env": "CUSTOM_PROFILE_PASSWORD",
+                    "victim_username": "probe-victim",
+                    "victim_password_env": "CUSTOM_VICTIM_PASSWORD",
+                },
+            ],
+        }),
+    )
+    sentinels = {
+        "CUSTOM_OPERATIONS_KEY": "sentinel-operations-key",
+        "CUSTOM_PROFILE_PASSWORD": "sentinel-profile-password",
+        "CUSTOM_VICTIM_PASSWORD": "sentinel-victim-password",
+    }
+    for name, value in sentinels.items():
+        monkeypatch.setenv(name, value)
+    # Control: an env var that is NOT a configured secret must survive.
+    monkeypatch.setenv("CUSTOM_OPERATIONS_PLAIN", "sentinel-plain")
+
+    env = pswindows.child_env()
+
+    for name in sentinels:
+        assert not _env_has(env, name), (
+            f"child_env kept the configured secret {name!r}"
+        )
+    assert _env_has(env, "CUSTOM_OPERATIONS_PLAIN"), (
+        "child_env stripped an env var that is not a configured secret"
+    )
+
+    # Case-insensitivity: the strip compares the names upper-cased.
+    for name in sentinels:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name.lower(), sentinels[name])
+    env = pswindows.child_env()
+    for name in sentinels:
+        assert not _env_has(env, name), (
+            f"child_env kept the configured secret {name!r} (lower-case)"
+        )

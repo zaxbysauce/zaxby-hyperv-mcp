@@ -184,7 +184,7 @@ transports (in-process embedders driving `call_tool` directly keep anyio's
 - **Wire-visible fields.** `hyperv_server_info`'s `protocol_version` now
   reports the 2.x `LATEST_PROTOCOL_VERSION` (2026-07-28, was 2025-11-25),
   and the initialize handshake's `serverInfo.version` now reports this
-  package's version (0.24.0 today) instead of
+  package's version (0.25.0 today) instead of
   the SDK's (the release contract, the complete bump-site
   enumeration, and how to read `version`/`git_revision` live in
   [docs/versioning-policy.md](docs/versioning-policy.md)).
@@ -233,6 +233,42 @@ restart-on-failure) and `--uninstall-logon-task` removes it. The task
 definition stores no secrets: set the token variable once for the user
 (`setx HYPERV_MCP_HTTP_TOKEN the-token-value-you-generated` — available from the next logon; PowerShell rejects angle-bracket placeholders, so the line above is literally executable once you substitute your value) and
 the task-spawned controller reads it from the environment.
+
+## 0.25.0 changes
+
+- **Exact-title window scope filters every title match by owning process (#171):**
+  the UI Automation helper's exact-`window_title` branch used to apply the
+  `process_name` filter to the FIRST enumerated title match and return that one
+  element, so a same-titled window owned by another process decided the answer
+  and the documented `window_title` + `process_name` selector combination
+  answered "no elements" for a window that was present and owned by the
+  requested process. The branch now filters EVERY title match by its owning
+  process and returns every survivor, so the two title selectors agree with
+  each other and with the issue's stated semantics. The behaviour with no
+  `process_name` is unchanged (first match).
+- **Optional visual grounding backend (#46):** a new `grounder` config block
+  (`base_url`, `model`, `api_key_env`, `coord_format`, `timeout_s`, `samples`)
+  turns on an OFF-BY-DEFAULT backend that asks an EXTERNAL OpenAI-compatible
+  model where a named target sits in a captured console frame — for the screens
+  UI Automation cannot reach at all (firmware, WinPE/MDT wizards, OOBE, the
+  logon screen, UAC's secure desktop). The model is never hosted in-process and
+  the API key is never stored in the config (the block names the ENVIRONMENT
+  VARIABLE that carries it). With no block configured the two grounding tools
+  are NOT registered, so the default tool surface, its count and every schema
+  pin are unchanged. `hyperv_console_locate` answers a bounded suggestion
+  tied to the frame it was derived from and NEVER dispatches input;
+  `hyperv_console_click_target` performs one explicitly confirmed click
+  through the existing console input path, carrying the observed frame hash.
+  `not_found` (the model said the target is absent) is a negative visual
+  result and stays distinct from `unavailable`, `timeout` and
+  `low_confidence`. Every answer carries the frame reference it was taken
+  against, and the locate returns the searched crop with the agreed point
+  marked on it as an image.
+- **Audit rows carry the grounding target and result (#46):** the audit record
+  gains two optional fields — `detail` (the BOUNDED grounding target) and
+  `result` (the status, the located point and the frame identity). The API key
+  and the backend response body never reach the audit log.
+- Version bump: 0.24.0 -> 0.25.0.
 
 ## 0.24.0 changes
 
@@ -2947,6 +2983,74 @@ not gated by the console_input category — only point it at disposable
 VMs. Failed soak ops are counted and excluded from the percentiles, and
 the run exits non-zero when any op failed; `--transport wmi` verifies the
 served transport and exits non-zero if the WMI plane could not serve.
+
+### Optional visual grounding backend (0.25.0, issue #46)
+
+UI Automation can only reach screens that expose elements. The grounding
+backend covers the rest — firmware, WinPE/MDT wizards, OOBE, the logon screen,
+UAC's secure desktop — by asking an EXTERNAL model where a named target sits
+in a captured console frame.
+
+The backend is **off by default and the tools are absent from the schema
+unless it is configured**, so the tool count above stays 93 on a default
+installation.
+
+```json
+{
+  "grounder": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "your-model",
+    "api_key_env": "HYPERV_MCP_GROUNDER_KEY",
+    "coord_format": "qwen3vl",
+    "timeout_s": 20,
+    "samples": 3
+  }
+}
+```
+
+`base_url` names an OpenAI-compatible endpoint you run (vLLM, llama.cpp,
+Ollama, LM Studio, or a hosted service) — the model is never hosted in-process.
+`api_key_env` names the ENVIRONMENT VARIABLE that carries the key; the key is
+never stored in the config, never logged and never returned in an answer.
+`coord_format` picks the coordinate adapter: `qwen25vl` models (UI-TARS-1.5,
+OpenCUA) report absolute pixels in their own resized image, `qwen3vl` models
+(UI-Venus-1.5/2) report coordinates normalized to 0..1000. `samples` is how
+many times the backend is asked; a strict majority must agree before a point
+is reported, and `samples: 1` never locates anything.
+
+| Tool | Parameters | Returns |
+|---|---|---|
+| `hyperv_console_locate` | `target` (required), `region?` ([left, top, right, bottom] in frame space — only that region is sent to the backend), `vm_name`/`vm_id`, `detach`, `idempotency_key` | the searched crop as an IMAGE (the region the model was shown, with the agreed point marked on it) plus `{ok, status, point, frame_point, agreement, frame, backend, region?}` — a bounded suggestion tied to the frame it came from. NEVER dispatches input. |
+| `hyperv_console_click_target` | `target` (required), `confirm` (must be true — the confirm is never waived), `region?`, `vm_name`/`vm_id`, `lease_id`, `fencing_token`, `detach`, `idempotency_key` | the click rides the existing console input path with the observed frame hash; the POST-CLICK frame travels as an IMAGE beside `{ok, status, click, before_hash, after_hash, stop_reason, frame}` |
+
+`status` is one of `located`, `not_found`, `disabled`, `unavailable`,
+`timeout`, `low_confidence`. `not_found` is a NEGATIVE VISUAL RESULT — the
+model answered and reported the target absent — and stays distinct from the
+failure classes. A locate never acts; only the explicitly confirmed click
+does, and a locate that did not agree on a point never clicks.
+
+Every answer carries the **frame reference** it was taken against — the
+canonical VM GUID and name, the frame hash, the captured dimensions, the boot
+epoch and the head — including the `disabled` arm: the screen really was
+photographed, and the answer names it. A frame whose head is unknown, or
+whose capture did not come back at the head's native resolution, is refused
+as `unavailable` rather than mapped by guesswork.
+
+Two faults are NOT grounding statuses and keep the server's shared classes: a
+`region` that is not a rectangle inside the captured frame is an invalid-input
+error, and a click without `confirm: true` (or with the `console_input`
+category disabled) is a policy error — refused before the capture, so a
+refused click never screenshots the screen and never sends a frame to the
+backend. `disabled` means exactly one thing — no `grounder` block configured.
+
+**Known limitation.** For the `qwen25vl` adapter the divisor is the image
+size the BACKEND reports in its answer (`model_size`), and the model that
+produces the point also produces that size — so a wrong size misplaces the
+point. The server refuses a point that falls outside the model's own image and
+answers `unavailable` when the size is missing, but it cannot verify the
+size itself. Prefer the `qwen3vl` adapter (coordinates normalized to
+0..1000, independent of the image size) unless your model only reports
+absolute pixels.
 
 ### VM & Media Preparation (deployment testing)
 

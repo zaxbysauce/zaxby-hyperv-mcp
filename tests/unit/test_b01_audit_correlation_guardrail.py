@@ -34,6 +34,10 @@ AUDIT_KEYS = {
     # flight) and the exception's retry hint on busy refusals (null
     # otherwise).
     "admission_class", "admission_wait_ms", "retry_after_ms",
+    # Issue #46: the grounding payload -- the bounded grounding target and
+    # the structured result. Both are optional: every other audited path
+    # leaves them empty.
+    "detail", "result",
 }
 
 
