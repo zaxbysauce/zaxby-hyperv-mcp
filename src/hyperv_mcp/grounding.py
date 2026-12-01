@@ -1055,7 +1055,12 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
     aggregate deadline, and a row that always said zero could not tell an
     operator whether the budget was nearly spent or never touched.
     """
-    detail = target[:TARGET_DETAIL_LIMIT]
+    # The detail must survive a target that is not a string: the
+    # invalid-target path audits the row BEFORE it re-raises, and
+    # slicing a None would raise a TypeError there and replace the
+    # shared invalid fault with an unrelated one.
+    detail = (target[:TARGET_DETAIL_LIMIT]
+              if isinstance(target, str) else str(target))
     result = {
         "status": answer.get("status", ""),
         "frame": answer.get("frame") or {},

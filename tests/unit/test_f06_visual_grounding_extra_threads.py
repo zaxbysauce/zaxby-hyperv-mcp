@@ -486,9 +486,18 @@ def test_the_detached_locate_keeps_its_crop_in_the_metadata(monkeypatch,
 
     monkeypatch.setattr(grounding, "locate", fake_locate)
 
-    result = asyncio.run(mod.get_mcp()._tool_manager.call_tool(
-        "hyperv_console_locate", {"target": _TARGET, "vm_name": "vm-a"},
-        context=None))
+    from hyperv_mcp import operations
+
+    # The ContextVar is RESET afterwards: a ContextVar set in a test
+    # leaks into the next test on the same thread, and the synchronous
+    # path must NOT see a detached operation.
+    token = operations._current_op_id.set("op-detached-locate")
+    try:
+        result = asyncio.run(mod.get_mcp()._tool_manager.call_tool(
+            "hyperv_console_locate", {"target": _TARGET, "vm_name": "vm-a"},
+            context=None))
+    finally:
+        operations._current_op_id.reset(token)
 
     meta = _metadata(result, "the locate's metadata")
     assert "annotated_crop_png_b64" in meta, (
@@ -522,10 +531,18 @@ def test_the_detached_click_keeps_its_final_frame_in_the_metadata(monkeypatch,
 
     monkeypatch.setattr(grounding, "click_target", fake_click)
 
-    result = asyncio.run(mod.get_mcp()._tool_manager.call_tool(
-        "hyperv_console_click_target",
-        {"target": _TARGET, "confirm": True, "vm_name": "vm-a"},
-        context=None))
+    from hyperv_mcp import operations
+
+    # The ContextVar is RESET afterwards - see the note in the locate's
+    # test.
+    token = operations._current_op_id.set("op-detached-click")
+    try:
+        result = asyncio.run(mod.get_mcp()._tool_manager.call_tool(
+            "hyperv_console_click_target",
+            {"target": _TARGET, "confirm": True, "vm_name": "vm-a"},
+            context=None))
+    finally:
+        operations._current_op_id.reset(token)
 
     meta = _metadata(result, "the click's metadata")
     assert "final_frame_png_b64" in meta, (
@@ -619,3 +636,69 @@ def test_the_grounding_click_writes_exactly_one_audit_row(monkeypatch,
         "the grounding module writes exactly one row for the click; the "
         f"wrapper must not add a second: {rows}")
     assert click_rows[0]["category"] == "console_input", click_rows[0]
+
+
+def test_the_synchronous_result_carries_no_base64(monkeypatch, tmp_path):
+    """FB-011, scoped: the base64 copy belongs to the DETACHED path only.
+
+    The detached runner persists the TEXT blocks, so a detached grounding
+    result needs the evidence in the metadata. The SYNCHRONOUS path already
+    delivers the image as image content - and a frame's worth of base64
+    there (about 126K characters for a 1024x768 PNG, more for a real
+    desktop) would bloat every ordinary result and put the frame into the
+    agent's context twice."""
+    grounding = _grounding("extra synchronous result carries no base64")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    crop = _png_bytes()
+    mod = _boot_grounding_server(tmp_path)
+
+    def fake_locate(cfg, vm_name="", target="", region=None, vm_id=""):
+        return {"status": "located", "ok": True, "error_class": "",
+                "frame_point": [10, 20], "point": [10, 20], "agreement": 1.0,
+                "frame": {"vm_id": _GUIDS["vm-a"], "vm_name": "vm-a"},
+                "backend": {"model": _MODEL, "coord_format": "qwen25vl"},
+                "annotated_crop": crop}
+
+    monkeypatch.setattr(grounding, "locate", fake_locate)
+
+    result = asyncio.run(mod.get_mcp()._tool_manager.call_tool(
+        "hyperv_console_locate", {"target": _TARGET, "vm_name": "vm-a"},
+        context=None))
+
+    meta = _metadata(result, "the synchronous locate's metadata")
+    assert "annotated_crop_png_b64" not in meta, (
+        "the synchronous path already carries the image as image content: "
+        f"the metadata must not repeat it as base64 ({sorted(meta)})")
+    images = _image_blocks(result, "the synchronous locate's image")
+    assert base64.b64decode(images[0].data) == crop, (
+        "the image content block must still carry the crop")
+
+
+def test_a_non_string_target_is_the_shared_invalid_fault(monkeypatch,
+                                                         tmp_path):
+    """A target that is not a string is the CALLER's mistake.
+
+    The target is a string in the tool schema, so only a direct module
+    caller can supply something else - but the invalid path AUDITS the row
+    before it re-raises, and the row slices the target. A `None` target
+    must therefore produce the shared invalid fault AND an audit row, not
+    a TypeError from inside the audit path."""
+    grounding = _grounding("extra non string target")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog, errors
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    with pytest.raises(ValueError) as caught:
+        grounding.locate(cfg, "vm-a", None)
+    assert errors.classify(caught.value) == "invalid", caught.value
+
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    assert locate_rows[-1]["error_class"] == "invalid", locate_rows[-1]

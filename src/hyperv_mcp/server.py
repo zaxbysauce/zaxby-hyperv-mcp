@@ -1866,6 +1866,19 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
     # success; every failure leaves as the shared failure envelope
     # (+ holder on busy).
 
+    def _detached_operation() -> bool:
+        """True when this call runs inside a DETACHED operation.
+
+        The detached runner persists the TEXT blocks of a tool result, so
+        an image that travelled only as an image content block is lost from
+        the stored result. The synchronous path already delivers the image,
+        so the base64 copy is added there only.
+        """
+        try:
+            return bool(operations._current_op_id.get(""))
+        except Exception:  # noqa: BLE001 - the seam is best-effort
+            return False
+
     def _run_grounding_tool(tool: str, vm: str, target: str,
                             region: list[int] | None, vm_id: str,
                             confirm: bool | None) -> Any:
@@ -1912,12 +1925,16 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         # pre-click observation stays in the metadata's frame block).
         final = answer.pop("final_frame", None)
         if final is not None:
-            # The image travels as image content AND as a base64 field in
-            # the metadata: a DETACHED run persists the metadata text
-            # only, so an image that lived only in an image content block
-            # would be lost from the stored result.
-            answer["final_frame_png_b64"] = base64.b64encode(
-                final.encoded).decode("ascii")
+            # The image travels as image content always, and as a base64
+            # field in the metadata ONLY inside a DETACHED operation: the
+            # detached runner persists the metadata text, so an image that
+            # lived only in an image content block would be lost from the
+            # stored result. The synchronous path already carries the image,
+            # and a frame's worth of base64 there would bloat every
+            # ordinary result.
+            if _detached_operation():
+                answer["final_frame_png_b64"] = base64.b64encode(
+                    final.encoded).decode("ascii")
             return errors.success_result([
                 Image(data=final.encoded, format=final.pil_format)
                 .to_image_content(),
@@ -1928,11 +1945,11 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         # caller can see what the answer refers to.
         crop = answer.pop("annotated_crop", None)
         if crop:
-            # The same reason as the post-click frame above: the DETACHED
-            # path keeps the metadata text, so the evidence travels in it
-            # as well as in the image content block.
-            answer["annotated_crop_png_b64"] = base64.b64encode(
-                crop).decode("ascii")
+            # The same reason as the post-click frame above: the evidence
+            # travels in the metadata only for a DETACHED operation.
+            if _detached_operation():
+                answer["annotated_crop_png_b64"] = base64.b64encode(
+                    crop).decode("ascii")
             return errors.success_result([
                 Image(data=crop, format="png").to_image_content(),
                 answer,
