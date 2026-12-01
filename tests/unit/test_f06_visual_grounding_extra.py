@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import time
 
 import pytest
@@ -1335,3 +1336,803 @@ def test_a_successful_click_is_audited_with_its_outcome(monkeypatch,
     # check uses is satisfied by the always-present `stable` key.
     assert row["result"]["stop_reason"] == answer["stop_reason"], row
     assert answer["stop_reason"], answer
+
+
+# ---------------------------------------------------------------------------
+# swarm-pr-review round (PR #172) — the audit-completeness and error-class
+# regressions the base lanes and the micro lanes found.
+#
+# Every test here FAILS against the pre-review implementation and passes
+# against the fixed one. The frozen acceptance file is byte-locked by the
+# checkpoint manifest, so a defect it cannot see is closed here.
+# ---------------------------------------------------------------------------
+
+
+def test_a_policy_denied_locate_still_writes_its_audit_row(
+        monkeypatch, tmp_path):
+    """O7: a refusal is a terminal outcome, and it is AUDITED.
+
+    The pre-review `locate()` caught only `GrounderError` and `ValueError`
+    around the observation. The console layer's own VM-policy screen raises
+    `policy.PolicyDenied` - a `RuntimeError` - so a policy-denied locate
+    escaped the module with NO `hyperv_console_locate` row at all, while
+    every other console tool in the repository keeps the record of its own
+    refusal.
+
+    The row must name the SHARED fault class the public envelope carries
+    (`policy`), never a grounding status."""
+    grounding = _grounding("extra policy denied locate row")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog, errors, policy
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    def denying_info(cfg_, vm_name="", vm_id=""):
+        raise policy.PolicyDenied(
+            "vm", "name does not match allowed_vm_patterns")
+
+    from hyperv_mcp import console as cm
+    monkeypatch.setattr(cm, "get_display_info", denying_info)
+
+    with pytest.raises(policy.PolicyDenied) as caught:
+        grounding.locate(cfg, "vm-a", _TARGET)
+
+    envelope = errors.envelope(caught.value)
+    assert envelope["error_class"] == "policy", envelope
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    # EXACTLY ONE row: a second one would record the same attempt twice,
+    # and the O7 contract is one row per terminal outcome.
+    assert len(locate_rows) == 1, locate_rows
+    row = locate_rows[0]
+    assert row["ok"] is False, row
+    assert row["error_class"] == "policy", row
+    # The row must not borrow a grounding status: a refusal is a fault.
+    assert row["result"]["status"] != "located", row
+
+
+def test_a_dispatched_click_with_a_broken_final_capture_keeps_its_row(
+        monkeypatch, tmp_path):
+    """O7: a click that WAS dispatched must leave its audit row.
+
+    The post-settle FALLBACK capture was guarded by `except GrounderError`
+    only. A fault that is neither a grounding status nor a caller argument
+    (a policy denial, a malformed capture request) escaped `click_target`
+    with no click row - and the caller was told the click failed, so a
+    retry double-clicked the target."""
+    grounding = _grounding("extra dispatched click keeps its row")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64, "b" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    # The settle produced no image, so the click path takes the FALLBACK
+    # capture; make that capture raise a fault that is NOT a GrounderError.
+    real_observe = grounding._observe
+    calls = {"n": 0}
+
+    def observe_then_explode(cfg_, vm_name, vm_id):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_observe(cfg_, vm_name, vm_id)
+        raise ValueError("width/height must be within 160..4096")
+
+    monkeypatch.setattr(grounding, "_observe", observe_then_explode)
+
+    answer = grounding.click_target(cfg, "vm-a", _TARGET, confirm=True)
+
+    # The click WAS dispatched: the answer says so, and so does the row.
+    assert answer["clicked"] is True, answer
+    assert answer["ok"] is False, answer
+    assert answer["final_frame_error"], answer
+    rows = _audit_rows(str(audit))
+    click_rows = [r for r in rows
+                  if r.get("tool") == "hyperv_console_click_target"]
+    assert click_rows, rows
+    # EXACTLY ONE click row: a second one would record the same attempt
+    # twice, and the O7 contract is one row per terminal outcome.
+    assert len(click_rows) == 1, click_rows
+    row = click_rows[0]
+    assert row["ok"] is False, row
+    assert row["category"] == "console_input", row
+    assert row["result"]["clicked"] is True, row
+    assert row["result"]["final_frame_error"], row
+
+
+def test_a_non_json_backend_body_is_a_backend_fault_not_a_caller_fault(
+        monkeypatch, tmp_path):
+    """O7: the class names the fault's ORIGIN.
+
+    A backend that answers HTTP 200 with a body that is not JSON raises
+    `json.JSONDecodeError` - a `ValueError` subclass - inside the answer
+    reader. `errors.classify` maps every `ValueError` to `invalid`, the
+    class for a bad CALLER argument, so the audit row blamed the caller
+    for the backend's protocol failure. Every sibling malformed-answer
+    path in the same sample loop records `transport`.
+
+    The seam is driven through the REAL `_read_answer` (the fake
+    `httpx2.Client` stands in for the transport, so the decode under test
+    is the production one)."""
+    grounding = _grounding("extra non json backend body")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    import httpx2
+
+    class _Response:
+        def __init__(self, body):
+            self.status_code = 200
+            self.request = None
+            self._body = body
+
+        def iter_bytes(self):
+            yield self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, body):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response(self._body)
+
+    monkeypatch.setattr(
+        httpx2, "Client",
+        lambda *a, **k: _Client(b"<html>not json at all</html>"))
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    # The backend's protocol fault, not the caller's invalid argument.
+    assert answer["error_class"] == "transport", answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    assert locate_rows[-1]["error_class"] == "transport", locate_rows[-1]
+
+
+def test_an_oversized_backend_answer_is_a_transport_fault(
+        monkeypatch, tmp_path):
+    """O7: the class names the fault's ORIGIN.
+
+    The 64 KiB cap refusal raises `GrounderError(STATUS_UNAVAILABLE)`, and
+    the sample loop copied that STATUS into the shared class field. The
+    class field is not a status vocabulary: `unavailable` is a grounding
+    status, and the shared taxonomy has no such class. The backend fault
+    is `transport`, exactly like every sibling path."""
+    grounding = _grounding("extra oversized backend answer")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    import httpx2
+
+    class _Response:
+        def __init__(self, body):
+            self.status_code = 200
+            self.request = None
+            self._body = body
+
+        def iter_bytes(self):
+            for index in range(0, len(self._body), 1024):
+                yield self._body[index:index + 1024]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __init__(self, body):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response(self._body)
+
+    # The body is SYNTACTICALLY VALID JSON that is merely too large: a
+    # body of `x` bytes would fall through to the JSON DECODE and produce
+    # the same `transport` class, so the cap could be deleted entirely and
+    # this test would still pass. With a VALID oversized answer, dropping
+    # the cap would let the answer through and the locate would SUCCEED.
+    oversized = json.dumps(
+        {"found": True, "point": [240, 135], "image_size": [480, 270],
+         "padding": "p" * (grounding.MAX_RESPONSE_BYTES + 64)}
+    ).encode("ascii")
+    assert len(oversized) > grounding.MAX_RESPONSE_BYTES, len(oversized)
+
+    monkeypatch.setattr(
+        httpx2, "Client",
+        lambda *a, **k: _Client(oversized))
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert answer["error_class"] == "transport", answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    assert locate_rows[-1]["error_class"] == "transport", locate_rows[-1]
+
+
+def test_the_grounding_audit_row_records_the_elapsed_time(
+        monkeypatch, tmp_path):
+    """O8: the row says how long the deadline-bounded exchange took.
+
+    The grounding row is the grounding CALL's row, and it always recorded
+    `duration_ms: 0` - so an operator could not tell a nearly-spent budget
+    from a call that never touched the backend. The other direct
+    `log_operation` callers in this repository (the console commit-guard
+    row, the session-invalidate row) are one-shot auxiliary rows; this one
+    records the exchange."""
+    grounding = _grounding("extra grounding row duration")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    _install_backend(monkeypatch, grounding, [_answer()])
+
+    # A FAKE CLOCK, so the expected duration is EXACT rather than a
+    # threshold. A threshold would also be satisfied by a hardcoded value
+    # ("always 50 ms"), which is why the two durations below differ: the
+    # row must carry the time THIS call actually took.
+    clock = {"t": 1000.0}
+
+    def fake_monotonic():
+        return clock["t"]
+
+    def slow_post(url, payload, headers, timeout_s):
+        # Each sample advances the fake clock by exactly 250 ms.
+        clock["t"] += 0.250
+        body = {"found": True, "point": [240, 135], "image_size": [480, 270]}
+        return {**body, "choices": [{"message": {"content": json.dumps(body)}}]}
+
+    monkeypatch.setattr(grounding.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(grounding, "_post_json", slow_post)
+
+    grounding.locate(cfg, "vm-a", _TARGET)
+
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    duration = locate_rows[-1].get("duration_ms")
+    # EXACTLY the elapsed time of THIS call: the configured 3 samples, each
+    # advancing the fake clock by 250 ms. A hardcoded constant would not
+    # satisfy this, and a threshold would not either.
+    assert duration == 750, locate_rows[-1]
+
+
+def test_a_grounding_failure_leaves_the_wire_as_a_failure(
+        monkeypatch, tmp_path):
+    """O5/O7: a grounding failure is delivered as the repository's failure.
+
+    The grounding module answers in BAND - a dict carrying its own status
+    vocabulary - and the server wrapper returned that dict as a plain tool
+    result. The MCP layer then delivered it with `is_error` unset, so a
+    `not_found`, an `unavailable` and a click that never happened all
+    reached the caller as successes. Every other tool in this repository
+    delivers its failures through `errors.failure_result`, which is the
+    only mechanism by which a failure is visible at the protocol level.
+
+    The SDK's field is `is_error`; the wire name `isError` is a pydantic
+    alias, and reading `result.isError` off the model silently yields the
+    default `False`."""
+    import asyncio
+    import importlib
+
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({
+        "allowed_vm_patterns": ["*"],
+        "grounder": {"base_url": "http://127.0.0.1:9/v1",
+                     "model": "f06-fixture-model", "api_key_env": _KEY_ENV,
+                     "coord_format": "qwen25vl", "timeout_s": 5, "samples": 3},
+    }), encoding="utf-8")
+
+    import hyperv_mcp.server as server_module
+    mod = importlib.reload(server_module)
+    try:
+        mod.bootstrap({"HYPERV_MCP_CONFIG": str(cfg_path)})
+        grounding = _grounding("extra grounding failure wire shape")
+
+        # The backend reports the target ABSENT: a negative visual result.
+        def fake_post(url, payload, headers, timeout_s):
+            body = {"found": False}
+            return {**body,
+                    "choices": [{"message": {"content": json.dumps(body)}}]}
+
+        monkeypatch.setattr(grounding, "_post_json", fake_post)
+
+        from PIL import Image
+
+        from hyperv_mcp import console as cm
+
+        def fake_info(cfg, vm_name="", vm_id=""):
+            return {"ok": True, "vm_id": "", "vm_name": vm_name,
+                    "head_horizontal": 1920, "head_vertical": 1080,
+                    "head_resolution": [1920, 1080], "boot_epoch": 1700000000}
+
+        def fake_shot(cfg, vm_name="", width=0, height=0, save_path="",
+                      vm_id="", **kw):
+            w, h = width or 1920, height or 1080
+            meta = {"ok": True, "vm_id": _GUIDS["vm-a"],
+                    "vm_name": vm_id or vm_name, "width": w, "height": h,
+                    "frame_hash": "a" * 64, "boot_epoch": 999,
+                    "used_fallback": False, "head_resolution": [1920, 1080],
+                    "content_rect": [0, 0, w, h],
+                    "captured_at": "2026-11-30T00:00:00Z"}
+            return cm.Frame.from_image(Image.new("RGB", (w, h)), "image/png"), meta
+
+        monkeypatch.setattr(cm, "get_display_info", fake_info)
+        monkeypatch.setattr(cm, "screenshot", fake_shot)
+
+        result = asyncio.run(mod.get_mcp().call_tool(
+            "hyperv_console_locate",
+            {"vm_name": "vm-a", "target": _TARGET}))
+
+        assert result.is_error is True, (
+            "a grounding failure must leave the wire as a failure")
+        payload = None
+        for item in getattr(result, "content", []) or []:
+            text = getattr(item, "text", None)
+            if text:
+                payload = json.loads(text)
+        assert payload is not None, result
+        assert payload.get("ok") is False, payload
+        assert payload.get("status") == "not_found", payload
+        # The shared retry guidance every other failure carries.
+        assert "retryable" in payload, payload
+        assert "retry_after_ms" in payload, payload
+    finally:
+        importlib.reload(sys.modules["hyperv_mcp.server"])
+
+
+def test_the_low_confidence_row_also_records_the_elapsed_time(
+        monkeypatch, tmp_path):
+    """O8: EVERY grounding row carries the elapsed time.
+
+    The low-confidence consensus is a terminal outcome like any other: the
+    backend answered, but its samples did not agree. That branch has its own
+    audit call, and a row that recorded a measured duration everywhere else
+    but a hardcoded zero here would leave the one outcome an operator most
+    wants to time (a slow, indecisive backend) without a timing."""
+    grounding = _grounding("extra low confidence row duration")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    # Two samples: the strict-majority rule then needs BOTH to agree.
+    cfg = _cfg(audit=str(audit), samples=2)
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+
+    # Two samples that DISAGREE -> low_confidence, each one slow enough that
+    # the elapsed time is measurable.
+    calls = {"n": 0}
+
+    # A FAKE CLOCK with a DISTINCT exact total (2 samples x 125 ms = 250
+    # ms), so this test cannot be satisfied by the same constant the
+    # located-path test pins.
+    clock = {"t": 5000.0}
+
+    def fake_monotonic():
+        return clock["t"]
+
+    def slow_post(url, payload, headers, timeout_s):
+        clock["t"] += 0.125
+        calls["n"] += 1
+        point = [240, 135] if calls["n"] % 2 else [60, 60]
+        body = {"found": True, "point": point, "image_size": [480, 270]}
+        return {**body,
+                "choices": [{"message": {"content": json.dumps(body)}}]}
+
+    monkeypatch.setattr(grounding.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(grounding, "_post_json", slow_post)
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "low_confidence", answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    duration = locate_rows[-1].get("duration_ms")
+    assert duration == 250, locate_rows[-1]
+
+
+def test_a_timed_out_backend_does_not_keep_its_socket_open(monkeypatch):
+    """O8: the budget bounds the WHOLE exchange, and the abandoned worker
+    is RELEASED rather than left holding its socket.
+
+    The aggregate deadline is checked between BODY chunks, so a backend that
+    dribbles one HEADER byte at a time was never bounded by it: the worker
+    stayed alive holding its socket for as long as the backend kept talking
+    (measured at 12+ seconds against a 1-second budget). The caller now
+    closes the open client when the join times out, which closes the socket
+    and lets the worker end.
+
+    The server here dribbles the STATUS LINE and then one header byte every
+    50 ms - the shape that escaped the old deadline check entirely."""
+    import socket
+    import threading
+
+    grounding = _grounding("extra timed out backend releases its socket")
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=_dribble, args=(conn,),
+                             daemon=True).start()
+
+    def _dribble(conn):
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            while not stop.is_set():
+                conn.sendall(b"x")
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    # The workers this file's OTHER tests abandon are named the same, so
+    # only the workers that appear DURING this call are this call's.
+    before = {id(t) for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    try:
+        with pytest.raises(grounding.GrounderError) as caught:
+            grounding._post_json(f"http://127.0.0.1:{port}/v1", {"x": 1}, {}, 1.0)
+        assert caught.value.status == "timeout", caught.value
+
+        # The worker must END, not linger holding its socket.
+        deadline = time.monotonic() + 10.0
+        alive = False
+        while time.monotonic() < deadline:
+            mine = [t for t in threading.enumerate()
+                    if t.name == "grounding-backend" and id(t) not in before]
+            if not mine:
+                alive = False
+                break
+            alive = True
+            time.sleep(0.02)
+        assert alive is False, (
+            "the abandoned grounding worker is still alive: it kept its "
+            "socket open past the aggregate budget")
+    finally:
+        stop.set()
+        try:
+            listener.close()
+        except OSError:
+            pass
+
+
+def test_a_release_before_the_client_exists_still_closes_the_exchange(
+        monkeypatch):
+    """O8: the release is a two-sided handshake, so the budget holds even
+    when the caller gives up BEFORE the client exists.
+
+    The worker publishes its client AFTER the transport import and the
+    client construction, and a cold import measured 301 ms - longer than a
+    small remaining budget. When the caller gave up in that window, the
+    release had nothing to close, and the worker went on to open the
+    exchange against a backend that keeps talking: the very leak the
+    release exists to prevent.
+
+    The client constructor is therefore made SLOWER than the budget here,
+    so the caller gives up while the client is still being built."""
+    import socket
+    import threading
+
+    import httpx2
+
+    grounding = _grounding("extra release before the client exists")
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+    connections = []
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            connections.append(conn)
+            threading.Thread(target=_dribble, args=(conn,),
+                             daemon=True).start()
+
+    def _dribble(conn):
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            while not stop.is_set():
+                conn.sendall(b"x")
+                time.sleep(0.05)
+        except OSError:
+            pass
+
+    real_client = httpx2.Client
+
+    class _SlowClient(real_client):
+        def __init__(self, *a, **k):
+            # The construction alone outlasts the budget.
+            time.sleep(1.3)
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(httpx2, "Client", _SlowClient)
+    threading.Thread(target=serve, daemon=True).start()
+
+    before = {id(t) for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    try:
+        with pytest.raises(grounding.GrounderError) as caught:
+            grounding._post_json(f"http://127.0.0.1:{port}/v1", {"x": 1}, {}, 1.0)
+        assert caught.value.status == "timeout", caught.value
+
+        # The worker must not open the exchange at all: no connection may
+        # reach the backend, and the worker must end.
+        deadline = time.monotonic() + 10.0
+        alive = False
+        while time.monotonic() < deadline:
+            mine = [t for t in threading.enumerate()
+                    if t.name == "grounding-backend" and id(t) not in before]
+            if not mine:
+                alive = False
+                break
+            alive = True
+            time.sleep(0.02)
+        assert alive is False, (
+            "the abandoned grounding worker opened its exchange after the "
+            "caller gave up")
+        assert connections == [], (
+            "the released exchange still reached the backend")
+    finally:
+        stop.set()
+        for conn in connections:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            listener.close()
+        except OSError:
+            pass
+
+
+def test_a_release_during_the_connect_closes_the_socket(
+        monkeypatch):
+    """O8: a release that lands while the TCP connect is IN FLIGHT must
+    still close the socket.
+
+    Closing the client is not enough on its own: while the connect is in
+    flight the client holds no connection yet, so the close reaches
+    nothing and the connect finishes onto a socket nobody can close. The
+    release therefore happens at the network backend, which records every
+    stream it opens.
+
+    The connect is slowed here so it STRADDLES the budget: the caller
+    gives up while the connect is still running."""
+    import socket
+    import threading
+
+    import httpcore2
+
+    grounding = _grounding("extra release during the connect")
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+    connections = []
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            connections.append(conn)
+            threading.Thread(target=_hold, args=(conn,), daemon=True).start()
+
+    def _hold(conn):
+        try:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+            while not stop.is_set():
+                conn.sendall(b"x")
+                time.sleep(0.05)
+        except OSError:
+            pass
+
+    real_connect = httpcore2.SyncBackend.connect_tcp
+
+    def slow_connect(self, host, port=None, timeout=None, local_address=None,
+                     socket_options=None, **extra):
+        # The connect takes longer than the whole budget.
+        #
+        # The second parameter is named `port` because that is how the
+        # network backend is actually called (`connect_tcp(**kwargs)` with
+        # `host`, `port`, `timeout` and `socket_options`). A patch whose
+        # parameter were named differently would raise a TypeError instead
+        # of slowing the connect, and the test would then fail for a reason
+        # that has nothing to do with the release.
+        time.sleep(1.2)
+        return real_connect(self, host, port, timeout=timeout,
+                            local_address=local_address,
+                            socket_options=socket_options)
+
+    monkeypatch.setattr(httpcore2.SyncBackend, "connect_tcp", slow_connect)
+    threading.Thread(target=serve, daemon=True).start()
+
+    before = {id(t) for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    try:
+        with pytest.raises(grounding.GrounderError) as caught:
+            grounding._post_json(f"http://127.0.0.1:{port}/v1", {"x": 1}, {}, 1.0)
+        assert caught.value.status == "timeout", caught.value
+
+        # The worker must END, and the socket it opened must be closed.
+        deadline = time.monotonic() + 10.0
+        alive = False
+        while time.monotonic() < deadline:
+            mine = [t for t in threading.enumerate()
+                    if t.name == "grounding-backend" and id(t) not in before]
+            if not mine:
+                alive = False
+                break
+            alive = True
+            time.sleep(0.02)
+        assert alive is False, (
+            "the abandoned grounding worker was still alive: it kept its "
+            "socket open past the aggregate budget")
+        assert connections, "the connect never reached the backend"
+        for conn in connections:
+            conn.settimeout(2.0)
+            try:
+                data = conn.recv(1)
+            except OSError:
+                # The peer aborted the connection: that IS a closed socket.
+                continue
+            assert data == b"", (
+                "the released exchange's socket was still open")
+    finally:
+        stop.set()
+        for conn in connections:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        try:
+            listener.close()
+        except OSError:
+            pass
+
+
+def test_a_transport_without_the_release_seam_is_refused_not_used(
+        monkeypatch, tmp_path):
+    """O8: the release handshake is REQUIRED, not best-effort.
+
+    The release reaches the socket through the transport's network backend.
+    If a transport does not expose one, the handshake cannot be armed, and
+    the exchange would go out UNBOUNDED — the exact leak the release exists
+    to prevent. The module used to swallow that and continue, so the
+    guarantee silently disappeared with the seam.
+
+    The backend is therefore refused: the module answers `unavailable` with
+    the shared transport class, and the answer is never decoded. The fake
+    backend below carries a VALID answer, so a module that merely continued
+    would LOCATE the target — the test discriminates the refusal."""
+    grounding = _grounding("extra transport without the release seam")
+    monkeypatch.setenv(_KEY_ENV, _SECRET)
+    audit = tmp_path / "audit.jsonl"
+    cfg = _cfg(audit=str(audit))
+    from hyperv_mcp import auditlog
+
+    auditlog.init(cfg)
+    _install_fleet(monkeypatch, _GUIDS, hashes={"vm-a": ["a" * 64]})
+    import httpx2
+
+    body = {"found": True, "point": [240, 135], "image_size": [480, 270]}
+
+    class _Response:
+        def __init__(self):
+            self.status_code = 200
+            self.request = None
+
+        def iter_bytes(self):
+            yield json.dumps(body).encode("ascii")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _Response()
+
+    class _NoSeamTransport:
+        """A transport whose pool exposes no network backend."""
+
+        def __init__(self, *a, **k):
+            self._pool = object()
+
+    monkeypatch.setattr(httpx2, "HTTPTransport", _NoSeamTransport)
+    monkeypatch.setattr(httpx2, "Client", lambda *a, **k: _Client())
+
+    answer = grounding.locate(cfg, "vm-a", _TARGET)
+
+    assert answer["status"] == "unavailable", answer
+    assert answer["error_class"] == "transport", answer
+    rows = _audit_rows(str(audit))
+    locate_rows = [r for r in rows
+                   if r.get("tool") == "hyperv_console_locate"]
+    assert locate_rows, rows
+    assert locate_rows[-1]["error_class"] == "transport", locate_rows[-1]

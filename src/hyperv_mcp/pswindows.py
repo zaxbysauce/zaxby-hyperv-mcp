@@ -82,6 +82,34 @@ _SECRET_ENV_NAMES = frozenset({
 _GIT_ENV_NAMES = frozenset({"GIT_DIR", "GIT_WORK_TREE"})
 
 
+def _config_secret_env_names(cfg) -> set[str]:
+    """The environment variable NAMES the config says carry a secret.
+
+    Three config-derivable secret families are named by NAME, never by
+    value: the operations HMAC key (`operations.key_env`) and each
+    credential profile's `password_env` / `victim_password_env`. They are
+    the same names `console._denied_env_names` already refuses to type into
+    a guest, so a child PowerShell must not inherit them either.
+
+    The names are read defensively: a config that has not been fully
+    loaded (or a profile that predates a field) contributes nothing
+    rather than raising here.
+    """
+    if cfg is None:
+        return set()
+    names: set[str] = set()
+    operations = getattr(cfg, "operations", None)
+    key_env = str(getattr(operations, "key_env", "") or "").strip().upper()
+    if key_env:
+        names.add(key_env)
+    for profile in getattr(cfg, "credential_profiles", ()) or ():
+        for attr in ("password_env", "victim_password_env"):
+            name = str(getattr(profile, attr, "") or "").strip().upper()
+            if name:
+                names.add(name)
+    return names
+
+
 class PowerShellTransportError(RuntimeError):
     """powershell.exe missing or process machinery failed."""
 
@@ -251,6 +279,7 @@ def child_env() -> dict[str, str]:
         | {"HYPERV_MCP_HTTP_TOKEN", token_name.strip().upper()}
         | agent_env_names
         | ({grounder_key} if grounder_key else set())
+        | _config_secret_env_names(_config)
     )
     strip_names = secret_names | _GIT_ENV_NAMES
     for key in [k for k in env if k.upper() in strip_names]:

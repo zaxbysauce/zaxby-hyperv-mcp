@@ -161,8 +161,24 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     blocks just before the deadline, can hold the call open for far longer
     than the budget the caller was promised. The request therefore runs on a
     worker thread that is JOINED against the budget: if it has not finished
-    when the budget is spent, the answer is a timeout and the worker is
-    abandoned (it is a daemon thread, so it cannot keep the process alive).
+    when the budget is spent, the answer is a timeout.
+
+    An abandoned worker that keeps its socket open is a LEAK, so the
+    exchange is not merely abandoned: the caller RELEASES it. Releasing has
+    to reach the SOCKET, and closing the client is not enough on its own:
+    while a TCP connect is still in flight the client holds no connection
+    yet, so the close is a no-op and the connect finishes onto a socket
+    nobody can close. The release therefore happens at the NETWORK BACKEND
+    (see :class:`_ReleasingBackend`): every stream the backend opens is
+    recorded, the caller closes the recorded ones, and a backend that
+    finishes a connect after the release closes the stream it just opened
+    and refuses to run the request on it.
+
+    Without that, a backend that dribbles one HEADER byte at a time held
+    the worker (and its socket) for as long as it kept dribbling — measured
+    at 12+ seconds against a 1-second budget, because the deadline check
+    only runs inside the body loop and httpx2's timeout bounds a single
+    read, not the header phase.
 
     The body is also read through a STREAM with an explicit cap, so an
     oversized answer is refused while it is being received instead of after
@@ -172,7 +188,8 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
 
     def _worker() -> None:
         try:
-            outcome["value"] = _read_answer(url, payload, headers, timeout_s)
+            outcome["value"] = _read_answer(url, payload, headers, timeout_s,
+                                            outcome)
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             outcome["error"] = exc
 
@@ -181,6 +198,12 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     thread.start()
     thread.join(timeout_s)
     if thread.is_alive():
+        # Release the abandoned worker: closing the recorded streams
+        # closes the socket, which unblocks the pending read, so the
+        # exchange does not outlive the budget. The worker is a daemon
+        # thread, so it cannot keep the process alive either way, but an
+        # unreleased socket is a leak the operator would pay for.
+        _release(outcome)
         raise GrounderError(
             STATUS_TIMEOUT,
             "the grounding backend did not answer within the aggregate "
@@ -190,17 +213,158 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
     return outcome["value"]
 
 
-def _read_answer(url: str, payload: dict, headers: dict,
-                 timeout_s: float) -> dict:
-    """Read one backend answer, bounded by the remaining budget."""
+def _release(outcome: dict[str, Any]) -> None:
+    """Close the exchange the abandoned worker is still reading.
+
+    The worker publishes every socket it opens through ``outcome``. Closing
+    those streams from the CALLER's thread closes the socket and unblocks
+    the pending read, so the worker ends promptly instead of holding its
+    socket for as long as the backend keeps talking.
+
+    The release is a two-sided handshake, because the caller can give up
+    BEFORE the worker has opened anything: the client is constructed
+    after the transport import, and a cold import measured 301 ms against
+    a budget that may be smaller than that. The ``released`` flag is set
+    FIRST, so a worker that opens a socket after the caller gave up sees
+    the flag, closes that socket, and never runs the request on it.
+    """
+    outcome["released"] = True
+    for stream in list(outcome.get("streams") or ()):
+        try:
+            stream.close()
+        except Exception:  # noqa: BLE001 - a failed release must not raise
+            pass
+    client = outcome.get("client")
+    if client is None:
+        return
+    try:
+        client.close()
+    except Exception:  # noqa: BLE001 - a failed release must not raise
+        pass
+
+
+class _ReleasingBackend:
+    """The network backend that closes a socket the caller gave up on.
+
+    Closing the CLIENT is not enough: while a TCP connect is still in
+    flight the client holds no connection yet, so the close reaches
+    nothing and the connect finishes onto a socket nobody can close. This
+    backend records every stream it opens, so the caller can close it, and
+    refuses to run the request on a stream that was opened after the
+    release.
+
+    The real backend is wrapped rather than replaced, so the transport's
+    own connect, TLS and socket-option behaviour is unchanged.
+    """
+
+    def __init__(self, inner: Any, outcome: dict[str, Any]) -> None:
+        self._inner = inner
+        self._outcome = outcome
+
+    def _record(self, stream: Any) -> Any:
+        """Register a freshly opened stream, honouring an earlier release."""
+        streams = self._outcome.setdefault("streams", [])
+        streams.append(stream)
+        if self._outcome.get("released"):
+            # The caller gave up while this connect was in flight. The
+            # stream exists now, so it can be closed: nobody may run the
+            # request on a socket the caller has already abandoned.
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 - a failed close is not fatal
+                pass
+            raise GrounderError(
+                STATUS_TIMEOUT,
+                "the grounding backend did not answer within the aggregate "
+                "budget")
+        return stream
+
+    def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                    local_address: str | None = None,
+                    socket_options: Any = None) -> Any:
+        stream = self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address,
+            socket_options=socket_options)
+        return self._record(stream)
+
+    def connect_unix_socket(self, path: str, timeout: float | None = None,
+                             socket_options: Any = None) -> Any:
+        stream = self._inner.connect_unix_socket(
+            path, timeout=timeout, socket_options=socket_options)
+        return self._record(stream)
+
+
+def _client(timeout_s: float, outcome: dict[str, Any]) -> Any:
+    """The HTTP client for one backend exchange.
+
+    The client is built over a transport whose NETWORK BACKEND records the
+    sockets it opens, so a caller that gave up on the budget can release
+    the exchange at the socket level — including a connect that is still
+    in flight when the caller gives up.
+
+    The seam is REQUIRED, not best-effort: if the transport does not expose
+    a network backend this module can wrap, the release handshake cannot be
+    armed, and continuing would silently restore the unbounded exchange
+    this module exists to bound. The backend is refused instead.
+    """
     import httpx2
 
+    transport = httpx2.HTTPTransport()
+    pool = getattr(transport, "_pool", None)
+    inner = getattr(pool, "_network_backend", None) if pool is not None else None
+    if pool is None or inner is None:
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the grounding transport does not expose the release seam; the "
+            "aggregate budget cannot be bounded, so the backend is refused")
+    try:
+        pool._network_backend = _ReleasingBackend(inner, outcome)
+    except Exception as exc:  # noqa: BLE001 - the seam must be armed
+        raise GrounderError(
+            STATUS_UNAVAILABLE,
+            "the grounding transport does not expose the release seam; the "
+            "aggregate budget cannot be bounded, so the backend is refused"
+        ) from exc
+    return httpx2.Client(timeout=timeout_s, transport=transport)
+
+
+def _read_answer(url: str, payload: dict, headers: dict,
+                 timeout_s: float,
+                 outcome: dict[str, Any] | None = None) -> dict:
+    """Read one backend answer, bounded by the remaining budget.
+
+    The open client and every opened socket are published through
+    ``outcome``, so a caller that gives up on the budget can release the
+    exchange instead of leaking it.
+    """
     started = time.monotonic()
+    import httpx2
+
+    if outcome is None:
+        # The release seam is always armed, even for a caller that has no
+        # release of its own: the module's contract is that the aggregate
+        # budget bounds the WHOLE exchange.
+        outcome = {}
 
     def _expired() -> bool:
         return time.monotonic() - started > timeout_s
 
-    with httpx2.Client(timeout=timeout_s) as client:
+    with _client(timeout_s, outcome) as client:
+        # Publish the open client so the caller can release it, and
+        # honour a release that already happened: the caller may have
+        # given up while this client was still being constructed.
+        outcome["client"] = client
+        if outcome.get("released"):
+            # The caller gave up before the client existed. Close it
+            # here so no exchange is ever opened after the release.
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - a failed close is not fatal
+                pass
+            raise GrounderError(
+                STATUS_TIMEOUT,
+                "the grounding backend did not answer within the "
+                "aggregate budget")
         with client.stream("POST", url, json=payload,
                            headers=headers) as response:
             # Every non-2xx status is refused, not only the 4xx and 5xx
@@ -209,7 +373,7 @@ def _read_answer(url: str, payload: dict, headers: dict,
             # absent" answer.
             if not 200 <= response.status_code < 300:
                 raise httpx2.HTTPStatusError(
-                    f"the grounding backend refused the request "
+                    "the grounding backend refused the request "
                     f"({response.status_code})",
                     request=response.request, response=response)
             body = bytearray()
@@ -765,9 +929,21 @@ def _to_head(point: tuple[int, int], meta: dict,
 # the audit row
 # ---------------------------------------------------------------------------
 
+def _elapsed_ms(started: float) -> int:
+    """The milliseconds a call has taken so far.
+
+    The grounding exchange is bounded by the aggregate deadline, so the
+    elapsed time is the one number an operator needs to judge a call: a
+    row that always said zero could not tell a nearly-spent budget from a
+    call that never touched the backend.
+    """
+    return int((time.monotonic() - started) * 1000)
+
+
 def _audit(cfg: Config, tool: str, vm_name: str, target: str,
            answer: dict, ok: bool | None = None, category: str = "read",
-           error_class: str | None = None) -> None:
+           error_class: str | None = None,
+           duration_ms: int | None = None) -> None:
     """Record the grounding target and the structured result.
 
     The target is BOUNDED, the API key and the backend body never reach
@@ -776,6 +952,11 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
     outcome, so a click whose dispatch or settle failed is never audited
     as a success. The category names what the row did: a locate only
     READS, while a click dispatches console input.
+
+    ``duration_ms`` is the elapsed time of the call this row records. It
+    is measured, not assumed: the grounding exchange is bounded by the
+    aggregate deadline, and a row that always said zero could not tell an
+    operator whether the budget was nearly spent or never touched.
     """
     detail = target[:TARGET_DETAIL_LIMIT]
     result = {
@@ -809,7 +990,7 @@ def _audit(cfg: Config, tool: str, vm_name: str, target: str,
     auditlog.log_operation(
         tool=tool, vm_name=vm_name, category=category,
         ok=bool(answer.get("ok")) if ok is None else bool(ok),
-        duration_ms=0,
+        duration_ms=0 if duration_ms is None else int(duration_ms),
         error_class=str(error_class or ""),
         detail=detail, result=result)
 
@@ -889,6 +1070,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     grounder = cfg.grounder
     box: tuple[int, int, int, int] | None = None
     identity: dict[str, Any] | None = None
+    started = time.monotonic()
     try:
         # The region's SHAPE is the caller's mistake and is checked BEFORE
         # the capture: an empty or malformed region must never be read as
@@ -905,7 +1087,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     except GrounderError as exc:
         answer = _failure(exc.status, exc.message, exc.frame or _empty_frame(),
                           region=list(box) if box else None)
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     except ValueError:
         # An invalid caller argument is the repository's shared invalid-input
@@ -915,14 +1098,29 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
                            "the grounding request was invalid",
                            identity or _empty_frame(), error_class="invalid")
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
-               error_class="invalid")
+               error_class="invalid", duration_ms=_elapsed_ms(started))
+        raise
+    except Exception as exc:
+        # The console layer refused the observation - a policy denial (the VM
+        # name is not allowed) or any other fault that is neither a
+        # grounding status nor a caller argument. It is the shared fault the
+        # public envelope carries, so it is AUDITED with that class and
+        # re-raised: a refusal that leaves no row is a refusal the audit
+        # trail never saw.
+        error_class = _error_class(exc)
+        answer = _failure(_fault_status(error_class), str(exc),
+                           identity or _empty_frame(), error_class=error_class)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               ok=False, error_class=error_class,
+               duration_ms=_elapsed_ms(started))
         raise
     if grounder is None:
         answer = _failure(
             STATUS_DISABLED,
             "no grounder block is configured", identity,
             region=list(box) if box else None)
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     try:
         crop, offset = _crop(frame, meta, region)
@@ -930,7 +1128,7 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
         answer = _failure(STATUS_INVALID, str(exc), identity,
                            error_class="invalid", region=list(box) if box else None)
         _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
-               error_class="invalid")
+               error_class="invalid", duration_ms=_elapsed_ms(started))
         raise
     # The model's point describes the CROP it was shown, so the adapter
     # maps into the crop's own space and the crop offset carries the
@@ -960,10 +1158,24 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             raw = _post_json(url, payload, headers, remaining)
         except GrounderError as exc:
             failed = exc.status
-            failed_class = exc.status
+            # A GrounderError carries a grounding STATUS, not a shared
+            # class. The class names the fault's ORIGIN, and every fault
+            # raised by the seam is the BACKEND's: a timeout is a timeout,
+            # and anything else (an oversized answer, an undecodable body)
+            # is a transport fault. Copying the status into the class
+            # would put a grounding status where the shared taxonomy
+            # expects a class.
+            failed_class = ("timeout" if exc.status == STATUS_TIMEOUT
+                            else "transport")
         except Exception as exc:
             failed = _transport_status(exc)
-            failed_class = _error_class(exc)
+            # The seam's faults are the BACKEND's, never the caller's: a
+            # body that is not JSON is a backend protocol fault, not an
+            # invalid argument. errors.classify maps every ValueError to
+            # "invalid" (the caller's class), so the decode fault is
+            # classed here instead.
+            failed_class = ("timeout" if failed == STATUS_TIMEOUT
+                            else "transport")
         # The deadline bounds the WHOLE exchange, and it is checked whether
         # the sample RETURNED or FAILED: a response (or a failure) that
         # arrives after the budget expired is not evidence, and a timeout
@@ -1032,7 +1244,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
                           "the grounding backend did not answer usably",
                           identity, error_class=failure_class,
                           region=list(box) if box else None)
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     if not points:
         status = STATUS_NOT_FOUND if not_found else STATUS_LOW_CONFIDENCE
@@ -1041,7 +1254,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
                    "the grounding backend's samples did not agree on a point")
         answer = _failure(status, message, identity,
                           region=list(box) if box else None)
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     point, score = consensus(points, samples)
     # A strict MAJORITY of the CONFIGURED samples must agree (the score is
@@ -1053,14 +1267,16 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
             "the grounding backend's samples did not agree on a point",
             identity, region=list(box) if box else None)
         answer["agreement"] = score
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     try:
         head_point = _to_head(point, meta, head)
     except GrounderError as exc:
         answer = _failure(exc.status, exc.message, identity,
                           region=list(box) if box else None)
-        _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+        _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+               duration_ms=_elapsed_ms(started))
         return answer
     answer = {
         "status": STATUS_LOCATED,
@@ -1079,7 +1295,8 @@ def locate(cfg: Config, vm_name: str = "", target: str = "",
     # searched, with the agreed point marked on it.
     answer["annotated_crop"] = _annotated_crop(
         crop, (point[0] - offset[0], point[1] - offset[1]))
-    _audit(cfg, "hyperv_console_locate", vm_name, target, answer)
+    _audit(cfg, "hyperv_console_locate", vm_name, target, answer,
+           duration_ms=_elapsed_ms(started))
     return answer
 
 
@@ -1098,6 +1315,7 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
     failure and the completed click alike - so the action's identity and
     outcome are never lost behind the locate's own row.
     """
+    started = time.monotonic()
     if confirm is not True:
         exc = policy.PolicyDenied(
             "console_input",
@@ -1113,7 +1331,8 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer["click_ok"] = False
         answer["click_error_class"] = "policy"
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input", error_class="policy")
+               ok=False, category="console_input", error_class="policy",
+               duration_ms=_elapsed_ms(started))
         raise exc
     try:
         # The console_input category is checked HERE, before the capture and
@@ -1132,7 +1351,8 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer["click_ok"] = False
         answer["click_error_class"] = "policy"
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input", error_class="policy")
+               ok=False, category="console_input", error_class="policy",
+               duration_ms=_elapsed_ms(started))
         raise
     try:
         located = locate(cfg, vm_name, target, region=region, vm_id=vm_id)
@@ -1149,7 +1369,8 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer["click_ok"] = False
         answer["click_error_class"] = error_class
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input", error_class=error_class)
+               ok=False, category="console_input", error_class=error_class,
+               duration_ms=_elapsed_ms(started))
         raise
     if not located.get("ok"):
         # The locate refused. The CLICK attempt is still audited, so the row
@@ -1157,7 +1378,8 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         answer = dict(located, clicked=False, click_ok=False)
         answer.pop("annotated_crop", None)
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input")
+               ok=False, category="console_input",
+               duration_ms=_elapsed_ms(started))
         return answer
     identity = located["frame"]
     frame_point = located["frame_point"]
@@ -1184,7 +1406,8 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
                       error=f"the click path failed: {exc}")
         answer.pop("annotated_crop", None)
         _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-               ok=False, category="console_input", error_class=error_class)
+               ok=False, category="console_input", error_class=error_class,
+               duration_ms=_elapsed_ms(started))
         raise
     answer = dict(located)
     answer.pop("annotated_crop", None)
@@ -1219,7 +1442,27 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
             answer["error_class"] = _error_class(exc)
             _audit(cfg, "hyperv_console_click_target", vm_name, target,
                    answer, ok=False, category="console_input",
-                   error_class=answer["error_class"])
+                   error_class=answer["error_class"],
+                   duration_ms=_elapsed_ms(started))
+            return answer
+        except Exception as exc:
+            # The click was ALREADY DISPATCHED and only the evidence is
+            # missing, so this is the same honest partial-action failure -
+            # but a fault that is neither a grounding status nor a caller
+            # argument (a policy denial, a malformed capture request) must
+            # not escape with the action unrecorded. The row says the click
+            # happened, so a caller that retries sees why.
+            error_class = _error_class(exc)
+            answer["ok"] = False
+            answer["click_ok"] = False
+            answer["final_frame_error"] = str(exc)
+            answer["error"] = str(exc)
+            answer["error_class"] = error_class
+            answer["click_error_class"] = error_class
+            _audit(cfg, "hyperv_console_click_target", vm_name, target,
+                   answer, ok=False, category="console_input",
+                   error_class=error_class,
+                   duration_ms=_elapsed_ms(started))
             return answer
         answer["final_frame"] = final
         answer["final_frame_hash"] = str(final_meta.get("frame_hash") or "")
@@ -1231,5 +1474,5 @@ def click_target(cfg: Config, vm_name: str = "", target: str = "",
         }
         answer["final_frame_source"] = "capture"
     _audit(cfg, "hyperv_console_click_target", vm_name, target, answer,
-           category="console_input")
+           category="console_input", duration_ms=_elapsed_ms(started))
     return answer

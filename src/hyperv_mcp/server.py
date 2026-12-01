@@ -1917,6 +1917,17 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
                 Image(data=crop, format="png").to_image_content(),
                 answer,
             ])
+        if not answer.get("ok", True):
+            # A module-built ok:false answer is a FAILURE, and every other
+            # tool in this repository delivers one through failure_result
+            # (see _run_console_tool and _run_guest_tool): that is the only
+            # mechanism by which a failure is visible at the protocol level
+            # (errors.failure_result). Returning the bare dict left the
+            # caller with is_error unset, so a `not_found`, an `unavailable`
+            # and a click that never happened all reached an MCP client as
+            # successes.
+            return cast(dict, errors.failure_result(
+                errors.enrich_failure(answer)))
         return answer
 
     def _run_console_tool(tool: str, vm: str, category: str, fn, *args, **kwargs) -> Any:
@@ -2164,7 +2175,9 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         """Open an evidence run (issue #131).
 
         While a run is open, EVERY mutating tool call (the lease-scoped tools
-        in TOOL_SCOPES — the authoritative mutating map) on a VM covered by
+        in TOOL_SCOPES — the default mutating map — plus the tools in
+        OPTIONAL_TOOL_SCOPES, which exist only when the operator configured
+        them) on a VM covered by
         `vms` appends one JSONL journal line under run_dir: the call, its
         sanitized arguments (typed text recorded as its LENGTH, never the
         text; credentials never serialized), its raw result (secrets scrubbed),
