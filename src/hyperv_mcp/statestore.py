@@ -2310,6 +2310,9 @@ def open(path: str) -> Store:
                         )
                     if backup_path:
                         con.execute(
+                            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                        )
+                        con.execute(
                             "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                             (backup_path,),

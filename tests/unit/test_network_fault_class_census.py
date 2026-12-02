@@ -310,8 +310,8 @@ def test_census_counts_and_reviewed_broad_matches():
         ("src/hyperv_mcp/vmident.py", "_run"),
     }
     assert {(row["symbol"], row["line"]) for row in hits["P4"]} == {
-        ("profile_claim_path", 999),
-        ("op_transition", 1564),
+        ("profile_claim_path", 1041),
+        ("op_transition", 1608),
     }
     store_source = (SRC / "statestore.py").read_text(encoding="utf-8")
     claim_start = store_source.index("def profile_claim_path(")
