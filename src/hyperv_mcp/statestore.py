@@ -377,6 +377,45 @@ def _tables_present(con: sqlite3.Connection) -> bool:
     return True
 
 
+def _backup_pre_v7(path: str) -> str:
+    """Take a consistent database snapshot before the migration transaction."""
+    source_path = Path(path).resolve()
+    backup_path = source_path.with_name(source_path.name + f".pre-v7-{secrets.token_hex(6)}.bak")
+    source = sqlite3.connect(f"file:{source_path.as_posix()}?mode=ro", uri=True)
+    target = sqlite3.connect(str(backup_path))
+    try:
+        source.backup(target)
+    except sqlite3.Error as exc:
+        raise StateStoreError("could not create pre-v7 state-store backup") from exc
+    finally:
+        target.close()
+        source.close()
+    return str(backup_path)
+
+
+def restore_pre_v7_backup(path: str) -> str:
+    """Restore the backup recorded in meta before reverting to a pre-v7 build.
+
+    Stop every writer, then copy the file named by
+    ``meta.network_fault_v7_backup`` over the configured database path (also
+    remove stale ``-wal``/``-shm`` sidecars if present). This function resolves
+    and reports the recorded backup; the operator performs the replacement so
+    a running process cannot overwrite the restored v6 database.
+    """
+    con = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT value FROM meta WHERE key = 'network_fault_v7_backup'"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise StateStoreError("state store has no recorded pre-v7 backup") from exc
+    finally:
+        con.close()
+    if row is None or not Path(str(row[0])).is_file():
+        raise StateStoreError("recorded pre-v7 backup is unavailable")
+    return str(row[0])
+
+
 def _migrate_to(con: sqlite3.Connection, found: int) -> None:
     """Apply every forward migration from `found` up to SCHEMA_VERSION.
 
@@ -967,11 +1006,13 @@ class Store:
         now = self.now()
         claim_id = secrets.token_urlsafe(24)
         profile_id = secrets.token_urlsafe(18)
+        expired_reservation = False
         with self.transaction():
             row = self._connect().execute(
                 "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles "
                 "WHERE backend_id = ? AND path_key = ?", (backend_id, path_key),
             ).fetchone()
+            prior_desired: dict[str, Any] = {}
             if row is None:
                 if purpose != "apply":
                     raise StateStoreError("network-fault profile is not recorded")
@@ -991,6 +1032,7 @@ class Store:
                 ).fetchone()
             else:
                 values = self._profile_dict(row)
+                prior_desired = json.loads(values.get("desired_json") or "{}")
                 if values["quarantine"] and purpose == "apply":
                     raise StateStoreError("network-fault profile path is quarantined")
                 if values["mutation_expires_at"] and values["mutation_expires_at"] > now:
@@ -1001,46 +1043,48 @@ class Store:
                         "effective_json = '{\"state\":\"unknown\"}', updated_at = ? "
                         "WHERE profile_id = ?", (now, values["profile_id"]),
                     )
+                    expired_reservation = purpose == "apply"
+                if not expired_reservation:
+                    if expected_generation is not None and int(values["generation"]) != int(expected_generation):
+                        raise StateStoreError("network-fault profile generation moved")
                     if purpose == "apply":
-                        raise StateStoreError("expired network-fault reservation quarantined")
-                if expected_generation is not None and int(values["generation"]) != int(expected_generation):
-                    raise StateStoreError("network-fault profile generation moved")
-                if purpose == "apply":
-                    if values["owner"] != owner and not acknowledge and values["state"] != "cleared":
-                        raise StateStoreError("network-fault profile owner conflict")
-                    generation = int(values["generation"]) + 1
-                    prior_generation = int(values["generation"])
-                    prior_effect = values["effective_json"]
-                    target_owner = owner
-                    state = "applying"
-                    acknowledged_value = int(acknowledge)
-                else:
-                    generation = int(values["generation"])
-                    prior_generation = int(values["prior_generation"] or 0)
-                    prior_effect = values["prior_effect_json"] or "{}"
-                    target_owner = str(values["owner"])
-                    state = str(values["state"])
-                    acknowledged_value = int(values["acknowledged"])
-                claim_id = secrets.token_urlsafe(24)
-                self._connect().execute(
-                    "UPDATE network_fault_profiles SET vm_key = ?, owner = ?, generation = ?, state = ?, "
-                    "acknowledged = ?, mutation_owner = ?, claim_id = ?, mutation_generation = ?, "
-                    "mutation_expires_at = ?, prior_generation = ?, prior_effect_json = ?, updated_at = ? "
-                    "WHERE profile_id = ? AND generation = ?",
-                    (vm_key or values["vm_key"], target_owner, generation, state, acknowledged_value,
-                     owner, claim_id, generation, now + max(60, int(ttl_s)), prior_generation,
-                     prior_effect, now, values["profile_id"], int(values["generation"])),
-                )
-                profile_id = str(values["profile_id"])
-                row = self._connect().execute(
-                    "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles WHERE profile_id = ?",
-                    (profile_id,),
-                ).fetchone()
+                        if values["owner"] != owner and not acknowledge and values["state"] != "cleared":
+                            raise StateStoreError("network-fault profile owner conflict")
+                        generation = int(values["generation"]) + 1
+                        prior_generation = int(values["generation"])
+                        prior_effect = values["effective_json"]
+                        target_owner = owner
+                        state = "applying"
+                        acknowledged_value = int(acknowledge)
+                    else:
+                        generation = int(values["generation"])
+                        prior_generation = int(values["prior_generation"] or 0)
+                        prior_effect = values["prior_effect_json"] or "{}"
+                        target_owner = str(values["owner"])
+                        state = str(values["state"])
+                        acknowledged_value = int(values["acknowledged"])
+                    claim_id = secrets.token_urlsafe(24)
+                    self._connect().execute(
+                        "UPDATE network_fault_profiles SET vm_key = ?, owner = ?, generation = ?, state = ?, "
+                        "acknowledged = ?, mutation_owner = ?, claim_id = ?, mutation_generation = ?, "
+                        "mutation_expires_at = ?, prior_generation = ?, prior_effect_json = ?, updated_at = ? "
+                        "WHERE profile_id = ? AND generation = ?",
+                        (vm_key or values["vm_key"], target_owner, generation, state, acknowledged_value,
+                         owner, claim_id, generation, now + max(60, int(ttl_s)), prior_generation,
+                         prior_effect, now, values["profile_id"], int(values["generation"])),
+                    )
+                    profile_id = str(values["profile_id"])
+                    row = self._connect().execute(
+                        "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles WHERE profile_id = ?",
+                        (profile_id,),
+                    ).fetchone()
             assert row is not None
             result = self._profile_dict(row)
             result["claim_id"] = claim_id
-            result["prior_desired"] = json.loads(result.get("desired_json") or "{}")
-            return result
+            result["prior_desired"] = prior_desired
+        if expired_reservation:
+            raise StateStoreError("expired network-fault reservation quarantined")
+        return result
 
     def profile_update_intent(
         self, profile_id: str, claim_id: str, *, owner: str, generation: int, vm_key: str,
@@ -1062,16 +1106,16 @@ class Store:
     def profile_finalize(
         self, profile_id: str, claim_id: str, expected_generation: int, state: str, *,
         desired: dict[str, Any], baseline: dict[str, Any], effective: dict[str, Any],
-        expires_at: float, quarantine: bool,
+        expires_at: float, quarantine: bool, preserve_prior: bool = False,
     ) -> None:
         now = self.now()
         with self.transaction():
+            prior_update = "" if preserve_prior else ", prior_generation = 0, prior_effect_json = '{}'"
             cur = self._connect().execute(
                 "UPDATE network_fault_profiles SET state = ?, desired_json = ?, baseline_json = ?, "
                 "effective_json = ?, expires_at = ?, updated_at = ?, quarantine = ?, mutation_owner = '', "
-                "claim_id = '', mutation_generation = 0, mutation_expires_at = 0, "
-                "prior_generation = 0, prior_effect_json = '{}' "
-                "WHERE profile_id = ? AND claim_id = ? AND generation = ?",
+                "claim_id = '', mutation_generation = 0, mutation_expires_at = 0 "
+                + prior_update + " WHERE profile_id = ? AND claim_id = ? AND generation = ?",
                 (state, json.dumps(desired, sort_keys=True), json.dumps(baseline, sort_keys=True),
                  json.dumps(effective, sort_keys=True), float(expires_at), now, int(quarantine),
                  profile_id, claim_id, int(expected_generation)),
@@ -2232,6 +2276,9 @@ def open(path: str) -> Store:
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("PRAGMA synchronous=NORMAL")
             con.execute("PRAGMA foreign_keys=ON")
+            backup_path = ""
+            if 0 < found < SCHEMA_VERSION and found <= 6:
+                backup_path = _backup_pre_v7(path)
             with store._lock:  # noqa: SLF001 - open() owns construction
                 store._begin()  # noqa: SLF001
                 try:
@@ -2260,6 +2307,12 @@ def open(path: str) -> Store:
                             f"than its own tables (expected version "
                             f"{SCHEMA_VERSION}, found an unversioned empty "
                             f"store, oldest supported 1); refusing to open it"
+                        )
+                    if backup_path:
+                        con.execute(
+                            "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (backup_path,),
                         )
                     if found == 0:
                         # One transaction: the schema, the version write and

@@ -1,7 +1,8 @@
 # Managed guest-local network fault agent, version 2.2.0.
 # This process accepts only signed-manifest template identities. The host
 # transport authenticates the caller; the guest lease watchdog restores
-# pass-through after its bounded lease expires.
+# pass-through after its bounded lease expires. This agent manages the
+# WinDivert-backed service named by the approved synthetic fixture template.
 param(
     [Parameter(Mandatory=$true)][ValidateSet('attestation','apply_filter','read_filter','clear_filter','pass_through','watchdog')][string]$Method,
     [string]$Payload = '{}'
@@ -12,7 +13,7 @@ $StatePath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-state.json'
 $ManifestPath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-manifest.json'
 function Read-State {
     if (Test-Path -LiteralPath $StatePath) { return Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json -AsHashtable }
-    return @{ template_id=''; generation=0; installed=$false; pass_through=$true; lease_expires=0 }
+    return @{ template_id=''; generation=0; installed=$false; pass_through=$true; lease_expires=0; ttl_expires=0; service_name='' }
 }
 function Save-State($State) {
     $directory = Split-Path -Parent $StatePath
@@ -20,6 +21,37 @@ function Save-State($State) {
     $temporary = "$StatePath.$PID.tmp"
     $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
     Move-Item -Force -LiteralPath $temporary -Destination $StatePath
+}
+function Read-Manifest {
+    if (-not (Test-Path -LiteralPath $ManifestPath)) { throw 'Signed network-fault manifest is unavailable' }
+    $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json -AsHashtable
+    $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ManifestPath).Hash.ToLowerInvariant()
+    $expected = [Environment]::GetEnvironmentVariable('HYPERV_MCP_NETFAULT_MANIFEST_SHA256')
+    if (-not $expected -or $manifestHash -ne $expected.ToLowerInvariant()) { throw 'Network-fault manifest signature hash is not verified' }
+    return $manifest
+}
+function Test-Template($TemplateId, $FixtureId = '') {
+    $manifest = Read-Manifest
+    if (-not $manifest.ContainsKey([string]$TemplateId)) { throw 'Template is not in the signed manifest' }
+    $template = $manifest[[string]$TemplateId]
+    if (-not $template.approved -or -not $template.bounded -or -not $template.fixture_id) { throw 'Template is not approved, bounded, and fixture-associated' }
+    if ($FixtureId -and [string]$template.fixture_id -ne [string]$FixtureId) { throw 'Fixture identity does not match the signed manifest' }
+    return $template
+}
+function Invoke-Fixture($Template, $Action) {
+    $filterPath = [string]$Template.filter_path
+    $fixtureHash = [string]$Template.fixture_sha256
+    if (-not $filterPath -or -not $fixtureHash -or -not (Test-Path -LiteralPath $filterPath)) { throw 'Signed fixture script is unavailable' }
+    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $filterPath).Hash.ToLowerInvariant()
+    if ($actualHash -ne $fixtureHash.ToLowerInvariant()) { throw 'Signed fixture script hash does not match the manifest' }
+    $result = & $filterPath -Action $Action -FixtureId ([string]$Template.fixture_id)
+    if (-not $?) { throw 'Signed fixture operation failed' }
+    if ($result -is [string]) { $result = $result | ConvertFrom-Json -AsHashtable }
+    if ($result -isnot [System.Collections.IDictionary]) { throw 'Signed fixture returned invalid readback' }
+    return $result
+}
+function Set-PassThrough($Template) {
+    $null = Invoke-Fixture $Template 'Clear'
 }
 $InputObject = $Payload | ConvertFrom-Json -AsHashtable
 $State = Read-State
@@ -36,24 +68,55 @@ switch ($Method) {
         @{ verified=$verified; admin=$admin; version=$Version; sha256=$hash; path=$PSCommandPath } | ConvertTo-Json -Compress
     }
     'apply_filter' {
-        $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json -AsHashtable
         $template = [string]$InputObject.template_id
-        if (-not $manifest.ContainsKey($template) -or -not $manifest[$template].approved -or -not $manifest[$template].bounded -or -not $manifest[$template].fixture_id) { throw 'Template is not in the approved bounded manifest' }
+        $approved = Test-Template $template ([string]$InputObject.fixture_id)
         $generation = [int]$InputObject.generation
         if ($generation -le [int]$State.generation) { throw 'Stale generation' }
-        $State = @{ template_id=$template; generation=$generation; installed=$true; pass_through=$false; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds([int]$InputObject.ttl_s).ToUnixTimeSeconds() }
+        $ttl = [int]$InputObject.ttl_s
+        if ($ttl -le 0 -or $ttl -gt 3600) { throw 'Profile TTL is outside the bounded lease interval' }
+        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
         Save-State $State
-        @{ installed=$true; generation=$generation; pass_through=$false } | ConvertTo-Json -Compress
+        $installed = Invoke-Fixture $approved 'Apply'
+        $watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File `"$PSCommandPath`" -Method watchdog"
+        $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+        Register-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' -Action $watchdogAction -Trigger $watchdogTrigger -RunLevel Highest -User 'SYSTEM' -Force | Out-Null
+        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; installed=[bool]$installed.installed; pass_through=[bool]$installed.pass_through; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
+        Save-State $State
+        @{ installed=[bool]$installed.installed; generation=$generation; pass_through=[bool]$installed.pass_through } | ConvertTo-Json -Compress
     }
-    'read_filter' { @{ installed=[bool]$State.installed; generation=$(if ($State.installed) { [int]$State.generation } else { $null }); pass_through=[bool]$State.pass_through } | ConvertTo-Json -Compress }
+    'read_filter' {
+        $actual = @{ installed=$false; generation=$null; pass_through=$true }
+        if ($State.template_id) {
+            $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
+            $ttl = [int]$InputObject.ttl_s
+            if ($State.installed -and $ttl -gt 0 -and $ttl -le 3600) {
+                $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                $State.lease_expires = [math]::Min($now + $ttl, [int]$State.ttl_expires)
+                Save-State $State
+            }
+            $actual = Invoke-Fixture $approved 'Read'
+        }
+        @{ installed=[bool]$actual.installed; generation=$(if ($actual.installed) { [int]$State.generation } else { $null }); pass_through=[bool]$actual.pass_through } | ConvertTo-Json -Compress
+    }
     'clear_filter' {
+        $approved = Test-Template ([string]$InputObject.template_id) ([string]$State.fixture_id)
         if ([string]$InputObject.template_id -ne [string]$State.template_id -or [int]$InputObject.generation -ne [int]$State.generation) { throw 'Stale generation' }
-        $State.installed=$false; $State.pass_through=$true; Save-State $State
-        @{ cleared=$true } | ConvertTo-Json -Compress
+        $actual = Invoke-Fixture $approved 'Clear'
+        $State.installed=$false; $State.pass_through=[bool]$actual.pass_through; Save-State $State
+        @{ cleared=[bool]$actual.cleared; generation=[int]$State.generation } | ConvertTo-Json -Compress
     }
-    'pass_through' { $State.installed=$false; $State.pass_through=$true; Save-State $State; @{ pass_through=$true } | ConvertTo-Json -Compress }
+    'pass_through' {
+        if ($State.template_id) { $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id); $null = Set-PassThrough $approved }
+        $State.installed=$false; $State.pass_through=$true; Save-State $State
+        @{ pass_through=$true } | ConvertTo-Json -Compress
+    }
     'watchdog' {
-        if ($State.installed -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [int]$State.lease_expires) { $State.installed=$false; $State.pass_through=$true; Save-State $State }
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        if ($State.template_id -and ($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires)) {
+            $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
+            if ($State.installed) { $null = Set-PassThrough $approved }
+            $State.installed=$false; $State.pass_through=$true; Save-State $State
+        }
         @{ installed=[bool]$State.installed; pass_through=[bool]$State.pass_through } | ConvertTo-Json -Compress
     }
 }

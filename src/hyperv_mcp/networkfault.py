@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import agent_isolation, leases, policy, pswindows, statestore
+from . import agent_isolation, credentials, leases, policy, pswindows, statestore
 from .config import Config
 
 SCOPE = "network_fault"
@@ -175,7 +175,9 @@ class NativeBandwidthBackend:
                                 request.vm_key in self.shared_vms)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
-        return dict(self.host.read_bandwidth(request.vm_key, desired["adapter_id"]))
+        baseline = dict(self.host.read_bandwidth(request.vm_key, desired["adapter_id"]))
+        baseline["adapter_id"] = desired["adapter_id"]
+        return baseline
 
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
         try:
@@ -186,11 +188,16 @@ class NativeBandwidthBackend:
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
 
-    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+    def readback(
+        self, desired: dict, *, request: FaultRequest, path_key: str, generation: int,
+        baseline: dict[str, Any] | None = None,
+    ) -> dict:
         try:
             result = self.host.read_bandwidth(request.vm_key, desired["adapter_id"])
             cap = result.get("bits_per_s")
-            state = STATE_APPLIED if cap == desired.get("bits_per_s") else (STATE_CLEARED if cap is None else STATE_UNKNOWN)
+            baseline_cap = (baseline or {}).get("bits_per_s")
+            cleared = cap == baseline_cap or (baseline_cap is None and cap == 0)
+            state = STATE_APPLIED if cap == desired.get("bits_per_s") else (STATE_CLEARED if cleared else STATE_UNKNOWN)
             return {"state": state, "adapter_id": desired["adapter_id"], "bits_per_s": cap}
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
@@ -199,9 +206,10 @@ class NativeBandwidthBackend:
         context = desired
         baseline = context.get("baseline", {})
         bits = baseline.get("bits_per_s")
+        adapter_id = context.get("effective", {}).get("adapter_id") or context.get("baseline", {}).get("adapter_id") or request.desired.get("adapter_id", "")
         try:
-            self.host.write_bandwidth(request.vm_key, context.get("effective", {}).get("adapter_id", ""), bits)
-            return {"state": STATE_CLEARED, "adapter_id": context.get("effective", {}).get("adapter_id", ""), "bits_per_s": bits}
+            self.host.write_bandwidth(request.vm_key, adapter_id, bits)
+            return {"state": STATE_CLEARED, "adapter_id": adapter_id, "bits_per_s": bits}
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
 
@@ -215,7 +223,6 @@ class NetemBackend:
     def __init__(self, *, router: Any, topologies: Mapping[str, RouterTopology]) -> None:
         self.router = router
         self.topologies = dict(topologies)
-        self._topology: dict[str, RouterTopology] = {}
 
     def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
         if set(desired) != {"topology_id", "impairments"}:
@@ -239,16 +246,28 @@ class NetemBackend:
                     raise NetworkFaultDenied("impairment is not supported", reason="unsupported_capability")
                 low, high = self._ranges[kind]
                 normalized[direction][kind] = _number(magnitude, low, high, kind)
-        self._topology[request.vm_key] = topology
-        self._topology[request.vm_key + ":" + topology.topology_id] = topology
         path = f"netem:vm:{request.vm_key}:{topology.topology_id.rsplit('/', 1)[-1]}"
         return ValidatedProfile(normalized, path, topology.shared_path)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
         return {"state": STATE_CLEARED}
 
+    def _topology_for(self, desired: dict, path_key: str) -> RouterTopology:
+        topology_id = desired.get("topology_id")
+        topology = self.topologies.get(topology_id) if isinstance(topology_id, str) else None
+        if topology is None:
+            topology_key = path_key.rsplit(":", 1)[-1]
+            topology = next(
+                (item for item in self.topologies.values()
+                 if item.topology_id.rsplit("/", 1)[-1] == topology_key),
+                None,
+            )
+        if topology is None:
+            raise NetworkFaultInvalid("topology is no longer registered", reason="invalid_topology")
+        return topology
+
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        topology = self._topology[request.vm_key]
+        topology = self._topology_for(request.desired, path_key)
         path_id = topology.topology_id
         written: dict[str, Any] = {}
         errors = False
@@ -281,26 +300,16 @@ class NetemBackend:
         return result
 
     def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        topology = self._topology.get(request.vm_key + ":" + request.desired.get("topology_id", ""))
-        if topology is None:
-            topology = self._topology.get(request.vm_key)
-        if topology is None:
-            topology_id = path_key.rsplit(":", 1)[-1]
-            topology = next((t for t in self.topologies.values() if t.topology_id.rsplit("/", 1)[-1] == topology_id), None)
-        if topology is None:
-            raise NetworkFaultInvalid("topology is no longer registered", reason="invalid_topology")
-        return self._read_directions(desired, topology)
+        topology = self._topology_for(request.desired, path_key)
+        result = self._read_directions(desired, topology)
+        if result.get("state") == STATE_PARTIAL:
+            return {**result, "state": STATE_PARTIAL}
+        return result
 
     def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
         context = desired
         effective = context.get("effective", {})
-        topology = self._topology.get(request.vm_key + ":" + request.desired.get("topology_id", ""))
-        if topology is None:
-            topology = self._topology.get(request.vm_key)
-        if topology is None:
-            topology = next((t for t in self.topologies.values() if path_key.endswith(t.topology_id.rsplit("/", 1)[-1])), None)
-        if topology is None:
-            raise NetworkFaultInvalid("topology is no longer registered", reason="invalid_topology")
+        topology = self._topology_for(request.desired, path_key)
         for direction, value in effective.items():
             if direction == "state":
                 continue
@@ -320,7 +329,6 @@ class ToxiproxyBackend:
     def __init__(self, *, proxy: Any, services: Mapping[str, ToxiproxyService]) -> None:
         self.proxy = proxy
         self.services = dict(services)
-        self._service: dict[str, ToxiproxyService] = {}
 
     def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
         if set(desired) - {"service_id", "toxic", "protocol"}:
@@ -340,7 +348,6 @@ class ToxiproxyBackend:
         if not isinstance(attrs, dict) or set(attrs) - set(self._attrs[kind]) or not attrs:
             raise NetworkFaultInvalid("toxic attributes are invalid", reason="invalid_bounds")
         normalized = {k: _number(v, *self._attrs[kind][k], k) for k, v in attrs.items()}
-        self._service[request.vm_key] = service
         path_id = service.listener if service.shared_listener else service.proxy_id
         path = f"toxiproxy:listener:{path_id}"
         return ValidatedProfile({"service_id": service_id, "toxic": {"type": kind, "attributes": normalized}}, path, service.shared_listener)
@@ -348,8 +355,21 @@ class ToxiproxyBackend:
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
         return {"toxics": []}
 
+    def _service_for(self, desired: dict, path_key: str) -> ToxiproxyService:
+        service_id = desired.get("service_id")
+        service = self.services.get(service_id) if isinstance(service_id, str) else None
+        if service is None:
+            service = next(
+                (item for item in self.services.values()
+                 if path_key.endswith(item.proxy_id) or path_key.endswith(item.listener)),
+                None,
+            )
+        if service is None:
+            raise NetworkFaultInvalid("service is no longer registered", reason="not_allowlisted")
+        return service
+
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        service = self._service[request.vm_key]
+        service = self._service_for(request.desired, path_key)
         toxic = {"type": desired["toxic"]["type"], **desired["toxic"]["attributes"]}
         try:
             self.proxy.apply_toxic(proxy_id=service.proxy_id, toxic=toxic, generation=generation)
@@ -365,12 +385,7 @@ class ToxiproxyBackend:
                 "mode": "tls_passthrough" if service.tls_passthrough else "tcp", "toxics": toxics}
 
     def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        service_id = desired.get("service_id")
-        service = self._service.get(request.vm_key) or self.services.get(service_id) if isinstance(service_id, str) else self._service.get(request.vm_key)
-        if service is None:
-            service = next((s for s in self.services.values() if path_key.endswith(s.proxy_id) or path_key.endswith(s.listener)), None)
-        if service is None:
-            raise NetworkFaultInvalid("service is no longer registered", reason="not_allowlisted")
+        service = self._service_for(request.desired, path_key)
         try:
             toxics = list(self.proxy.read_proxy(proxy_id=service.proxy_id).get("toxics", []))
         except Exception as exc:
@@ -383,11 +398,7 @@ class ToxiproxyBackend:
     def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
         context = desired
         effective = context.get("effective", {})
-        service = self._service.get(request.vm_key)
-        if service is None:
-            service = next((s for s in self.services.values() if s.proxy_id == effective.get("proxy_id")), None)
-        if service is None:
-            raise NetworkFaultInvalid("service is no longer registered", reason="not_allowlisted")
+        service = self._service_for(request.desired, path_key)
         for toxic in effective.get("toxics", []):
             self.proxy.remove_toxic(proxy_id=service.proxy_id, toxic_name=str(toxic.get("type", "")), generation=generation)
         return self._effective(service, [], STATE_CLEARED)
@@ -402,7 +413,6 @@ class WinDivertBackend:
         self.agent = agent
         self.templates = dict(templates)
         self.required_version = required_version or self.REQUIRED_VERSION
-        self._template: dict[str, WinDivertTemplate] = {}
 
     def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
         if set(desired) - {"template_id"}:
@@ -421,19 +431,32 @@ class WinDivertBackend:
             attestation = self.agent.attestation()
         except Exception as exc:
             raise NetworkFaultDenied("managed guest capability is unavailable", reason="unsupported_capability") from exc
-        if (not isinstance(attestation, dict) or not attestation.get("verified") or not attestation.get("admin")
-                or attestation.get("version") != self.required_version):
+        if (not isinstance(attestation, dict) or attestation.get("verified") is not True
+                or attestation.get("admin") is not True or attestation.get("version") != self.required_version):
             raise NetworkFaultDenied("managed guest capability is not verified", reason="unsupported_capability")
-        self._template[request.vm_key] = template
         return ValidatedProfile({"template_id": template_id}, f"windivert:guest:{template.guest_id}", template.shared_guest)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
         return {"pass_through": True}
 
+    def _template_for(self, desired: dict, path_key: str) -> WinDivertTemplate:
+        template_id = desired.get("template_id")
+        template = self.templates.get(template_id) if isinstance(template_id, str) else None
+        if template is None:
+            template = next((item for item in self.templates.values() if path_key.endswith(item.guest_id)), None)
+        if template is None:
+            raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        return template
+
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        template = self._template[request.vm_key]
+        template = self._template_for(request.desired, path_key)
         try:
-            self.agent.apply_filter(template_id=template.template_id, generation=generation, fixture_id=template.fixture_id)
+            if isinstance(self.agent, WinDivertAgentClient):
+                self.agent.apply_filter(template_id=template.template_id, generation=generation,
+                                        fixture_id=template.fixture_id, ttl_s=request.ttl_s or 60)
+            else:
+                self.agent.apply_filter(template_id=template.template_id, generation=generation,
+                                        fixture_id=template.fixture_id)
             return self.readback(desired, request=request, path_key=path_key, generation=generation)
         except NetworkFaultError:
             raise
@@ -441,33 +464,31 @@ class WinDivertBackend:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
 
     def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        template_id = desired.get("template_id")
-        template = self._template.get(request.vm_key) or (self.templates.get(template_id) if isinstance(template_id, str) else None)
-        if template is None:
-            template = next((t for t in self.templates.values() if path_key.endswith(t.guest_id)), None)
-        if template is None:
-            raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        template = self._template_for(request.desired, path_key)
         try:
-            value = self.agent.read_filter(template_id=template.template_id, generation=generation)
+            if isinstance(self.agent, WinDivertAgentClient):
+                value = self.agent.read_filter(template_id=template.template_id, generation=generation,
+                                               ttl_s=request.ttl_s or 60)
+            else:
+                value = self.agent.read_filter(template_id=template.template_id, generation=generation)
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
-        installed = bool(value.get("installed")) and value.get("generation") == generation
-        return {"state": STATE_APPLIED if installed else STATE_CLEARED,
-                "template_id": template.template_id, "guest_id": template.guest_id,
+        installed = bool(value.get("installed"))
+        state = STATE_APPLIED if installed and value.get("generation") == generation else (
+            STATE_UNKNOWN if installed else STATE_CLEARED
+        )
+        return {"state": state, "template_id": template.template_id, "guest_id": template.guest_id,
                 "pass_through": bool(value.get("pass_through", not installed)),
                 "generation": value.get("generation")}
 
     def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
-        context = desired
-        effective = context.get("effective", {})
-        template_id = effective.get("template_id") or context.get("baseline", {}).get("template_id")
-        template = self._template.get(request.vm_key) or self.templates.get(template_id)
-        if template is None:
-            template = next((t for t in self.templates.values() if path_key.endswith(t.guest_id)), None)
-        if template is None:
-            raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        template = self._template_for(request.desired, path_key)
         try:
-            self.agent.clear_filter(template_id=template.template_id, generation=generation)
+            if isinstance(self.agent, WinDivertAgentClient):
+                self.agent.clear_filter(template_id=template.template_id, generation=generation,
+                                        fixture_id=template.fixture_id)
+            else:
+                self.agent.clear_filter(template_id=template.template_id, generation=generation)
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
         return {"state": STATE_CLEARED, "template_id": template.template_id,
@@ -548,15 +569,27 @@ class NetworkFaultService:
             profile_id = claim["profile_id"]
             generation = int(claim["generation"])
             baseline = json.loads(claim.get("baseline_json") or "{}")
-            if int(claim.get("prior_generation", 0)) and claim.get("prior_effect_json"):
-                prior_effect = json.loads(claim["prior_effect_json"] or "{}")
-                if prior_effect and prior_effect.get("state") not in (STATE_CLEARED, STATE_UNKNOWN):
-                    backend.clear({"effective": prior_effect, "baseline": baseline}, request=request,
-                                  path_key=validated.path_key, generation=int(claim["prior_generation"]))
-                    old_check = backend.readback(claim.get("prior_desired", validated.desired), request=request,
-                                                 path_key=validated.path_key, generation=int(claim["prior_generation"]))
-                    if old_check.get("state") not in (STATE_CLEARED,):
-                        raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
+            prior_generation = int(claim.get("prior_generation", 0))
+            prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
+            if prior_generation and prior_effect:
+                prior_desired = claim.get("prior_desired") or validated.desired
+                try:
+                    old_check = backend.readback(prior_desired, request=request,
+                                                 path_key=validated.path_key, generation=prior_generation)
+                    if old_check.get("state") != STATE_CLEARED:
+                        backend.clear({"effective": prior_effect, "baseline": baseline}, request=request,
+                                      path_key=validated.path_key, generation=prior_generation)
+                        old_check = backend.readback(prior_desired, request=request,
+                                                     path_key=validated.path_key, generation=prior_generation)
+                except NetworkFaultUnknown:
+                    old_check = {"state": STATE_UNKNOWN}
+                if old_check.get("state") != STATE_CLEARED:
+                    self._store().profile_finalize(
+                        profile_id, claim["claim_id"], generation, STATE_UNKNOWN,
+                        desired=prior_desired, baseline=baseline, effective={"state": STATE_UNKNOWN},
+                        expires_at=self._store().now() + ttl_s, quarantine=True,
+                    )
+                    raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
             if not baseline:
                 baseline = backend.baseline(validated.desired, request=request, path_key=validated.path_key)
             self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
@@ -606,31 +639,93 @@ class NetworkFaultService:
                 acknowledge=False, expected_generation=generation, purpose=purpose,
                 vm_key=str(row["vm_key"]), ttl_s=ttl_s)
             profile = self._profile(row)
+            recovery_generation = int(claim.get("prior_generation", 0)) or generation
             request = FaultRequest(backend_id, profile.vm_key, owner, profile.desired, confirm=True, ttl_s=ttl_s)
             try:
-                observed = backend.readback(profile.desired, request=request, path_key=path_key, generation=generation)
-                if observed.get("state") == STATE_CLEARED:
+                recovery_desired = profile.desired
+                if purpose == "reconcile" and int(claim.get("prior_generation", 0)):
+                    recovery_desired = claim.get("prior_desired") or profile.desired
+                observed = backend.readback(
+                    recovery_desired, request=request, path_key=path_key,
+                    generation=recovery_generation,
+                )
+                if purpose == "reconcile" and int(claim.get("prior_generation", 0)):
+                    prior_generation = int(claim["prior_generation"])
+                    if observed.get("state") not in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
+                        effective = {"state": STATE_UNKNOWN}
+                    else:
+                        prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
+                        if observed.get("state") != STATE_CLEARED:
+                            backend.clear({"effective": prior_effect, "baseline": profile.baseline},
+                                          request=request, path_key=path_key,
+                                          generation=prior_generation)
+                            verified = backend.readback(
+                                recovery_desired, request=request, path_key=path_key,
+                                generation=prior_generation,
+                            )
+                            if verified.get("state") != STATE_CLEARED:
+                                effective = {"state": STATE_UNKNOWN}
+                            else:
+                                effective = backend.readback(
+                                    profile.desired, request=request, path_key=path_key,
+                                    generation=generation,
+                                )
+                        else:
+                            effective = backend.readback(
+                                profile.desired, request=request, path_key=path_key,
+                                generation=generation,
+                            )
+                elif observed.get("state") == STATE_CLEARED:
                     if profile.state == STATE_CLEARED and purpose == "reconcile":
                         effective = {**observed, "state": STATE_UNKNOWN}
                     else:
                         effective = {**observed, "state": STATE_CLEARED}
                 elif purpose == "reconcile":
-                    effective = {**observed, "state": STATE_APPLIED}
+                    effective = observed
                 else:
-                    # Native clear restores the first captured baseline; the
-                    # other backends remove only the active generation's effect.
-                    backend.clear({"effective": observed, "baseline": profile.baseline}, request=request,
-                                  path_key=path_key, generation=generation)
-                    effective = backend.readback(profile.desired, request=request, path_key=path_key, generation=generation)
-                    if effective.get("state") != STATE_CLEARED:
-                        effective = {**effective, "state": STATE_UNKNOWN}
+                    # Recovery of an interrupted takeover first verifies and
+                    # unwinds the retained prior generation/effect.
+                    if int(claim.get("prior_generation", 0)):
+                        prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
+                        prior_desired = claim.get("prior_desired") or profile.desired
+                        prior_generation = int(claim["prior_generation"])
+                        prior_observed = backend.readback(
+                            prior_desired, request=request, path_key=path_key,
+                            generation=prior_generation,
+                        )
+                        if prior_observed.get("state") not in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
+                            effective = {"state": STATE_UNKNOWN}
+                        elif prior_observed.get("state") != STATE_CLEARED:
+                            backend.clear({"effective": prior_effect, "baseline": profile.baseline},
+                                          request=request, path_key=path_key, generation=prior_generation)
+                            verified = backend.readback(
+                                prior_desired, request=request, path_key=path_key,
+                                generation=prior_generation,
+                            )
+                            effective = verified if verified.get("state") == STATE_CLEARED else {"state": STATE_UNKNOWN}
+                        else:
+                            effective = prior_observed
+                    else:
+                        # Native clear restores the first captured baseline; the
+                        # other backends remove only the active generation's effect.
+                        backend.clear({"effective": observed, "baseline": profile.baseline}, request=request,
+                                      path_key=path_key, generation=generation)
+                        effective = backend.readback(
+                            profile.desired, request=request, path_key=path_key,
+                            generation=generation, **({"baseline": profile.baseline}
+                                                      if backend_id == NativeBandwidthBackend.backend_id else {}),
+                        )
+                        if effective.get("state") != STATE_CLEARED:
+                            effective = {**effective, "state": STATE_UNKNOWN}
             except NetworkFaultUnknown:
                 effective = {"state": STATE_UNKNOWN}
             state = str(effective.get("state", STATE_UNKNOWN))
             quarantine = state == STATE_UNKNOWN
             self._store().profile_finalize(profile.profile_id, claim["claim_id"], generation, state,
                 desired=profile.desired, baseline=profile.baseline, effective=effective,
-                expires_at=profile.expires_at, quarantine=quarantine)
+                expires_at=profile.expires_at,
+                quarantine=quarantine or (purpose == "reconcile" and state not in (STATE_APPLIED, STATE_CLEARED)) or (bool(claim.get("prior_generation")) and state != STATE_CLEARED),
+                preserve_prior=bool(claim.get("prior_generation")) and state != STATE_CLEARED)
             result = self._store().profile_get(profile.profile_id)
             assert result is not None
             return self._profile(result)
@@ -775,15 +870,17 @@ class WinDivertAgentClient:
     def attestation(self) -> dict:
         return self.transport.call("attestation", {})
 
-    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str) -> dict:
+    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str, ttl_s: int = 60) -> dict:
         return self.transport.call("apply_filter", {"template_id": template_id, "generation": generation,
+                                                    "fixture_id": fixture_id, "ttl_s": ttl_s})
+
+    def read_filter(self, *, template_id: str, generation: int, ttl_s: int = 60) -> dict:
+        return self.transport.call("read_filter", {"template_id": template_id, "generation": generation,
+                                                   "ttl_s": ttl_s})
+
+    def clear_filter(self, *, template_id: str, generation: int, fixture_id: str = "") -> dict:
+        return self.transport.call("clear_filter", {"template_id": template_id, "generation": generation,
                                                     "fixture_id": fixture_id})
-
-    def read_filter(self, *, template_id: str, generation: int) -> dict:
-        return self.transport.call("read_filter", {"template_id": template_id, "generation": generation})
-
-    def clear_filter(self, *, template_id: str, generation: int) -> dict:
-        return self.transport.call("clear_filter", {"template_id": template_id, "generation": generation})
 
     def pass_through(self) -> Any:
         return self.transport.call("pass_through", {})
@@ -860,6 +957,44 @@ class _GuestTransport:
         self.environ = environ
 
     def call(self, method: str, values: dict[str, Any]) -> dict:
-        # A production provisioning layer supplies this authenticated contract;
-        # refusing is safer than substituting an unverified guest command.
-        raise NetworkFaultUnknown(f"managed guest agent method {method} unavailable", reason="unreachable")
+        from .guestexec import guest_run_ps
+
+        template_id = values.get("template_id")
+        template = self.manifest.windivert_templates.get(template_id, {}) if isinstance(template_id, str) else {}
+        if method == "attestation":
+            candidates = list(self.manifest.windivert_templates.values())
+            guest_id = str(candidates[0].get("guest_id", "")) if candidates else ""
+            if not guest_id:
+                raise NetworkFaultDenied("guest target is not in the operator manifest", reason="not_allowlisted")
+        else:
+            guest_id = str(template.get("guest_id", ""))
+            if not guest_id:
+                raise NetworkFaultDenied("guest target is not in the operator manifest", reason="not_allowlisted")
+        if method in {"apply_filter", "clear_filter"}:
+            approved = template.get("approved") is True
+            bounded = template.get("bounded") is True
+            fixture_id = str(template.get("fixture_id", ""))
+            if (not approved or not bounded or not fixture_id
+                    or (method == "apply_filter" and values.get("fixture_id") != fixture_id)
+                    or (method == "clear_filter" and values.get("fixture_id") != fixture_id)):
+                raise NetworkFaultDenied("guest template is not approved and bounded", reason="not_allowlisted")
+        if method not in {"attestation", "apply_filter", "read_filter", "clear_filter", "pass_through", "watchdog"}:
+            raise NetworkFaultInvalid("unknown managed guest method", reason="not_allowlisted")
+        args = json.dumps(values, separators=(",", ":"))
+        script = f"$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; if (-not (Test-Path -LiteralPath $agent)) {{ throw 'managed network-fault agent is not installed' }}; & $agent -Method {pswindows.ps_quote(method)} -Payload {pswindows.ps_quote(args)}; if ($LASTEXITCODE -ne 0) {{ throw 'managed network-fault agent failed' }}"
+        vm_key = guest_id
+        credential = credentials.resolve_guest(vm_name=vm_key, environ=self.environ)
+        result = guest_run_ps(
+            self.cfg, vm_id=vm_key, script=script,
+            timeout_ms=int(self.manifest.guest_agent_timeout_s * 1000),
+            elevated=True, confirm=True, cred=credential,
+        )
+        if not result.get("ok") or int(result.get("exit_code", 1)) != 0:
+            raise NetworkFaultUnknown("managed guest agent call failed", reason="unreachable")
+        try:
+            value = json.loads(str(result.get("stdout", "") or "{}"))
+        except json.JSONDecodeError as exc:
+            raise NetworkFaultUnknown("managed guest agent returned invalid data", reason="unreachable") from exc
+        if not isinstance(value, dict):
+            raise NetworkFaultUnknown("managed guest agent returned invalid data", reason="unreachable")
+        return value
