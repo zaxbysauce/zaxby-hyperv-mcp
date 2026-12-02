@@ -9,6 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Version = '2.2.0'
+$PENDING_GRACE_S = 120
 $StatePath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-state.json'
 $ManifestPath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-manifest.json'
 function Read-State {
@@ -80,7 +81,7 @@ switch ($Method) {
         $watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File `"$PSCommandPath`" -Method watchdog"
         $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
         Register-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' -Action $watchdogAction -Trigger $watchdogTrigger -RunLevel Highest -User 'SYSTEM' -Force | Out-Null
-        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; pending_apply=$true; attestation=$InputObject.attestation; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
+        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; pending_apply=$true; pending_since=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); attestation=$InputObject.attestation; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
         Save-State $State
         $installed = Invoke-Fixture $approved 'Apply'
         $actual = Invoke-Fixture $approved 'Read'
@@ -101,13 +102,15 @@ switch ($Method) {
             }
             $actual = Invoke-Fixture $approved 'Read'
         }
-        @{ installed=[bool]$actual.installed; generation=$(if ($actual.installed) { [int]$State.generation } else { $null }); pass_through=[bool]$actual.pass_through } | ConvertTo-Json -Compress
+        @{ installed=[bool]$actual.installed; generation=$(if ($actual.installed) { [int]$actual.generation } else { $null }); pass_through=[bool]$actual.pass_through } | ConvertTo-Json -Compress
     }
     'clear_filter' {
         $approved = Test-Template ([string]$InputObject.template_id) ([string]$State.fixture_id)
         if ([string]$InputObject.template_id -ne [string]$State.template_id -or [int]$InputObject.generation -ne [int]$State.generation) { throw 'Stale generation' }
-        $actual = Invoke-Fixture $approved 'Clear'
-        $State.installed=$false; $State.pass_through=[bool]$actual.pass_through; Save-State $State
+        $actual = Invoke-Fixture $approved 'Read'
+        if ($actual.installed -and [int]$actual.generation -ne [int]$InputObject.generation) { throw 'Fixture generation does not match the requested generation' }
+        if ($actual.installed) { $actual = Invoke-Fixture $approved 'Clear' }
+        $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through; Save-State $State
         @{ cleared=[bool]$actual.cleared; generation=[int]$State.generation } | ConvertTo-Json -Compress
     }
     'pass_through' {
@@ -120,14 +123,23 @@ switch ($Method) {
         if ($State.template_id) {
             $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
             $actual = Invoke-Fixture $approved 'Read'
+            $foreignGeneration = [bool]$actual.installed -and [int]$actual.generation -ne [int]$State.generation
             if ($State.pending_apply) {
-                if ($actual.installed -and $actual.generation -ne [int]$State.generation) { throw 'Pending fixture generation does not match' }
-                $State.pending_apply=$false
-                $State.installed=[bool]$actual.installed
-                $State.pass_through=[bool]$actual.pass_through
-                Save-State $State
+                if (-not $foreignGeneration) {
+                    $pendingSince = [int]$State.pending_since
+                    if (($now - $pendingSince) -gt $PENDING_GRACE_S) {
+                        if ($actual.installed) {
+                            $null = Set-PassThrough $approved
+                            $actual = Invoke-Fixture $approved 'Read'
+                        }
+                    }
+                    $State.pending_apply=$false
+                    $State.installed=[bool]$actual.installed
+                    $State.pass_through=[bool]$actual.pass_through
+                    Save-State $State
+                }
             }
-            if (($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires) -and $actual.installed) {
+            if (-not $foreignGeneration -and ($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires) -and $actual.installed) {
                 $null = Set-PassThrough $approved
                 $actual = Invoke-Fixture $approved 'Read'
                 $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through

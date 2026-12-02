@@ -419,19 +419,7 @@ class WinDivertBackend:
         self.required_version = required_version or self.REQUIRED_VERSION
         self._attestations: dict[str, dict[str, Any]] = {}
 
-    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
-        if set(desired) - {"template_id"}:
-            raise NetworkFaultDenied("caller-supplied filter is not allowed", reason="not_allowlisted")
-        template_id = desired.get("template_id")
-        template = self.templates.get(template_id) if isinstance(template_id, str) else None
-        if template is None or not template.approved:
-            raise NetworkFaultDenied("template is not approved", reason="not_allowlisted")
-        if not template.bounded:
-            raise NetworkFaultDenied("unbounded filters are unsupported", reason="unsupported_capability")
-        if not template.fixture_id:
-            raise NetworkFaultDenied("template requires a synthetic fixture", reason="not_allowlisted")
-        if not isinstance(template_id, str) or not template_id:
-            raise NetworkFaultInvalid("template_id is required", reason="invalid_bounds")
+    def _attest(self, template: WinDivertTemplate) -> dict[str, Any]:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 attestation = self.agent.attestation(template_id=template.template_id)
@@ -450,6 +438,22 @@ class WinDivertBackend:
                 or not identity_matches):
             raise NetworkFaultDenied("managed guest capability is not verified", reason="unsupported_capability")
         self._attestations[template.guest_id] = dict(attestation)
+        return self._attestations[template.guest_id]
+
+    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
+        if set(desired) - {"template_id"}:
+            raise NetworkFaultDenied("caller-supplied filter is not allowed", reason="not_allowlisted")
+        template_id = desired.get("template_id")
+        template = self.templates.get(template_id) if isinstance(template_id, str) else None
+        if template is None or not template.approved:
+            raise NetworkFaultDenied("template is not approved", reason="not_allowlisted")
+        if not template.bounded:
+            raise NetworkFaultDenied("unbounded filters are unsupported", reason="unsupported_capability")
+        if not template.fixture_id:
+            raise NetworkFaultDenied("template requires a synthetic fixture", reason="not_allowlisted")
+        if not isinstance(template_id, str) or not template_id:
+            raise NetworkFaultInvalid("template_id is required", reason="invalid_bounds")
+        self._attest(template)
         return ValidatedProfile({"template_id": template_id}, f"windivert:guest:{template.guest_id}", template.shared_guest)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
@@ -463,8 +467,13 @@ class WinDivertBackend:
         if template is None:
             raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
         attestation = self._attestations.get(template.guest_id)
-        if attestation is None or attestation.get("verified") is not True or attestation.get("admin") is not True or attestation.get("version") != self.required_version:
-            raise NetworkFaultDenied("selected guest capability has not been verified", reason="unsupported_capability")
+        if attestation is None:
+            try:
+                attestation = self._attest(template)
+            except Exception as exc:
+                raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+        if attestation.get("verified") is not True or attestation.get("admin") is not True or attestation.get("version") != self.required_version:
+            raise NetworkFaultUnknown("selected guest capability is not verified during recovery", reason="unreachable")
         return template
 
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
@@ -727,7 +736,7 @@ class NetworkFaultService:
                             effective = verified if verified.get("state") == STATE_CLEARED else {"state": STATE_UNKNOWN}
                         else:
                             effective = prior_observed
-                    else:
+                    elif observed.get("state") in (STATE_APPLIED, STATE_PARTIAL):
                         # Native clear restores the first captured baseline; the
                         # other backends remove only the active generation's effect.
                         backend.clear({"effective": observed, "baseline": profile.baseline}, request=request,
@@ -739,6 +748,9 @@ class NetworkFaultService:
                         )
                         if effective.get("state") != STATE_CLEARED:
                             effective = {**effective, "state": STATE_UNKNOWN}
+                    else:
+                        # Unreadable state does not authorize a blind mutation.
+                        effective = {"state": STATE_UNKNOWN}
             except NetworkFaultUnknown:
                 effective = {"state": STATE_UNKNOWN}
             state = str(effective.get("state", STATE_UNKNOWN))
@@ -925,6 +937,8 @@ def watchdog_main() -> int:
     while True:
         service.expire()
         for profile in service.status():
+            if profile.state == STATE_CLEARED:
+                continue
             try:
                 service.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
             except NetworkFaultError:

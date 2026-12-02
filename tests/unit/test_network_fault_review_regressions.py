@@ -283,29 +283,6 @@ def test_v6_upgrade_records_a_restorable_pre_migration_backup(tmp_path: Path) ->
         migrated.close()
 
 
-def test_guest_apply_supervises_watchdog_before_fixture_mutation() -> None:
-    script = (Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1").read_text(encoding="utf-8")
-    apply = script.split("'apply_filter' {", 1)[1].split("'read_filter' {", 1)[0]
-    # The assertion is over the ACTIVE lines: a registration that is merely
-    # commented out is not a supervision, and a source-text assertion that a
-    # comment satisfies would not discriminate it.
-    active = "\n".join(line for line in apply.splitlines()
-                       if not line.strip().startswith("#"))
-    assert "Register-ScheduledTask" in active
-    assert (active.index("Register-ScheduledTask")
-            < active.index("pending_apply=$true")
-            < active.index("Invoke-Fixture $approved 'Apply'"))
-
-
-def test_guest_watchdog_recovers_pending_apply_from_actual_fixture_readback() -> None:
-    script = (Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1").read_text(encoding="utf-8")
-    watchdog = script.split("'watchdog' {", 1)[1].split("\n    }", 1)[0]
-    assert "pending_apply" in watchdog
-    assert "$actual = Invoke-Fixture $approved 'Read'" in watchdog
-    assert "$actual.installed" in watchdog
-    assert "if ($State.installed) { $null = Set-PassThrough" not in watchdog
-
-
 def test_unverified_takeover_clear_retains_prior_generation_and_effect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = _cfg(tmp_path)
     store = _store(monkeypatch, cfg)

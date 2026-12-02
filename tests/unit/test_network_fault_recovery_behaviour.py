@@ -1,0 +1,410 @@
+"""Behavioural regressions for guest and host network-fault recovery."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hyperv_mcp import auditlog, networkfault, statestore
+from hyperv_mcp.config import Config
+
+ROOT = Path(__file__).resolve().parents[2]
+AGENT = ROOT / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1"
+VM = "e953c649-1234-5678-9abc-def012345678"
+OWNER = "recovery-owner"
+
+_PS_COMPAT = r"""
+param([string]$AgentPath, [string]$Method, [string]$Payload)
+function ConvertTo-TestHashtable($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $result = @{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $result[$property.Name] = ConvertTo-TestHashtable $property.Value
+        }
+        return ,$result
+    }
+    if ($Value -is [System.Array]) {
+        $result = @()
+        foreach ($item in $Value) { $result += ,(ConvertTo-TestHashtable $item) }
+        return ,$result
+    }
+    return $Value
+}
+function ConvertFrom-Json {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline=$true)]$InputObject, [switch]$AsHashtable)
+    process {
+        $value = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
+        if ($AsHashtable) { ConvertTo-TestHashtable $value } else { $value }
+    }
+}
+try {
+    & $AgentPath -Method $Method -Payload $Payload
+    if (-not $?) { exit 1 }
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def powershell() -> str:
+    executable = shutil.which("powershell.exe")
+    if executable is None:
+        pytest.skip("Windows PowerShell is not installed")
+    return executable
+
+
+def _stage_guest(
+    tmp_path: Path, fixture_state: dict[str, Any], state: dict[str, Any],
+) -> tuple[Path, Path]:
+    data = tmp_path / "ProgramData"
+    app = data / "HyperV-Mcp"
+    app.mkdir(parents=True)
+    fixture_state_path = app / "fixture.json"
+    fixture_state_path.write_text(json.dumps(fixture_state), encoding="utf-8")
+    fixture_script = app / "fixture.ps1"
+    fixture_script.write_text(
+        """param([string]$Action, [string]$FixtureId)
+$statePath = '__FIXTURE_STATE__'
+$actual = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
+if ($Action -eq 'Clear') {
+    $actual = [ordered]@{ installed=$false; generation=$null; pass_through=$true; cleared=$true }
+    [System.IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $actual -Compress))
+} else {
+    $actual = [ordered]@{ installed=[bool]$actual.installed; generation=$actual.generation; pass_through=[bool]$actual.pass_through }
+}
+$actual | ConvertTo-Json -Compress
+""".replace("__FIXTURE_STATE__", str(fixture_state_path).replace("'", "''")),
+        encoding="utf-8",
+    )
+    digest = hashlib.sha256(fixture_script.read_bytes()).hexdigest()
+    manifest_path = app / "network-fault-manifest.json"
+    manifest_path.write_text(json.dumps({"safe": {
+        "approved": True, "bounded": True, "fixture_id": "fixture-safe", "guest_id": VM,
+        "filter_path": str(fixture_script), "fixture_sha256": digest,
+    }}), encoding="utf-8")
+    state_path = app / "network-fault-state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    (tmp_path / "run-agent.ps1").write_text(_PS_COMPAT, encoding="utf-8")
+    return data, state_path
+
+
+def _invoke_guest(
+    powershell: str, tmp_path: Path, data: Path, method: str,
+    payload: dict[str, Any] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    manifest = data / "HyperV-Mcp" / "network-fault-manifest.json"
+    env = os.environ.copy()
+    env["ProgramData"] = str(data)
+    env["HYPERV_MCP_NETFAULT_MANIFEST_SHA256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    return subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(tmp_path / "run-agent.ps1"), "-AgentPath", str(AGENT),
+         "-Method", method, "-Payload", json.dumps(payload or {}, separators=(",", ":"))],
+        capture_output=True, text=True, env=env, timeout=20, check=False,
+    )
+
+
+def _guest_fixture(
+    tmp_path: Path, fixture: dict[str, Any], state: dict[str, Any],
+) -> tuple[Path, Path]:
+    return _stage_guest(tmp_path, fixture, state)
+
+
+def _state(generation: int = 7, **changes: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "template_id": "safe", "generation": generation, "fixture_id": "fixture-safe",
+        "pending_apply": False, "pending_since": 0, "installed": True,
+        "pass_through": False, "lease_expires": int(time.time()) + 3600,
+        "ttl_expires": int(time.time()) + 3600,
+    }
+    value.update(changes)
+    return value
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def test_stale_pending_apply_clears_owned_fixture_and_persists(powershell: str, tmp_path: Path) -> None:
+    data, state_path = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 7, "pass_through": False},
+        _state(pending_apply=True, pending_since=int(time.time()) - 180),
+    )
+    result = _invoke_guest(powershell, tmp_path, data, "watchdog")
+
+    assert result.returncode == 0, result.stderr
+    fixture = _read_json(data / "HyperV-Mcp" / "fixture.json")
+    assert fixture["installed"] is False
+    assert fixture["generation"] is None
+    assert fixture["pass_through"] is True
+    saved = _read_json(state_path)
+    assert saved["pending_apply"] is False
+    assert saved["installed"] is False and saved["pass_through"] is True
+
+
+def test_fresh_pending_apply_adopts_fixture_without_clearing(powershell: str, tmp_path: Path) -> None:
+    data, state_path = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 7, "pass_through": False},
+        _state(pending_apply=True, pending_since=int(time.time()) - 5),
+    )
+    result = _invoke_guest(powershell, tmp_path, data, "watchdog")
+
+    assert result.returncode == 0, result.stderr
+    assert _read_json(data / "HyperV-Mcp" / "fixture.json") == {
+        "installed": True, "generation": 7, "pass_through": False,
+    }
+    saved = _read_json(state_path)
+    assert saved["pending_apply"] is False and saved["installed"] is True
+
+
+def test_expiry_preserves_installed_foreign_generation(powershell: str, tmp_path: Path) -> None:
+    fixture = {"installed": True, "generation": 8, "pass_through": False}
+    data, _ = _guest_fixture(tmp_path, fixture, _state(lease_expires=0, ttl_expires=0))
+    result = _invoke_guest(powershell, tmp_path, data, "watchdog")
+
+    assert result.returncode == 0, result.stderr
+    assert _read_json(data / "HyperV-Mcp" / "fixture.json") == fixture
+
+
+def test_read_filter_reports_fixture_generation(powershell: str, tmp_path: Path) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 8, "pass_through": False}, _state(generation=7),
+    )
+    result = _invoke_guest(powershell, tmp_path, data, "read_filter", {"template_id": "safe"})
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip().splitlines()[-1])["generation"] == 8
+
+
+def test_clear_filter_refuses_fixture_generation_mismatch(powershell: str, tmp_path: Path) -> None:
+    fixture = {"installed": True, "generation": 8, "pass_through": False}
+    data, _ = _guest_fixture(tmp_path, fixture, _state(generation=7))
+    result = _invoke_guest(
+        powershell, tmp_path, data, "clear_filter", {"template_id": "safe", "generation": 7},
+    )
+
+    assert result.returncode != 0
+    assert _read_json(data / "HyperV-Mcp" / "fixture.json") == fixture
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1_700_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _cfg(tmp_path: Path) -> Config:
+    cfg = Config(allowed_vm_patterns=["*"], state_db_path=str(tmp_path / "state.db"))
+    cfg.destructive.network_fault = True
+    cfg.destructive.require_confirm = True
+    return cfg
+
+
+class _Agent:
+    def __init__(self, *, unreachable_attestation: bool = False,
+                 fixture: dict[str, Any] | None = None) -> None:
+        self.unreachable_attestation = unreachable_attestation
+        self.attestations = 0
+        self.reads = 0
+        self.clears = 0
+        self.fixture = fixture if fixture is not None else {"installed": False, "generation": None}
+
+    def attestation(self) -> dict[str, Any]:
+        self.attestations += 1
+        if self.unreachable_attestation:
+            raise OSError("guest is unreachable")
+        return {"verified": True, "admin": True, "version": "2.2.0", "guest_id": VM}
+
+    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str) -> dict[str, Any]:
+        self.fixture.update(installed=True, generation=generation)
+        return {"installed": True, "generation": generation, "pass_through": False}
+
+    def read_filter(self, *, template_id: str, generation: int) -> dict[str, Any]:
+        self.reads += 1
+        installed = bool(self.fixture.get("installed"))
+        return {"installed": installed, "generation": self.fixture.get("generation"),
+                "pass_through": not installed}
+
+    def clear_filter(self, *, template_id: str, generation: int) -> dict[str, Any]:
+        self.clears += 1
+        if self.fixture.get("generation") != generation:
+            raise ValueError("stale generation")
+        self.fixture.update(installed=False, generation=None)
+        return {"cleared": True}
+
+
+def _windivert_service(cfg: Config, agent: _Agent) -> networkfault.NetworkFaultService:
+    template = networkfault.WinDivertTemplate("safe", VM, "fixture-safe")
+    backend = networkfault.WinDivertBackend(agent=agent, templates={"safe": template})
+    return networkfault.NetworkFaultService(cfg, backends={"windivert": backend})
+
+
+def _store(monkeypatch: pytest.MonkeyPatch, cfg: Config) -> statestore.Store:
+    statestore.open(str(cfg.state_db_path)).close()
+    store = statestore.Store(str(cfg.state_db_path), clock=_Clock())
+    monkeypatch.setattr(statestore, "store_for", lambda *_args, **_kwargs: store)
+    return store
+
+
+def _apply_request() -> networkfault.FaultRequest:
+    return networkfault.FaultRequest(
+        backend_id="windivert", vm_key=VM, owner=OWNER, desired={"template_id": "safe"},
+        confirm=True, ttl_s=60,
+    )
+
+
+def test_fresh_windivert_backend_attests_on_cache_miss_to_recover_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    fixture: dict[str, Any] = {"installed": False, "generation": None}
+    profile = _windivert_service(cfg, _Agent(fixture=fixture)).apply(_apply_request())
+    restarted_agent = _Agent(fixture=fixture)
+    restarted = _windivert_service(cfg, restarted_agent)
+
+    recovered = restarted.reconcile_profile(backend_id="windivert", path_key=profile.path_key)
+
+    assert recovered is not None and recovered.state == networkfault.STATE_APPLIED
+    assert restarted_agent.attestations == 1 and restarted_agent.reads >= 1
+    assert restarted_agent.clears == 0
+    row = store.profile_by_path("windivert", profile.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_APPLIED
+
+
+def test_unreachable_attestation_miss_keeps_unknown_quarantine_without_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    fixture: dict[str, Any] = {"installed": False, "generation": None}
+    profile = _windivert_service(cfg, _Agent(fixture=fixture)).apply(_apply_request())
+    restarted_agent = _Agent(unreachable_attestation=True, fixture=fixture)
+    restarted = _windivert_service(cfg, restarted_agent)
+
+    recovered = restarted.reconcile_profile(backend_id="windivert", path_key=profile.path_key)
+
+    assert recovered is not None and recovered.state == networkfault.STATE_UNKNOWN
+    assert restarted_agent.attestations == 1 and restarted_agent.clears == 0
+    row = store.profile_by_path("windivert", profile.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_UNKNOWN and row["quarantine"] == 1
+
+
+class _UnknownReadbackBackend:
+    path_kind = "guest"
+
+    def __init__(self) -> None:
+        self.state = networkfault.STATE_APPLIED
+        self.clears: list[int] = []
+
+    def validate(self, desired: dict, *, request: networkfault.FaultRequest) -> networkfault.ValidatedProfile:
+        return networkfault.ValidatedProfile(dict(desired), "fake:guest:unknown")
+
+    def baseline(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str) -> dict:
+        return {"pass_through": True}
+
+    def apply(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str, generation: int) -> dict:
+        return {"state": networkfault.STATE_APPLIED, "generation": generation}
+
+    def readback(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str, generation: int) -> dict:
+        return {"state": self.state, "generation": generation}
+
+    def clear(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str, generation: int) -> dict:
+        self.clears.append(generation)
+        return {"state": networkfault.STATE_CLEARED}
+
+
+def test_unknown_readback_never_blindly_clears_on_clear_or_expire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    backend = _UnknownReadbackBackend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    request = networkfault.FaultRequest(
+        backend_id="fake", vm_key=VM, owner=OWNER, desired={"template_id": "safe"},
+        confirm=True, ttl_s=60,
+    )
+    profile = service.apply(request)
+    backend.state = networkfault.STATE_UNKNOWN
+
+    cleared = service.clear(
+        backend_id=profile.backend_id, path_key=profile.path_key, owner=OWNER,
+        generation=profile.generation, confirm=True,
+    )
+    assert cleared.state == networkfault.STATE_UNKNOWN and backend.clears == []
+    assert store.profile_by_path("fake", profile.path_key)["quarantine"] == 1
+
+    clock = store._clock
+    assert isinstance(clock, _Clock)
+    clock.now += 61
+    expired = service.expire()
+    assert expired and expired[-1].state == networkfault.STATE_UNKNOWN
+    assert backend.clears == []
+    assert store.profile_by_path("fake", profile.path_key)["quarantine"] == 1
+
+
+def test_fixture_generation_mismatch_is_unknown_and_host_does_not_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    fixture: dict[str, Any] = {"installed": False, "generation": None}
+    profile = _windivert_service(cfg, _Agent(fixture=fixture)).apply(_apply_request())
+    fixture["generation"] = profile.generation + 1
+    restarted_agent = _Agent(fixture=fixture)
+    restarted = _windivert_service(cfg, restarted_agent)
+
+    recovered = restarted.reconcile_profile(backend_id="windivert", path_key=profile.path_key)
+
+    assert recovered is not None and recovered.state == networkfault.STATE_UNKNOWN
+    assert restarted_agent.clears == 0
+    assert fixture == {"installed": True, "generation": profile.generation + 1}
+    row = store.profile_by_path("windivert", profile.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_UNKNOWN and row["quarantine"] == 1
+
+
+def test_watchdog_skips_cleared_profile_and_preserves_cleared_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    fixture: dict[str, Any] = {"installed": False, "generation": None}
+    service = _windivert_service(cfg, _Agent(fixture=fixture))
+    applied = service.apply(_apply_request())
+    cleared = service.clear(
+        backend_id=applied.backend_id, path_key=applied.path_key, owner=OWNER,
+        generation=applied.generation, confirm=True,
+    )
+    assert cleared.state == networkfault.STATE_CLEARED
+
+    class StopLoop(Exception):
+        pass
+
+    monkeypatch.setattr(Config, "load", staticmethod(lambda: cfg))
+    monkeypatch.setattr(networkfault.credentials, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault.pswindows, "init", lambda *_args: None)
+    monkeypatch.setattr(auditlog, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault, "build_service", lambda _cfg: service)
+    monkeypatch.setattr(networkfault.time, "sleep", lambda _interval: (_ for _ in ()).throw(StopLoop()))
+
+    with pytest.raises(StopLoop):
+        networkfault.watchdog_main()
+
+    row = store.profile_by_path("windivert", applied.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_CLEARED
+    assert row["quarantine"] == 0
