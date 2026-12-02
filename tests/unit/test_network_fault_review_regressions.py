@@ -429,3 +429,67 @@ def test_pre_v7_backup_is_locked_validated_and_not_replaced(tmp_path: Path, monk
             con.close()
     finally:
         migrated.close()
+
+
+def test_an_established_pre_v7_backup_is_never_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second opener of a v6 store that ALREADY has a recorded pre-v7 backup
+    must retain that backup: it must not take a fresh snapshot (which, after a
+    concurrent migration, would be a post-v7 snapshot) and must not overwrite
+    the recorded path."""
+    db = str(tmp_path / "established.db")
+    # Build a v6-shaped store the way the migration expects to find one: a
+    # current store rolled back to the pre-v7 shape (the other tables stay).
+    seeded = statestore.open(db)
+    seeded.close()
+    con = sqlite3.connect(db)
+    try:
+        con.execute("DROP TABLE network_fault_profiles")
+        con.execute("PRAGMA user_version=6")
+        con.commit()
+    finally:
+        con.close()
+    # the first migration records the pre-v7 backup
+    first = statestore.open(db)
+    try:
+        con = sqlite3.connect(db)
+        try:
+            recorded = con.execute(
+                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+            ).fetchone()
+            assert recorded is not None, "the first migration must record a backup"
+            original_backup = str(recorded[0])
+            # roll the store back to the pre-v7 shape, KEEPING the recorded backup
+            con.execute("DROP TABLE network_fault_profiles")
+            con.execute("PRAGMA user_version=6")
+            con.commit()
+        finally:
+            con.close()
+        calls: list[str] = []
+        original = statestore._backup_pre_v7
+
+        def counting(con: sqlite3.Connection, path: str) -> str:
+            calls.append(path)
+            return original(con, path)
+
+        monkeypatch.setattr(statestore, "_backup_pre_v7", counting)
+        second = statestore.open(db)
+        try:
+            assert calls, "the migration must take a snapshot under the write lock"
+        finally:
+            second.close()
+        con = sqlite3.connect(db)
+        try:
+            again = con.execute(
+                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+            ).fetchone()[0]
+        finally:
+            con.close()
+        assert str(again) == original_backup, "the recorded backup path must not be replaced"
+        backup = sqlite3.connect(str(again))
+        try:
+            assert 0 < backup.execute("PRAGMA user_version").fetchone()[0] < 7, (
+                "the recorded backup must be a pre-v7 snapshot")
+        finally:
+            backup.close()
+    finally:
+        first.close()
