@@ -1,0 +1,7 @@
+{
+  "status": "not_executed",
+  "criterion": "issue #104 AC5",
+  "reason": "Host-only evidence requires a disposable real Toxiproxy deployment and a synthetic VB/Electron fixture; neither was available during implementation.",
+  "evidence_document": "docs/validation/h03-toxiproxy-host-proof.md",
+  "claims": []
+}

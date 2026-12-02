@@ -1,0 +1,865 @@
+"""Bounded network-fault profiles, backends, and recovery lifecycle.
+
+This capability is deliberately manifest-driven: callers choose a registered
+backend and a bounded profile, while host, router, proxy, and guest identities
+come only from operator configuration.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import agent_isolation, leases, policy, pswindows, statestore
+from .config import Config
+
+SCOPE = "network_fault"
+CATEGORY = "network_fault"
+STATE_APPLIED = "applied"
+STATE_UNKNOWN = "unknown"
+STATE_CLEARED = "cleared"
+STATE_PARTIAL = "partial"
+
+
+class NetworkFaultError(RuntimeError):
+    """Base refusal with a stable machine-readable reason."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class NetworkFaultInvalid(NetworkFaultError):
+    pass
+
+
+class NetworkFaultDenied(NetworkFaultError):
+    pass
+
+
+class NetworkFaultConflict(NetworkFaultError):
+    pass
+
+
+class NetworkFaultUnknown(NetworkFaultError):
+    pass
+
+
+@dataclass(frozen=True)
+class FaultRequest:
+    backend_id: str
+    vm_key: str
+    owner: str
+    desired: dict[str, Any] = field(default_factory=dict)
+    confirm: bool = False
+    acknowledge: bool = False
+    ttl_s: int | None = None
+
+
+@dataclass(frozen=True)
+class ValidatedProfile:
+    desired: dict[str, Any]
+    path_key: str
+    shared: bool = False
+
+
+@dataclass(frozen=True)
+class NetworkFaultProfile:
+    profile_id: str
+    backend_id: str
+    vm_key: str
+    path_key: str
+    owner: str
+    generation: int
+    ttl_s: int
+    expires_at: float
+    baseline: dict[str, Any]
+    desired: dict[str, Any]
+    effective: dict[str, Any]
+    state: str
+    acknowledged: bool = False
+
+
+@dataclass(frozen=True)
+class RouterTopology:
+    topology_id: str
+    management_nic: str
+    data_interface: str
+    egress_queues: Mapping[str, str]
+    ipv4_covered: bool = True
+    ipv6_covered: bool = True
+    supported_impairments: tuple[str, ...] = ("delay", "loss", "rate", "reorder")
+    shared_path: bool = False
+
+
+@dataclass(frozen=True)
+class ToxiproxyService:
+    service_id: str
+    proxy_id: str
+    listener: str
+    upstream: str
+    protocol: str = "tcp"
+    tls_passthrough: bool = False
+    supported_toxics: tuple[str, ...] = ("latency", "timeout", "bandwidth")
+    shared_listener: bool = False
+
+
+@dataclass(frozen=True)
+class WinDivertTemplate:
+    template_id: str
+    guest_id: str
+    fixture_id: str = ""
+    bounded: bool = True
+    approved: bool = True
+    shared_guest: bool = False
+
+
+def _error_text(exc: BaseException) -> str:
+    return f"network fault backend could not be reached: {type(exc).__name__}"
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise NetworkFaultInvalid("profile must be an object", reason="invalid_bounds")
+    return dict(value)
+
+
+def _number(value: Any, low: float, high: float, label: str) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise NetworkFaultInvalid(f"{label} must be numeric", reason="invalid_bounds")
+    if not math.isfinite(float(value)) or not low <= float(value) <= high:
+        raise NetworkFaultInvalid(f"{label} is outside its finite range", reason="invalid_bounds")
+    return value
+
+
+class NativeBandwidthBackend:
+    backend_id = "native_hyperv_bandwidth"
+    path_kind = "vm"
+    MIN_BITS_PER_S = 1_000
+    MAX_BITS_PER_S = 100_000_000_000
+
+    def __init__(self, *, host: Any, shared_vms: Iterable[str] = ()) -> None:
+        self.host = host
+        self.shared_vms = set(shared_vms)
+        self._selected: dict[str, str] = {}
+
+    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
+        if set(desired) - {"adapter_id", "bits_per_s"}:
+            raise NetworkFaultDenied("native request contains unknown keys", reason="not_allowlisted")
+        cap = desired.get("bits_per_s")
+        if isinstance(cap, bool) or not isinstance(cap, int) or not self.MIN_BITS_PER_S <= cap <= self.MAX_BITS_PER_S:
+            raise NetworkFaultInvalid("bandwidth cap is outside the documented range", reason="invalid_bounds")
+        adapter_id = desired.get("adapter_id")
+        if adapter_id is not None and (not isinstance(adapter_id, str) or not adapter_id):
+            raise NetworkFaultInvalid("adapter_id must be a non-empty string", reason="invalid_bounds")
+        adapters = self.host.adapters(request.vm_key)
+        if not adapters:
+            raise NetworkFaultInvalid("target is not a guest VM", reason="invalid_target")
+        if adapter_id is None:
+            guests = [a for a in adapters if not a.get("is_management_os", False)]
+            if len(guests) != 1:
+                raise NetworkFaultInvalid("adapter selection is ambiguous", reason="ambiguous_target")
+            adapter_id = guests[0].get("adapter_id")
+        matches = [a for a in adapters if a.get("adapter_id") == adapter_id]
+        if len(matches) != 1 or matches[0].get("is_management_os", False):
+            raise NetworkFaultInvalid("adapter is not a guest adapter", reason="invalid_target")
+        self._selected[request.vm_key] = str(adapter_id)
+        path = f"native_hyperv_bandwidth:vm:{request.vm_key}:{adapter_id}"
+        return ValidatedProfile({"adapter_id": adapter_id, "bits_per_s": cap}, path,
+                                request.vm_key in self.shared_vms)
+
+    def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
+        return dict(self.host.read_bandwidth(request.vm_key, desired["adapter_id"]))
+
+    def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        try:
+            self.host.write_bandwidth(request.vm_key, desired["adapter_id"], desired["bits_per_s"])
+            return self.readback(desired, request=request, path_key=path_key, generation=generation)
+        except NetworkFaultError:
+            raise
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        try:
+            result = self.host.read_bandwidth(request.vm_key, desired["adapter_id"])
+            cap = result.get("bits_per_s")
+            state = STATE_APPLIED if cap == desired.get("bits_per_s") else (STATE_CLEARED if cap is None else STATE_UNKNOWN)
+            return {"state": state, "adapter_id": desired["adapter_id"], "bits_per_s": cap}
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+    def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        context = desired
+        baseline = context.get("baseline", {})
+        bits = baseline.get("bits_per_s")
+        try:
+            self.host.write_bandwidth(request.vm_key, context.get("effective", {}).get("adapter_id", ""), bits)
+            return {"state": STATE_CLEARED, "adapter_id": context.get("effective", {}).get("adapter_id", ""), "bits_per_s": bits}
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+
+class NetemBackend:
+    backend_id = "netem"
+    path_kind = "vm"
+    _ranges = {"delay": (0, 1_000_000), "loss": (0, 100), "rate": (1, 100_000_000_000), "reorder": (0, 100)}
+    _directions = {"client_to_service", "service_to_client"}
+
+    def __init__(self, *, router: Any, topologies: Mapping[str, RouterTopology]) -> None:
+        self.router = router
+        self.topologies = dict(topologies)
+        self._topology: dict[str, RouterTopology] = {}
+
+    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
+        if set(desired) != {"topology_id", "impairments"}:
+            raise NetworkFaultDenied("netem request keys are not allowlisted", reason="not_allowlisted")
+        topology_id = desired.get("topology_id")
+        topology = self.topologies.get(topology_id) if isinstance(topology_id, str) else None
+        if topology is None or not topology.management_nic or topology.management_nic == topology.data_interface or not topology.ipv4_covered or not topology.ipv6_covered:
+            raise NetworkFaultInvalid("topology is invalid or bypassable", reason="invalid_topology")
+        impairments = desired.get("impairments")
+        if not isinstance(impairments, dict) or not impairments:
+            raise NetworkFaultInvalid("impairments must be a non-empty object", reason="invalid_bounds")
+        normalized: dict[str, dict[str, Any]] = {}
+        for direction, values in impairments.items():
+            if direction not in self._directions or direction not in topology.egress_queues:
+                raise NetworkFaultDenied("direction is not supported by topology", reason="unsupported_capability")
+            if not isinstance(values, dict) or not values:
+                raise NetworkFaultInvalid("direction impairment must be a non-empty object", reason="invalid_bounds")
+            normalized[direction] = {}
+            for kind, magnitude in values.items():
+                if kind not in topology.supported_impairments or kind not in self._ranges:
+                    raise NetworkFaultDenied("impairment is not supported", reason="unsupported_capability")
+                low, high = self._ranges[kind]
+                normalized[direction][kind] = _number(magnitude, low, high, kind)
+        self._topology[request.vm_key] = topology
+        self._topology[request.vm_key + ":" + topology.topology_id] = topology
+        path = f"netem:vm:{request.vm_key}:{topology.topology_id.rsplit('/', 1)[-1]}"
+        return ValidatedProfile(normalized, path, topology.shared_path)
+
+    def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
+        return {"state": STATE_CLEARED}
+
+    def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        topology = self._topology[request.vm_key]
+        path_id = topology.topology_id
+        written: dict[str, Any] = {}
+        errors = False
+        for direction, impairment in desired.items():
+            try:
+                self.router.write(path_id=path_id, direction=direction, impairment=impairment, generation=generation)
+                written[direction] = dict(impairment)
+            except NetworkFaultError:
+                raise
+            except Exception:
+                errors = True
+        readback = self._read_directions(desired, topology)
+        if errors and readback:
+            readback["state"] = STATE_PARTIAL
+        return readback
+
+    def _read_directions(self, desired: dict, topology: RouterTopology) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        active = 0
+        for direction in desired:
+            try:
+                row = self.router.read(path_id=topology.topology_id, direction=direction)
+            except Exception as exc:
+                raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+            if row.get("active"):
+                result[direction] = dict(row.get("impairment", {}))
+                active += 1
+        state = STATE_APPLIED if active == len(desired) else STATE_PARTIAL if active else STATE_CLEARED
+        result["state"] = state
+        return result
+
+    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        topology = self._topology.get(request.vm_key + ":" + request.desired.get("topology_id", ""))
+        if topology is None:
+            topology = self._topology.get(request.vm_key)
+        if topology is None:
+            topology_id = path_key.rsplit(":", 1)[-1]
+            topology = next((t for t in self.topologies.values() if t.topology_id.rsplit("/", 1)[-1] == topology_id), None)
+        if topology is None:
+            raise NetworkFaultInvalid("topology is no longer registered", reason="invalid_topology")
+        return self._read_directions(desired, topology)
+
+    def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        context = desired
+        effective = context.get("effective", {})
+        topology = self._topology.get(request.vm_key + ":" + request.desired.get("topology_id", ""))
+        if topology is None:
+            topology = self._topology.get(request.vm_key)
+        if topology is None:
+            topology = next((t for t in self.topologies.values() if path_key.endswith(t.topology_id.rsplit("/", 1)[-1])), None)
+        if topology is None:
+            raise NetworkFaultInvalid("topology is no longer registered", reason="invalid_topology")
+        for direction, value in effective.items():
+            if direction == "state":
+                continue
+            if value:
+                self.router.delete(path_id=topology.topology_id, direction=direction, generation=generation)
+        return {"state": STATE_CLEARED}
+
+
+class ToxiproxyBackend:
+    backend_id = "toxiproxy"
+    path_kind = "listener"
+    MODES = ("tcp", "tls_passthrough")
+    _attrs = {"latency": {"latency": (0, 600_000), "jitter": (0, 600_000)},
+              "timeout": {"timeout": (0, 600_000)},
+              "bandwidth": {"rate": (1, 1_000_000)}}
+
+    def __init__(self, *, proxy: Any, services: Mapping[str, ToxiproxyService]) -> None:
+        self.proxy = proxy
+        self.services = dict(services)
+        self._service: dict[str, ToxiproxyService] = {}
+
+    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
+        if set(desired) - {"service_id", "toxic", "protocol"}:
+            raise NetworkFaultDenied("toxiproxy request contains an operator-owned key", reason="not_allowlisted")
+        service_id = desired.get("service_id")
+        service = self.services.get(service_id) if isinstance(service_id, str) else None
+        if service is None:
+            raise NetworkFaultDenied("service is not allowlisted", reason="not_allowlisted")
+        if desired.get("protocol", service.protocol) != service.protocol or service.protocol != "tcp":
+            raise NetworkFaultDenied("only configured TCP services are supported", reason="unsupported_capability")
+        toxic = desired.get("toxic")
+        if not isinstance(toxic, dict) or set(toxic) != {"type", "attributes"}:
+            raise NetworkFaultInvalid("toxic requires type and attributes", reason="invalid_bounds")
+        kind, attrs = toxic.get("type"), toxic.get("attributes")
+        if kind not in service.supported_toxics or kind not in self._attrs:
+            raise NetworkFaultDenied("toxic is not supported", reason="unsupported_capability")
+        if not isinstance(attrs, dict) or set(attrs) - set(self._attrs[kind]) or not attrs:
+            raise NetworkFaultInvalid("toxic attributes are invalid", reason="invalid_bounds")
+        normalized = {k: _number(v, *self._attrs[kind][k], k) for k, v in attrs.items()}
+        self._service[request.vm_key] = service
+        path_id = service.listener if service.shared_listener else service.proxy_id
+        path = f"toxiproxy:listener:{path_id}"
+        return ValidatedProfile({"service_id": service_id, "toxic": {"type": kind, "attributes": normalized}}, path, service.shared_listener)
+
+    def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
+        return {"toxics": []}
+
+    def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        service = self._service[request.vm_key]
+        toxic = {"type": desired["toxic"]["type"], **desired["toxic"]["attributes"]}
+        try:
+            self.proxy.apply_toxic(proxy_id=service.proxy_id, toxic=toxic, generation=generation)
+            return self.readback(desired, request=request, path_key=path_key, generation=generation)
+        except NetworkFaultError:
+            raise
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+    def _effective(self, service: ToxiproxyService, toxics: list[dict], state: str) -> dict:
+        return {"state": state, "proxy_id": service.proxy_id, "listener": service.listener,
+                "upstream": service.upstream, "protocol": "tcp",
+                "mode": "tls_passthrough" if service.tls_passthrough else "tcp", "toxics": toxics}
+
+    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        service_id = desired.get("service_id")
+        service = self._service.get(request.vm_key) or self.services.get(service_id) if isinstance(service_id, str) else self._service.get(request.vm_key)
+        if service is None:
+            service = next((s for s in self.services.values() if path_key.endswith(s.proxy_id) or path_key.endswith(s.listener)), None)
+        if service is None:
+            raise NetworkFaultInvalid("service is no longer registered", reason="not_allowlisted")
+        try:
+            toxics = list(self.proxy.read_proxy(proxy_id=service.proxy_id).get("toxics", []))
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+        kind = desired.get("toxic", {}).get("type", "")
+        present = [t for t in toxics if str(t.get("type")) == kind]
+        state = STATE_APPLIED if present else STATE_CLEARED
+        return self._effective(service, present, state)
+
+    def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        context = desired
+        effective = context.get("effective", {})
+        service = self._service.get(request.vm_key)
+        if service is None:
+            service = next((s for s in self.services.values() if s.proxy_id == effective.get("proxy_id")), None)
+        if service is None:
+            raise NetworkFaultInvalid("service is no longer registered", reason="not_allowlisted")
+        for toxic in effective.get("toxics", []):
+            self.proxy.remove_toxic(proxy_id=service.proxy_id, toxic_name=str(toxic.get("type", "")), generation=generation)
+        return self._effective(service, [], STATE_CLEARED)
+
+
+class WinDivertBackend:
+    backend_id = "windivert"
+    path_kind = "guest"
+    REQUIRED_VERSION = "2.2.0"
+
+    def __init__(self, *, agent: Any, templates: Mapping[str, WinDivertTemplate], required_version: str = "") -> None:
+        self.agent = agent
+        self.templates = dict(templates)
+        self.required_version = required_version or self.REQUIRED_VERSION
+        self._template: dict[str, WinDivertTemplate] = {}
+
+    def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
+        if set(desired) - {"template_id"}:
+            raise NetworkFaultDenied("caller-supplied filter is not allowed", reason="not_allowlisted")
+        template_id = desired.get("template_id")
+        template = self.templates.get(template_id) if isinstance(template_id, str) else None
+        if template is None or not template.approved:
+            raise NetworkFaultDenied("template is not approved", reason="not_allowlisted")
+        if not template.bounded:
+            raise NetworkFaultDenied("unbounded filters are unsupported", reason="unsupported_capability")
+        if not template.fixture_id:
+            raise NetworkFaultDenied("template requires a synthetic fixture", reason="not_allowlisted")
+        if not isinstance(template_id, str) or not template_id:
+            raise NetworkFaultInvalid("template_id is required", reason="invalid_bounds")
+        try:
+            attestation = self.agent.attestation()
+        except Exception as exc:
+            raise NetworkFaultDenied("managed guest capability is unavailable", reason="unsupported_capability") from exc
+        if (not isinstance(attestation, dict) or not attestation.get("verified") or not attestation.get("admin")
+                or attestation.get("version") != self.required_version):
+            raise NetworkFaultDenied("managed guest capability is not verified", reason="unsupported_capability")
+        self._template[request.vm_key] = template
+        return ValidatedProfile({"template_id": template_id}, f"windivert:guest:{template.guest_id}", template.shared_guest)
+
+    def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
+        return {"pass_through": True}
+
+    def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        template = self._template[request.vm_key]
+        try:
+            self.agent.apply_filter(template_id=template.template_id, generation=generation, fixture_id=template.fixture_id)
+            return self.readback(desired, request=request, path_key=path_key, generation=generation)
+        except NetworkFaultError:
+            raise
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        template_id = desired.get("template_id")
+        template = self._template.get(request.vm_key) or (self.templates.get(template_id) if isinstance(template_id, str) else None)
+        if template is None:
+            template = next((t for t in self.templates.values() if path_key.endswith(t.guest_id)), None)
+        if template is None:
+            raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        try:
+            value = self.agent.read_filter(template_id=template.template_id, generation=generation)
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+        installed = bool(value.get("installed")) and value.get("generation") == generation
+        return {"state": STATE_APPLIED if installed else STATE_CLEARED,
+                "template_id": template.template_id, "guest_id": template.guest_id,
+                "pass_through": bool(value.get("pass_through", not installed)),
+                "generation": value.get("generation")}
+
+    def clear(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+        context = desired
+        effective = context.get("effective", {})
+        template_id = effective.get("template_id") or context.get("baseline", {}).get("template_id")
+        template = self._template.get(request.vm_key) or self.templates.get(template_id)
+        if template is None:
+            template = next((t for t in self.templates.values() if path_key.endswith(t.guest_id)), None)
+        if template is None:
+            raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        try:
+            self.agent.clear_filter(template_id=template.template_id, generation=generation)
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+        return {"state": STATE_CLEARED, "template_id": template.template_id,
+                "guest_id": template.guest_id, "pass_through": True, "generation": None}
+
+
+class NetworkFaultService:
+    """Shared readback-first lifecycle for all network-fault backends."""
+
+    def __init__(self, cfg: Config, *, backends: Mapping[str, Any]) -> None:
+        self.cfg = cfg
+        self.backends = dict(backends)
+
+    def _store(self) -> statestore.Store:
+        return statestore.store_for(self.cfg)
+
+    def _profile(self, row: dict[str, Any]) -> NetworkFaultProfile:
+        def obj(key: str) -> dict[str, Any]:
+            try:
+                value = json.loads(row.get(key) or "{}")
+            except (TypeError, json.JSONDecodeError):
+                value = {}
+            return value if isinstance(value, dict) else {}
+        return NetworkFaultProfile(
+            profile_id=str(row["profile_id"]), backend_id=str(row["backend_id"]),
+            vm_key=str(row["vm_key"]), path_key=str(row["path_key"]), owner=str(row["owner"]),
+            generation=int(row["generation"]), ttl_s=int(row["ttl_s"]), expires_at=float(row["expires_at"]),
+            baseline=obj("baseline_json"), desired=obj("desired_json"), effective=obj("effective_json"),
+            state=str(row["state"]), acknowledged=bool(row["acknowledged"]),
+        )
+
+    def status(self, *, backend_id: str = "", vm_key: str = "") -> list[NetworkFaultProfile]:
+        return [self._profile(r) for r in self._store().profile_list(backend_id=backend_id, vm_key=vm_key)]
+
+    def _lifecycle_held(self, vm_key: str, owner: str) -> bool:
+        store = self._store()
+        now = store.now()
+        rows = store.lease_candidates_by_vm(vm_key, now, owner)
+        return any(str(r[4]) == "lifecycle" for r in rows)
+
+    def _path_lease(self, path_key: str, owner: str, ttl_s: int) -> str:
+        try:
+            return leases.acquire(self.cfg, path_key, [SCOPE], owner, ttl_s=ttl_s)[0].lease_id
+        except leases.LeaseConflict as exc:
+            raise NetworkFaultConflict("network fault path lease is held", reason="conflict") from exc
+
+    def _release_lease(self, lease_id: str, owner: str) -> None:
+        if lease_id:
+            try:
+                leases.release(self.cfg, lease_id, owner)
+            except leases.LeaseError:
+                pass
+
+    def apply(self, request: FaultRequest) -> NetworkFaultProfile:
+        policy.require_destructive(self.cfg, CATEGORY, request.confirm, "apply network fault profile")
+        backend = self.backends.get(request.backend_id)
+        if backend is None:
+            raise NetworkFaultDenied("backend is not registered", reason="unknown_backend")
+        path_kind = getattr(backend, "path_kind", "vm")
+        if path_kind == "vm" and self._lifecycle_held(request.vm_key, request.owner):
+            raise NetworkFaultConflict("lifecycle lease blocks network fault work", reason="conflict")
+        validated = backend.validate(dict(request.desired), request=request)
+        ttl_s = request.ttl_s if request.ttl_s is not None else self.cfg.leases.default_ttl_s
+        if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s <= 0 or ttl_s > self.cfg.leases.max_ttl_s:
+            raise NetworkFaultInvalid("ttl_s is outside the configured range", reason="invalid_bounds")
+        lease_id = self._path_lease(validated.path_key, request.owner, ttl_s)
+        try:
+            existing = self._store().profile_by_path(request.backend_id, validated.path_key)
+            if existing and existing["state"] != STATE_CLEARED and existing["owner"] != request.owner and not request.acknowledge:
+                raise NetworkFaultConflict("shared network-fault path is occupied", reason="conflict")
+            if existing and existing["quarantine"]:
+                raise NetworkFaultConflict("network-fault path is quarantined", reason="conflict")
+            claim = self._store().profile_claim_path(
+                request.backend_id, validated.path_key, owner=request.owner,
+                acknowledge=request.acknowledge, expected_generation=None, purpose="apply",
+                vm_key=request.vm_key, ttl_s=ttl_s,
+            )
+            profile_id = claim["profile_id"]
+            generation = int(claim["generation"])
+            baseline = json.loads(claim.get("baseline_json") or "{}")
+            if int(claim.get("prior_generation", 0)) and claim.get("prior_effect_json"):
+                prior_effect = json.loads(claim["prior_effect_json"] or "{}")
+                if prior_effect and prior_effect.get("state") not in (STATE_CLEARED, STATE_UNKNOWN):
+                    backend.clear({"effective": prior_effect, "baseline": baseline}, request=request,
+                                  path_key=validated.path_key, generation=int(claim["prior_generation"]))
+                    old_check = backend.readback(claim.get("prior_desired", validated.desired), request=request,
+                                                 path_key=validated.path_key, generation=int(claim["prior_generation"]))
+                    if old_check.get("state") not in (STATE_CLEARED,):
+                        raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
+            if not baseline:
+                baseline = backend.baseline(validated.desired, request=request, path_key=validated.path_key)
+            self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
+                generation=generation, vm_key=request.vm_key, ttl_s=ttl_s,
+                desired=validated.desired, baseline=baseline, expires_at=self._store().now() + ttl_s,
+                acknowledged=request.acknowledge)
+            try:
+                backend.apply(validated.desired, request=request, path_key=validated.path_key, generation=generation)
+                effective = backend.readback(validated.desired, request=request, path_key=validated.path_key, generation=generation)
+            except NetworkFaultUnknown:
+                effective = {"state": STATE_UNKNOWN}
+            state = str(effective.get("state", STATE_UNKNOWN))
+            if state not in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED, STATE_UNKNOWN):
+                state = STATE_UNKNOWN
+                effective = {"state": STATE_UNKNOWN}
+            self._store().profile_finalize(profile_id, claim["claim_id"], generation, state,
+                                           desired=validated.desired, baseline=baseline, effective=effective,
+                                           expires_at=self._store().now() + ttl_s, quarantine=state == STATE_UNKNOWN)
+            row = self._store().profile_by_path(request.backend_id, validated.path_key)
+            assert row is not None
+            return self._profile(row)
+        except (leases.LeaseConflict, statestore.StateStoreError) as exc:
+            if isinstance(exc, NetworkFaultError):
+                raise
+            raise NetworkFaultConflict("network-fault path claim conflicted", reason="conflict") from exc
+        finally:
+            self._release_lease(lease_id, request.owner)
+
+    def _mutate_recovery(self, backend_id: str, path_key: str, *, owner: str, generation: int,
+                         confirm: bool, purpose: str) -> NetworkFaultProfile:
+        if purpose == "clear":
+            policy.require_destructive(self.cfg, CATEGORY, confirm, "clear network fault profile")
+        row = self._store().profile_by_path(backend_id, path_key)
+        if row is None:
+            raise NetworkFaultConflict("network-fault profile is not owned", reason="not_owner")
+        if row["owner"] != owner:
+            raise NetworkFaultConflict("network-fault profile is not owned", reason="not_owner")
+        if int(row["generation"]) != generation:
+            raise NetworkFaultConflict("network-fault generation is stale", reason="stale_generation")
+        backend = self.backends.get(backend_id)
+        if backend is None:
+            raise NetworkFaultDenied("backend is not registered", reason="unknown_backend")
+        ttl_s = int(row["ttl_s"])
+        lease_id = self._path_lease(path_key, owner, ttl_s)
+        try:
+            claim = self._store().profile_claim_path(backend_id, path_key, owner=owner,
+                acknowledge=False, expected_generation=generation, purpose=purpose,
+                vm_key=str(row["vm_key"]), ttl_s=ttl_s)
+            profile = self._profile(row)
+            request = FaultRequest(backend_id, profile.vm_key, owner, profile.desired, confirm=True, ttl_s=ttl_s)
+            try:
+                observed = backend.readback(profile.desired, request=request, path_key=path_key, generation=generation)
+                if observed.get("state") == STATE_CLEARED:
+                    if profile.state == STATE_CLEARED and purpose == "reconcile":
+                        effective = {**observed, "state": STATE_UNKNOWN}
+                    else:
+                        effective = {**observed, "state": STATE_CLEARED}
+                elif purpose == "reconcile":
+                    effective = {**observed, "state": STATE_APPLIED}
+                else:
+                    # Native clear restores the first captured baseline; the
+                    # other backends remove only the active generation's effect.
+                    backend.clear({"effective": observed, "baseline": profile.baseline}, request=request,
+                                  path_key=path_key, generation=generation)
+                    effective = backend.readback(profile.desired, request=request, path_key=path_key, generation=generation)
+                    if effective.get("state") != STATE_CLEARED:
+                        effective = {**effective, "state": STATE_UNKNOWN}
+            except NetworkFaultUnknown:
+                effective = {"state": STATE_UNKNOWN}
+            state = str(effective.get("state", STATE_UNKNOWN))
+            quarantine = state == STATE_UNKNOWN
+            self._store().profile_finalize(profile.profile_id, claim["claim_id"], generation, state,
+                desired=profile.desired, baseline=profile.baseline, effective=effective,
+                expires_at=profile.expires_at, quarantine=quarantine)
+            result = self._store().profile_get(profile.profile_id)
+            assert result is not None
+            return self._profile(result)
+        finally:
+            self._release_lease(lease_id, owner)
+
+    def clear(self, *, backend_id: str, path_key: str, owner: str, generation: int, confirm: bool) -> NetworkFaultProfile:
+        return self._mutate_recovery(backend_id, path_key, owner=owner, generation=generation,
+                                     confirm=confirm, purpose="clear")
+
+    def reconcile_profile(self, *, backend_id: str, path_key: str) -> NetworkFaultProfile | None:
+        row = self._store().profile_by_path(backend_id, path_key)
+        if row is None:
+            return None
+        return self._mutate_recovery(backend_id, path_key, owner=str(row["owner"]),
+                                     generation=int(row["generation"]), confirm=False, purpose="reconcile")
+
+    def expire(self, *, snapshot: list[NetworkFaultProfile] | None = None) -> list[NetworkFaultProfile]:
+        candidates = snapshot if snapshot is not None else self.status()
+        touched: list[NetworkFaultProfile] = []
+        now = self._store().now()
+        for profile in candidates:
+            current = self._store().profile_by_path(profile.backend_id, profile.path_key)
+            if current is None or current["owner"] != profile.owner or int(current["generation"]) != profile.generation:
+                continue
+            if profile.expires_at > now and not current.get("quarantine"):
+                continue
+            try:
+                updated = self._mutate_recovery(profile.backend_id, profile.path_key,
+                    owner=profile.owner, generation=profile.generation, confirm=False, purpose="expire")
+                if updated.state != STATE_CLEARED or updated.state == STATE_UNKNOWN:
+                    touched.append(updated)
+            except NetworkFaultError:
+                continue
+        return touched
+
+    def reconcile(self, vm_guid: str) -> str:
+        rows = self.status(vm_key=vm_guid)
+        if not rows:
+            return agent_isolation.CLEAN
+        unresolved = False
+        for profile in rows:
+            if profile.state == STATE_CLEARED:
+                continue
+            try:
+                updated = self.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
+            except NetworkFaultError:
+                unresolved = True
+                continue
+            if updated is None or updated.state == STATE_UNKNOWN:
+                unresolved = True
+            elif updated.state in (STATE_APPLIED, STATE_PARTIAL):
+                return agent_isolation.PENDING
+        return agent_isolation.UNKNOWN if unresolved else agent_isolation.CLEAN
+
+
+class _JsonControlClient:
+    def __init__(self, base_url: str, auth_env: str = "", *, timeout: float = 10.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.auth_env = auth_env
+        self.timeout = timeout
+
+    def request(self, path: str, payload: dict[str, Any] | None = None, method: str = "POST") -> Any:
+        headers = {"Content-Type": "application/json"}
+        if self.auth_env:
+            bearer = os.environ.get(self.auth_env, "")
+            if not bearer:
+                raise NetworkFaultUnknown("control endpoint credential is unavailable", reason="unreachable")
+            headers["Authorization"] = f"Bearer {bearer}"
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                body = response.read()
+            return json.loads(body.decode("utf-8")) if body else {}
+        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
+
+
+class NetemRouterClient(_JsonControlClient):
+    def write(self, *, path_id: str, direction: str, impairment: dict, generation: int) -> Any:
+        return self.request("/v1/netem/apply", {"path_id": path_id, "direction": direction,
+                            "impairment": impairment, "generation": generation})
+
+    def read(self, *, path_id: str, direction: str) -> dict:
+        return self.request("/v1/netem/read", {"path_id": path_id, "direction": direction})
+
+    def delete(self, *, path_id: str, direction: str, generation: int) -> Any:
+        return self.request("/v1/netem/clear", {"path_id": path_id, "direction": direction,
+                            "generation": generation})
+
+
+class ToxiproxyControlClient(_JsonControlClient):
+    def apply_toxic(self, *, proxy_id: str, toxic: dict, generation: int) -> Any:
+        return self.request(f"/v1/proxies/{proxy_id}/toxics", {"toxic": toxic, "generation": generation})
+
+    def read_proxy(self, *, proxy_id: str) -> dict:
+        return self.request(f"/v1/proxies/{proxy_id}", method="GET")
+
+    def remove_toxic(self, *, proxy_id: str, toxic_name: str, generation: int) -> Any:
+        return self.request(f"/v1/proxies/{proxy_id}/toxics/remove",
+                            {"toxic_name": toxic_name, "generation": generation})
+
+
+class NativeBandwidthHost:
+    """PowerShell Direct host adapter for bandwidth cap inventory/read/write."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+
+    def _run(self, script: str) -> Any:
+        policy.require_category(self.cfg, CATEGORY, "access native network-fault host")
+        result = pswindows.run_ps(script, timeout_s=60)
+        if not result.ok():
+            raise NetworkFaultUnknown("Hyper-V bandwidth command failed", reason="unreachable")
+        try:
+            return json.loads(result.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise NetworkFaultUnknown("Hyper-V returned invalid bandwidth data", reason="unreachable") from exc
+
+    def adapters(self, vm_key: str) -> list[dict]:
+        script = "$vm = Get-VM -Id " + pswindows.ps_quote(vm_key) + " -ErrorAction Stop; @(Get-VMNetworkAdapter -VM $vm | ForEach-Object { [pscustomobject]@{adapter_id=[string]$_.Id; name=[string]$_.Name; is_management_os=$false} }) | ConvertTo-Json -Compress"
+        data = self._run(script)
+        return data if isinstance(data, list) else ([data] if data else [])
+
+    def read_bandwidth(self, vm_key: str, adapter_id: str) -> dict:
+        script = "$vm = Get-VM -Id " + pswindows.ps_quote(vm_key) + " -ErrorAction Stop; $a = Get-VMNetworkAdapter -VM $vm | Where-Object { $_.Id -eq " + pswindows.ps_quote(adapter_id) + " }; [pscustomobject]@{bits_per_s=$a.MaximumBandwidth} | ConvertTo-Json -Compress"
+        return self._run(script)
+
+    def write_bandwidth(self, vm_key: str, adapter_id: str, bits_per_s: int | None) -> dict:
+        cap = 0 if bits_per_s is None else bits_per_s
+        script = "$vm = Get-VM -Id " + pswindows.ps_quote(vm_key) + " -ErrorAction Stop; $a = Get-VMNetworkAdapter -VM $vm | Where-Object { $_.Id -eq " + pswindows.ps_quote(adapter_id) + " }; Set-VMNetworkAdapter -VMNetworkAdapter $a -MaximumBandwidth " + str(cap) + " -ErrorAction Stop; '{}'"
+        return self._run(script)
+
+
+class WinDivertAgentClient:
+    """Authenticated adapter for a provisioned local guest-agent command."""
+
+    def __init__(self, transport: Any) -> None:
+        self.transport = transport
+
+    def attestation(self) -> dict:
+        return self.transport.call("attestation", {})
+
+    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str) -> dict:
+        return self.transport.call("apply_filter", {"template_id": template_id, "generation": generation,
+                                                    "fixture_id": fixture_id})
+
+    def read_filter(self, *, template_id: str, generation: int) -> dict:
+        return self.transport.call("read_filter", {"template_id": template_id, "generation": generation})
+
+    def clear_filter(self, *, template_id: str, generation: int) -> dict:
+        return self.transport.call("clear_filter", {"template_id": template_id, "generation": generation})
+
+    def pass_through(self) -> Any:
+        return self.transport.call("pass_through", {})
+
+
+def watchdog_main() -> int:
+    """Run the independent network-fault expiry and reconciliation loop."""
+    from . import auditlog, credentials
+
+    cfg = Config.load()
+    credentials.init(cfg)
+    pswindows.init(cfg, credentials.redact)
+    auditlog.init(cfg)
+    service = build_service(cfg)
+    interval = max(1, int(cfg.network_fault.watchdog_interval_s))
+    while True:
+        service.expire()
+        for profile in service.status():
+            try:
+                service.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
+            except NetworkFaultError:
+                continue
+        time.sleep(interval)
+
+
+def build_service(cfg: Config, *, environ: dict[str, str] | None = None) -> NetworkFaultService:
+    """Build the configured backend set and register the cleanup provider."""
+    env = dict(os.environ if environ is None else environ)
+    manifest = cfg.network_fault
+    backends: dict[str, Any] = {}
+    if manifest.native_vms:
+        backends[NativeBandwidthBackend.backend_id] = NativeBandwidthBackend(host=NativeBandwidthHost(cfg), shared_vms=manifest.native_vms)
+    if manifest.routers:
+        topologies = {name: RouterTopology(
+            topology_id=name, management_nic=str(spec.get("management_nic", "")),
+            data_interface=str(spec.get("data_interface", "")),
+            egress_queues=dict(spec.get("egress_queues", {})),
+            ipv4_covered=bool(spec.get("ipv4_covered", True)), ipv6_covered=bool(spec.get("ipv6_covered", True)),
+            supported_impairments=tuple(spec.get("supported_impairments", ("delay", "loss", "rate", "reorder"))),
+            shared_path=bool(spec.get("shared_path", False))) for name, spec in manifest.routers.items()}
+        router = NetemRouterClient(manifest.router_control_url, manifest.router_auth_env, timeout=manifest.guest_agent_timeout_s)
+        backends["netem"] = NetemBackend(router=router, topologies=topologies)
+    if manifest.toxiproxy_services:
+        services = {name: ToxiproxyService(service_id=name,
+            proxy_id=str(spec.get("proxy_id", "")), listener=str(spec.get("listener", "")),
+            upstream=str(spec.get("upstream", "")), protocol=str(spec.get("protocol", "tcp")),
+            tls_passthrough=bool(spec.get("tls_passthrough", False)),
+            supported_toxics=tuple(spec.get("supported_toxics", ("latency", "timeout", "bandwidth"))),
+            shared_listener=bool(spec.get("shared_listener", False)))
+            for name, spec in manifest.toxiproxy_services.items()}
+        proxy = ToxiproxyControlClient(manifest.toxiproxy_control_url, manifest.toxiproxy_auth_env)
+        backends["toxiproxy"] = ToxiproxyBackend(proxy=proxy, services=services)
+    if manifest.windivert_templates:
+        templates = {name: WinDivertTemplate(template_id=name,
+            guest_id=str(spec.get("guest_id", "")), fixture_id=str(spec.get("fixture_id", "")),
+            bounded=bool(spec.get("bounded", True)), approved=bool(spec.get("approved", False)),
+            shared_guest=bool(spec.get("shared_guest", False)))
+            for name, spec in manifest.windivert_templates.items()}
+        transport = _GuestTransport(cfg, manifest, env)
+        backends["windivert"] = WinDivertBackend(agent=WinDivertAgentClient(transport), templates=templates)
+    service = NetworkFaultService(cfg, backends=backends)
+    if backends:
+        agent_isolation.register_default_cleanup_provider(service)
+    else:
+        agent_isolation.clear_default_cleanup_provider()
+    return service
+
+
+class _GuestTransport:
+    """Guest seam placeholder routed through the established PowerShell transport."""
+    def __init__(self, cfg: Config, manifest: Any, environ: dict[str, str]) -> None:
+        self.cfg = cfg
+        self.manifest = manifest
+        self.environ = environ
+
+    def call(self, method: str, values: dict[str, Any]) -> dict:
+        # A production provisioning layer supplies this authenticated contract;
+        # refusing is safer than substituting an unverified guest command.
+        raise NetworkFaultUnknown(f"managed guest agent method {method} unavailable", reason="unreachable")

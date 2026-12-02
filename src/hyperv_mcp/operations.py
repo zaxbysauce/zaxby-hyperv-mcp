@@ -72,6 +72,7 @@ DETACHABLE_TOOLS = frozenset({
     "hyperv_wait_guest_recovery", "hyperv_vm_create", "hyperv_vm_remove",
     "hyperv_guest_run", "hyperv_guest_run_ps",
     "hyperv_guest_put", "hyperv_guest_get",
+    "hyperv_network_fault_apply", "hyperv_network_fault_clear",
     # Issue #46: the grounding tools can run for minutes (an external model
     # is asked several times), so they are detachable too. They are registered
     # ONLY when the operator configured the grounder block, so the default

@@ -33,6 +33,20 @@ UNKNOWN = "unknown"
 FAILED = "failed"
 
 _PROVIDERS: dict[str, Any] = {}
+_DEFAULT_PROVIDER: Any | None = None
+
+
+def register_default_cleanup_provider(provider: Any) -> None:
+    """Register the shipped fallback used when no named provider is selected."""
+    global _DEFAULT_PROVIDER
+    _DEFAULT_PROVIDER = provider
+
+
+def clear_default_cleanup_provider(provider: Any | None = None) -> None:
+    """Clear the fallback provider, optionally only when it matches provider."""
+    global _DEFAULT_PROVIDER
+    if provider is None or _DEFAULT_PROVIDER is provider:
+        _DEFAULT_PROVIDER = None
 
 
 class CleanupRefusal(RuntimeError):
@@ -64,7 +78,7 @@ def resolve_cleanup_provider(cfg: Any) -> Any | None:
     # closed at the registry lookup, never silently disable the seam.
     name = str(getattr(policy, "cleanup_provider", "none"))
     if name == "none":
-        return None
+        return _DEFAULT_PROVIDER
     provider = _PROVIDERS.get(name)
     if provider is None:
         raise CleanupRefusal(

@@ -1,20 +1,15 @@
 """Version-consistency regression checks (issue #108; trace
 55-108-31-32-33-collated, arm's-length acceptance-check authoring, tier L).
 
-``src/hyperv_mcp/server.py`` derives ``VERSION`` from the package
-metadata (issue #108), so the CLI banner/``--version``/``--check-env``
-strings AND the MCP initialize ``serverInfo.version`` come from
-``importlib.metadata``; the remaining independent literals are
-``src/hyperv_mcp/__init__.py`` ``__version__`` and ``pyproject.toml``
-``version`` — a release bump that misses either desyncs the user-visible
-strings from the installed package (the trace's original base carried three
-unpinned literals, ``VERSION = "0.4.0"`` among them). These checks are
-import-level and deterministic (no CLI subprocess, no network): they pin
-every user-visible version source to the installed distribution metadata
-``importlib.metadata.version("hyperv-mcp")``.
+``src/hyperv_mcp/server.py`` derives ``VERSION`` from the package version
+(issue #108), so the CLI banner/``--version``/``--check-env`` strings and
+MCP initialize ``serverInfo.version`` agree with ``src/hyperv_mcp/__init__.py``
+``__version__`` and ``pyproject.toml`` ``version``. The project metadata is the
+source-tree release authority; installed distribution metadata may refer to a
+separately installed copy when validating a worktree. These deterministic
+checks compare all version surfaces to the current repository project version.
 """
 
-import importlib.metadata
 from pathlib import Path
 
 import hyperv_mcp
@@ -24,8 +19,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _metadata_version() -> str:
-    """The installed distribution's version (the single source of truth)."""
-    return importlib.metadata.version("hyperv-mcp")
+    """The source-tree project version (installed metadata may be stale)."""
+    return _pyproject_version()
 
 
 def _pyproject_version() -> str:

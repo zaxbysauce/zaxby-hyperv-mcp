@@ -1130,19 +1130,16 @@ def _schemas(mod) -> dict:
 
 
 def test_snapshot_and_act_are_registered(tmp_path, fresh_server):
-    """C7: hyperv_ui_snapshot (read tool) and hyperv_ui_act (mutating,
-    lease-gated: lease_id + fencing_token params, NO confirm param) are
-    registered with the other ui tools in BOTH credential modes; the
-    TOTAL registered tool count is 84 (82 at base).
-    RED at base (both tools missing; 82 tools), GREEN after the fix."""
+    """C7: the UI snapshot/action pair remains registered in BOTH credential
+    modes; the full inventory also includes the three network-fault tools."""
     mod = fresh_server({})
     schemas = _schemas(mod)
     expected = UI_TOOLS | NEW_UI_TOOLS
     missing = sorted(expected - set(schemas))
     assert missing == [], (
         f"the ui tool family must be complete; missing: {missing}")
-    assert len(schemas) == 93, (
-        "the registered tool count must be 89 (82 at base plus "
+    assert len(schemas) == 96, (
+        "the registered tool count must be 96 (82 at base plus "
         f"hyperv_ui_snapshot, hyperv_ui_act and issue #127's four "
         f"hyperv_cdp_* tools); got {len(schemas)}")
 
@@ -1163,8 +1160,8 @@ def test_snapshot_and_act_are_registered(tmp_path, fresh_server):
         props = cred_schemas[name].get("properties", {})
         assert "username" in props, name
         assert "password" in props, name
-    assert len(cred_schemas) == 93, (
-        "the registered tool count must be 89 in inline-credential mode "
+    assert len(cred_schemas) == 96, (
+        "the registered tool count must be 96 in inline-credential mode "
         "too (both credential modes register the same tools); got "
         f"{len(cred_schemas)}")
 

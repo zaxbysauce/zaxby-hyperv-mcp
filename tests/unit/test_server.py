@@ -84,6 +84,7 @@ TOOL_NAMES = {
     "hyperv_ui_set_value", "hyperv_ui_wait_for", "hyperv_ui_focus",
     "hyperv_ui_session_state", "hyperv_ui_helper_provision",
     "hyperv_ui_snapshot", "hyperv_ui_act",
+    "hyperv_network_fault_apply", "hyperv_network_fault_status", "hyperv_network_fault_clear",
 }
 CONFIRM_TOOLS = {
     "hyperv_guest_start_interactive",
@@ -96,6 +97,7 @@ CONFIRM_TOOLS = {
     "hyperv_vm_firmware_set_boot_order", "hyperv_vm_tpm_set",
     "hyperv_vm_secureboot_set", "hyperv_vm_set_resolution",
     "hyperv_repair_guest_access",
+    "hyperv_network_fault_apply", "hyperv_network_fault_clear",
     # issue #29: provisioning is the only confirm-carrying ui tool
     "hyperv_ui_helper_provision",
 }
@@ -130,8 +132,8 @@ def test_tool_inventory_registered(fresh_server):
     # 76 with issue #29's eight hyperv_ui_* tools; 80 with PR #112's four
     # Workstream G tools (vm_clone, vm_remove, deployment_status, harvest);
     # 84 with issue #137's hyperv_ui_snapshot + hyperv_ui_act; 89 with issue
-    # #127's four hyperv_cdp_* tools.
-    assert len(schemas) == 93
+    # #127's four hyperv_cdp_* tools; 92 with the three network-fault tools.
+    assert len(schemas) == 96
 
 
 def test_every_vm_tool_schema_has_vm_id(fresh_server):

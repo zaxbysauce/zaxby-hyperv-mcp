@@ -87,13 +87,16 @@ def test_every_detachable_tool_declares_the_coordination_params(tmp_path):
     and GREEN means zero drift between the detachable set and the declared
     parameters forever after.
 
+    Network-fault apply/clear join the detachable set in this change and
+    both declare the complete coordination parameter pair.
+
     Issue #46 added two grounding tools to the detachable set. They are
     registered ONLY when the operator configured the grounder block, so they
     are checked against a CONFIGURED server: a detachable tool that is
     absent from the default surface must still declare both parameters."""
     tools, tools2 = _detachable_surfaces(tmp_path)
 
-    assert len(operations.DETACHABLE_TOOLS) == 16
+    assert len(operations.DETACHABLE_TOOLS) == 18
     gaps = _detachable_surface_gaps(tools, tools2)
     assert not gaps, (
         "defect-class guardrail: a detachable tool the DEFAULT surface "
@@ -330,9 +333,10 @@ def test_v2_store_migrates_forward_to_v3_with_all_tables(tmp_path):
     try:
         version = sqlite3.connect(str(db)).execute("PRAGMA user_version").fetchone()[0]
         # Issue #30: SCHEMA_VERSION moved 3 -> 4 (cred_profile/cred_username);
-        # issue #157 moved 5 -> 6 (generation/send_state + vm_epochs). A v2
-        # store migrates all the way to the current version.
-        assert version == statestore.SCHEMA_VERSION == 6, version
+        # issue #157 moved 5 -> 6 (generation/send_state + vm_epochs); this
+        # change moved 6 -> 7 by adding network_fault_profiles. A v2 store
+        # migrates all the way to the current version.
+        assert version == statestore.SCHEMA_VERSION == 7, version
         names = {
             row[0] for row in sqlite3.connect(str(db)).execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")

@@ -1,7 +1,7 @@
 # hyperv-mcp (hardened fork)
 
 An MCP (Model Context Protocol) server for Hyper-V VM management and guest
-execution. Exposes 93 tools for VM lifecycle, checkpoint management, kernel
+execution. Exposes 96 tools for VM lifecycle, checkpoint management, kernel
 debug setup (KDNET/KDCOM), and guest file transfer/command execution via
 PowerShell Direct (no WinRM required).
 
@@ -184,7 +184,7 @@ transports (in-process embedders driving `call_tool` directly keep anyio's
 - **Wire-visible fields.** `hyperv_server_info`'s `protocol_version` now
   reports the 2.x `LATEST_PROTOCOL_VERSION` (2026-07-28, was 2025-11-25),
   and the initialize handshake's `serverInfo.version` now reports this
-  package's version (0.25.0 today) instead of
+  package's version instead of
   the SDK's (the release contract, the complete bump-site
   enumeration, and how to read `version`/`git_revision` live in
   [docs/versioning-policy.md](docs/versioning-policy.md)).
@@ -233,6 +233,18 @@ restart-on-failure) and `--uninstall-logon-task` removes it. The task
 definition stores no secrets: set the token variable once for the user
 (`setx HYPERV_MCP_HTTP_TOKEN the-token-value-you-generated` — available from the next logon; PowerShell rejects angle-bracket placeholders, so the line above is literally executable once you substitute your value) and
 the task-spawned controller reads it from the environment.
+
+## 0.26.0 changes
+
+- **Network fault profiles (#102–#105):** add a durable, path-scoped lifecycle with
+  native Hyper-V bandwidth caps, isolated-router netem, allowlisted Toxiproxy TCP/TLS
+  passthrough, and a bounded managed guest WinDivert capability. Mutations require
+  the `network_fault` destructive policy and confirmation; backend paths and values
+  are operator-manifest controlled. The separate watchdog and documented scope gap
+  are described in [Network fault profiles](#network-fault-profiles).
+- Version bump: 0.25.0 -> 0.26.0.
+
+(0.26.0 today)
 
 ## 0.25.0 changes
 
@@ -1103,7 +1115,7 @@ token are visible ONLY to the agent that holds it.
 **Scopes:** `lifecycle` (start/stop/reset/checkpoints/KD/provisioning —
 exclusive against every other scope), `guest_exec` (guest runs, victim runs,
 jobs, relays, repair), `transfer` (guest put/get), `console` (keyboard/mouse
-input). Two non-`lifecycle` scopes held by different agents coexist.
+input), `network_fault` (one bounded profile per affected path; internal fault leases use the path key rather than the VM key). Two non-`lifecycle` scopes held by different agents coexist.
 
 **Fencing:** every grant bumps a per-`(VM, scope)` counter that is persisted in
 the state store, so tokens strictly increase across restarts. A call presenting
@@ -1163,6 +1175,19 @@ authorizes an operation policy denies.
 - Expired lease rows are retained (so a late `renew` reports `lease_expired`
   rather than `lease_unknown`) until a sweep deletes them one `max_ttl_s`
   after expiry, on the store's first open per process.
+
+### Network fault profiles
+
+The three `hyperv_network_fault_*` tools provide a deny-by-default, manifest-driven `network_fault` capability. Enable `destructive.network_fault` and configure only the backend manifests and authenticated control endpoints that the operator owns. `apply` accepts a closed backend profile, `status` is read-only, and `clear` is fenced by owner and profile generation. The service records a durable baseline, desired profile, effective readback, expiry, and generation in schema v7. The profile generation advances only for applies; clear/recovery does not consume a generation. Apply and clear require `confirm=true`.
+
+- **Native Hyper-V bandwidth:** a finite adapter cap, 1,000 through 100,000,000,000 bits/s; no latency, packet loss, reorder, DNS, UDP, QUIC, raw-packet, or whole-VM claim.
+- **Netem:** isolated-router control on the management network; delay 0–1,000,000 ms, loss/reorder 0–100 percent, rate 1–100,000,000,000 bits/s. Operator-owned router agent credentials and installation are not supplied by the server.
+- **Toxiproxy:** only registered TCP services and latency (0–600,000 ms), timeout (0–600,000 ms), or bandwidth (1–1,000,000 KB/s) toxics through the authenticated gateway. This is TCP or TLS passthrough, not HTTP inspection. Caller-supplied upstream, listener, proxy ID, or UDP/QUIC is refused.
+- **WinDivert:** only approved, bounded guest templates associated with a synthetic fixture and a verified, elevated, version-pinned managed guest agent. Callers cannot supply a filter expression.
+
+The conflict matrix is path-oriented. `network_fault` profile mutations serialize on the derived path lease; two isolated paths can proceed independently. On VM-scoped paths, a live lifecycle lease blocks fault work, and a live VM-scoped fault lease blocks lifecycle work. `lifecycle` remains exclusive against VM-keyed scopes. **Known scope gap:** listener-scoped Toxiproxy and guest-scoped WinDivert paths carry no VM identity; therefore lifecycle exclusion does not fire for such paths, including a VM behind an active shared listener. Removing the VM recorded as the requesting VM still consults the default cleanup provider and refuses while unresolved profiles remain; other VMs sharing that listener are not inferred by the lifecycle layer.
+
+The watchdog runs as the separately supervised `hyperv-mcp-network-watchdog` process and retries expiry/reconciliation. The MCP process exposes recovery but does not schedule a timer. Install it under a Windows service or another restartable supervisor, using the same config and state database. No real-host efficacy is asserted; no UDP, QUIC, DNS, raw-packet, whole-VM, HTTP inspection, caller-supplied upstream/filter/proxy, or automatic application rerouting is claimed.
 
 Upgrade notes: enabling `leases.required` on a shared controller is a breaking
 change for clients that have not adopted leases — they will start receiving
@@ -1944,7 +1969,7 @@ become a published credential):
 
 ---
 
-## Available Tools (93 total)
+## Available Tools (96 total)
 
 Every registered tool in the tables below returns failures the same way:
 the one-envelope contract (`ok/error/error_class/retryable/retry_after_ms`,
@@ -2984,7 +3009,7 @@ VMs. Failed soak ops are counted and excluded from the percentiles, and
 the run exits non-zero when any op failed; `--transport wmi` verifies the
 served transport and exits non-zero if the WMI plane could not serve.
 
-### Optional visual grounding backend (0.25.0, issue #46)
+### Optional visual grounding backend (issue #46)
 
 UI Automation can only reach screens that expose elements. The grounding
 backend covers the rest — firmware, WinPE/MDT wizards, OOBE, the logon screen,
@@ -2992,7 +3017,7 @@ UAC's secure desktop — by asking an EXTERNAL model where a named target sits
 in a captured console frame.
 
 The backend is **off by default and the tools are absent from the schema
-unless it is configured**, so the tool count above stays 93 on a default
+unless it is configured**, so the tool count above stays 96 on a default
 installation.
 
 ```json
@@ -3117,7 +3142,7 @@ commit-guarded click discipline, transient-versus-absent errors, and evidence
 capture. List it with your client's prompt listing and fetch it before a GUI
 session; the console click/type/screenshot tool descriptions also point at
 their element-level alternatives so the most capable path is discoverable
-among the 93 tools.
+among the 96 tools.
 
 ### MDT Deployment Playbook (agent-driven)
 

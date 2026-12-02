@@ -35,8 +35,8 @@ AC -> check map (01-issue-summary.md / 02-reproduction.md):
         params_hmac is treated as protected reconciliation on a fingerprint
         mismatch, not a silent reattach (base: pruned silently; empty hmac
         skips the conflict check at operations.py:305).
-    C9  test_c9_migration_seeds_v6         — SCHEMA_VERSION becomes 6; a v5
-        store upgrades forward with live+terminal rows' identity intact,
+    C9  test_c9_migration_seeds_v7         — a v5 store migrates through v6 to schema v7;
+        it upgrades forward with live+terminal rows' identity intact,
         repeated reopen and a subsequent write behave, and the #151 relay-kind
         read-back stays 'http' (PRESERVING arm, runs at base too).
     C10 test_c10_saturation_accounting     — after a failed detach start, a
@@ -939,14 +939,12 @@ def _build_v5_db(path: Path) -> None:
         con.close()
 
 
-def test_c9_migration_seeds_v6(tmp_path):
-    """C9: SCHEMA_VERSION becomes 6; a v5 store upgrades forward with its
-    live+terminal rows' identity intact (params_hmac/idem_key preserved, new
-    columns defaulted safely), repeated reopen and a subsequent write
-    behave. The relay-kind read-back stays the #151-disclosed 'http'
-    (PRESERVING arm — deliberately executed BEFORE the version assert so it
-    also runs at base; do not re-litigate #151 here). RED at base:
-    SCHEMA_VERSION == 5."""
+def test_c9_migration_seeds_v7(tmp_path):
+    """C9: a v5 store migrates through the v6 generation/epoch additions and
+    forward to schema v7's network_fault_profiles table, preserving live and
+    terminal identity (params_hmac/idem_key), defaulting new columns safely,
+    and supporting repeat reopen and later writes. The relay-kind read-back
+    stays #151's 'http' (PRESERVING arm)."""
     path = tmp_path / "t157-v5.db"
     _build_v5_db(path)
     store = statestore.open(str(path))
@@ -963,9 +961,9 @@ def test_c9_migration_seeds_v6(tmp_path):
             f"disclosed 'http' read-back; got {relay.as_dict() if relay else None}"
         )
 
-        assert statestore.SCHEMA_VERSION == 6, (
-            f"C9: SCHEMA_VERSION must advance to 6 (identity/epoch/send-state "
-            f"seeds); got {statestore.SCHEMA_VERSION}"
+        assert statestore.SCHEMA_VERSION == 7, (
+            f"C9: SCHEMA_VERSION must advance to 7 (v6 identity/epoch/send-state "
+            f"plus network_fault_profiles); got {statestore.SCHEMA_VERSION}"
         )
         # The open above must have migrated the v5 stamp forward.
         con = sqlite3.connect(str(path))
@@ -973,8 +971,8 @@ def test_c9_migration_seeds_v6(tmp_path):
             found = int(con.execute("PRAGMA user_version").fetchone()[0])
         finally:
             con.close()
-        assert found == 6, (
-            f"C9: a v5 store must upgrade forward on open; user_version={found}"
+        assert found == 7, (
+            f"C9: a v5 store must upgrade through v6 to v7 on open; user_version={found}"
         )
         # Identity survives: terminal + working rows, fingerprints intact.
         terminal = store.op_find_idem("", OP_TOOL, "c9-terminal")
