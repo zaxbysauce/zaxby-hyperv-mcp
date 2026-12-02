@@ -35,10 +35,12 @@ AC -> check map (01-issue-summary.md / 02-reproduction.md):
         params_hmac is treated as protected reconciliation on a fingerprint
         mismatch, not a silent reattach (base: pruned silently; empty hmac
         skips the conflict check at operations.py:305).
-    C9  test_c9_migration_seeds_v7         — a v5 store migrates through v6 to schema v7;
+    C9  test_c9_migration_seeds_v6         — a v5 store migrates through v6 to schema v7;
         it upgrades forward with live+terminal rows' identity intact,
         repeated reopen and a subsequent write behave, and the #151 relay-kind
-        read-back stays 'http' (PRESERVING arm, runs at base too).
+        read-back stays 'http' (PRESERVING arm, runs at base too). The node
+        KEEPS its original name: a frozen acceptance check in this trace
+        names it in its argv and the amend guard refuses an argv change.
     C10 test_c10_saturation_accounting     — after a failed detach start, a
         follow-up dispatch is not starved by a leaked permit, and the
         permit accounting balances (base: busy forever).
@@ -939,12 +941,16 @@ def _build_v5_db(path: Path) -> None:
         con.close()
 
 
-def test_c9_migration_seeds_v7(tmp_path):
+def test_c9_migration_seeds_v6(tmp_path):
     """C9: a v5 store migrates through the v6 generation/epoch additions and
     forward to schema v7's network_fault_profiles table, preserving live and
     terminal identity (params_hmac/idem_key), defaulting new columns safely,
     and supporting repeat reopen and later writes. The relay-kind read-back
-    stays #151's 'http' (PRESERVING arm)."""
+    stays #151's 'http' (PRESERVING arm).
+
+    The function KEEPS its original name: the frozen acceptance check in this
+    trace names this node in its argv, and the amend guard refuses an argv
+    change on a frozen pair.  The assertion follows the schema."""
     path = tmp_path / "t157-v5.db"
     _build_v5_db(path)
     store = statestore.open(str(path))
