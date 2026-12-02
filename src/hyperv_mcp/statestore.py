@@ -377,9 +377,36 @@ def _tables_present(con: sqlite3.Connection) -> bool:
     return True
 
 
-def _backup_pre_v7(path: str) -> str:
-    """Take a consistent database snapshot before the migration transaction."""
+def _backup_pre_v7(con: sqlite3.Connection, path: str) -> str:
+    """Snapshot a locked, still-pre-v7 database and retain its first backup."""
+    if not con.in_transaction:
+        raise StateStoreError("pre-v7 backup requires the migration write lock")
     source_path = Path(path).resolve()
+    meta_exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+    ).fetchone() is not None
+    if meta_exists:
+        recorded = con.execute(
+            "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+        ).fetchone()
+        if recorded is not None:
+            backup_path = Path(str(recorded[0]))
+            if not backup_path.is_file():
+                raise StateStoreError("recorded pre-v7 backup is unavailable")
+            _validate_pre_v7_snapshot(str(backup_path))
+            return str(backup_path)
+        if int(con.execute("PRAGMA user_version").fetchone()[0]) >= SCHEMA_VERSION:
+            raise StateStoreError("upgraded database has no recorded pre-v7 backup")
+
+    live_version = int(con.execute("PRAGMA user_version").fetchone()[0])
+    if live_version == SCHEMA_VERSION and not meta_exists:
+        raise StateStoreError("upgraded database has no pre-v7 backup record")
+    if not 0 < live_version < SCHEMA_VERSION:
+        raise StateStoreError("database is no longer at a pre-v7 schema")
+    if con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
+    ).fetchone() is not None:
+        raise StateStoreError("database is no longer at a pre-v7 schema")
     backup_path = source_path.with_name(source_path.name + f".pre-v7-{secrets.token_hex(6)}.bak")
     source = sqlite3.connect(f"file:{source_path.as_posix()}?mode=ro", uri=True)
     target = sqlite3.connect(str(backup_path))
@@ -390,8 +417,23 @@ def _backup_pre_v7(path: str) -> str:
     finally:
         target.close()
         source.close()
+    _validate_pre_v7_snapshot(str(backup_path))
     return str(backup_path)
 
+
+def _validate_pre_v7_snapshot(path: str) -> None:
+    snapshot = sqlite3.connect(f"file:{Path(path).resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        version = int(snapshot.execute("PRAGMA user_version").fetchone()[0])
+        has_network_fault_table = snapshot.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
+        ).fetchone() is not None
+    except sqlite3.Error as exc:
+        raise StateStoreError("pre-v7 backup is not a readable state store") from exc
+    finally:
+        snapshot.close()
+    if not 0 < version < SCHEMA_VERSION or has_network_fault_table:
+        raise StateStoreError("pre-v7 backup does not contain a pre-v7 schema")
 
 def restore_pre_v7_backup(path: str) -> str:
     """Restore the backup recorded in meta before reverting to a pre-v7 build.
@@ -2276,80 +2318,51 @@ def open(path: str) -> Store:
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("PRAGMA synchronous=NORMAL")
             con.execute("PRAGMA foreign_keys=ON")
-            backup_path = ""
-            if 0 < found < SCHEMA_VERSION and found <= 6:
-                backup_path = _backup_pre_v7(path)
             with store._lock:  # noqa: SLF001 - open() owns construction
                 store._begin()  # noqa: SLF001
                 try:
-                    # PRR-002 (pr111 review): the version read at the top of
-                    # the loop predates BEGIN IMMEDIATE, so on a shared store
-                    # a peer's committed v3->v4 migration could leave THIS
-                    # opener holding a stale `found` — and the v4 ALTERs are
-                    # the first non-idempotent migrations in this module
-                    # (plain ADD COLUMN), surfacing as an unretryable
-                    # "duplicate column name". Re-read the version under the
-                    # write lock; the earlier read still drives the
-                    # newer-store pre-check above.
-                    found_locked = int(
-                        con.execute("PRAGMA user_version").fetchone()[0]
-                    )
-                    found = found_locked
+                    # Re-read the schema version under the migration write lock.
+                    found = int(con.execute("PRAGMA user_version").fetchone()[0])
+                    backup_path = ""
+                    has_v7_table = con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
+                    ).fetchone() is not None
+                    if 0 < found < SCHEMA_VERSION and found <= 6 and not has_v7_table:
+                        backup_path = _backup_pre_v7(con, path)
                     if found == SCHEMA_VERSION and not _tables_present(con):
-                        # A store claiming the CURRENT version with none of
-                        # its tables is corrupt (hand-stamped, truncated
-                        # restore, ...). Refuse naming both versions, like
-                        # the newer-store refusal, rather than letting the
-                        # recovery read fail with a bare "no such table".
                         store.close()
                         raise StateStoreError(
                             f"state store schema version {found} is newer "
                             f"than its own tables (expected version "
                             f"{SCHEMA_VERSION}, found an unversioned empty "
-                            f"store, oldest supported 1); refusing to open it"
+                            "store, oldest supported 1); refusing to open it"
                         )
                     if backup_path:
                         con.execute(
                             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                         )
-                        con.execute(
-                            "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
-                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            (backup_path,),
-                        )
+                        recorded = con.execute(
+                            "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+                        ).fetchone()
+                        if recorded is None:
+                            con.execute(
+                                "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
+                                "ON CONFLICT(key) DO NOTHING",
+                                (backup_path,),
+                            )
+                            recorded = con.execute(
+                                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+                            ).fetchone()
+                        if recorded is None:
+                            raise StateStoreError("pre-v7 backup path was not recorded")
+                        _validate_pre_v7_snapshot(str(recorded[0]))
                     if found == 0:
-                        # One transaction: the schema, the version write and
-                        # recovery land together, so a concurrent opener never
-                        # sees a half-created database with user_version
-                        # still 0, and a busy failure cannot abort an
-                        # already-created store (PRR-011).
                         for statement in _SCHEMA_STATEMENTS:
                             con.execute(statement)
                         con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                     elif 0 < found < SCHEMA_VERSION:
-                        # Issue #23: FORWARD MIGRATION. Without this branch a
-                        # store already at user_version 1 never receives the
-                        # v1->v2 tables, because open() only created the
-                        # schema when it found 0 -- every lease call would
-                        # then fail against an already-deployed store.
-                        # `PRAGMA user_version` is transactional, so a crash
-                        # here rolls the whole thing back and the next open
-                        # retries cleanly on a still-v1 database.
-                        #
-                        # A found version this build cannot migrate from
-                        # (older than the oldest migration, i.e. a v0 file
-                        # with user_version stamped but no tables) fails
-                        # LOUDLY here rather than stamping itself v2 over an
-                        # empty schema.
                         _migrate_to(con, found)
                     _recover_locked(store)
-                    # Issue #23: expired-lease sweeping lives in store_for()
-                    # (first open per process, horizon = leases.max_ttl_s from
-                    # the caller's config), NOT here: open() has no Config, so
-                    # its horizon could not honor the operator's boundary, and
-                    # a sweep on this default-clock path would reap a
-                    # fake-clock session's rows (their expires_at sits in the
-                    # real past).
                     store._commit()  # noqa: SLF001
                 except BaseException:
                     store._rollback()  # noqa: SLF001

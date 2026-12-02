@@ -218,9 +218,6 @@ def test_native_readback_recognizes_unrestricted_and_durable_baseline() -> None:
     host.value = 75_000
     baseline = backend.readback(desired, request=request, path_key="x", generation=1)
     assert baseline["state"] == networkfault.STATE_UNKNOWN
-    class ClearHost(Host):
-        def write_bandwidth(self, vm_key: str, adapter_id: str, bits_per_s: int | None) -> None:
-            self.value = bits_per_s
     baseline = {"bits_per_s": 75_000}
     backend.readback(desired, request=request, path_key="x", generation=1, baseline=baseline)
     assert backend.readback(desired, request=request, path_key="x", generation=1, baseline=baseline)["state"] == networkfault.STATE_CLEARED
@@ -282,5 +279,145 @@ def test_v6_upgrade_records_a_restorable_pre_migration_backup(tmp_path: Path) ->
         finally:
             old.close()
         assert "network_fault_v7_backup" in statestore.restore_pre_v7_backup.__doc__  # documented recovery CLI
+    finally:
+        migrated.close()
+
+
+def test_guest_apply_supervises_watchdog_before_fixture_mutation() -> None:
+    script = (Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1").read_text(encoding="utf-8")
+    apply = script.split("'apply_filter' {", 1)[1].split("'read_filter' {", 1)[0]
+    assert apply.index("Register-ScheduledTask") < apply.index("pending_apply=$true") < apply.index("Invoke-Fixture $approved 'Apply'")
+
+
+def test_guest_watchdog_recovers_pending_apply_from_actual_fixture_readback() -> None:
+    script = (Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1").read_text(encoding="utf-8")
+    watchdog = script.split("'watchdog' {", 1)[1].split("\n    }", 1)[0]
+    assert "pending_apply" in watchdog
+    assert "$actual = Invoke-Fixture $approved 'Read'" in watchdog
+    assert "$actual.installed" in watchdog
+    assert "if ($State.installed) { $null = Set-PassThrough" not in watchdog
+
+
+def test_unverified_takeover_clear_retains_prior_generation_and_effect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    backend = _Backend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    backend.fail_clear = True
+    with pytest.raises(networkfault.NetworkFaultUnknown):
+        service.apply(_request())
+    row = store.profile_by_path("fake", first.path_key)
+    assert row is not None and row["quarantine"] == 1
+    assert row["prior_generation"] == first.generation
+    assert json.loads(row["prior_effect_json"]) == first.effective
+
+
+def test_native_baseline_match_precedes_desired_cap_match() -> None:
+    class Host:
+        def read_bandwidth(self, vm_key: str, adapter_id: str) -> dict[str, Any]:
+            return {"bits_per_s": 50_000}
+
+    backend = networkfault.NativeBandwidthBackend(host=Host())
+    request = networkfault.FaultRequest(backend_id=backend.backend_id, vm_key=VM, owner=OWNER)
+    observed = backend.readback(
+        {"adapter_id": "nic-a", "bits_per_s": 50_000}, request=request,
+        path_key="native:vm:key:nic-a", generation=1, baseline={"bits_per_s": 50_000},
+    )
+    assert observed["state"] == networkfault.STATE_CLEARED
+
+
+def test_windivert_attestation_targets_selected_guest_and_precedes_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hyperv_mcp import credentials, guestexec
+
+    cfg = _cfg(tmp_path)
+    cfg.network_fault.windivert_templates = {
+        "first": {"guest_id": "guest-a", "fixture_id": "fixture-a", "approved": True, "bounded": True},
+        "second": {"guest_id": "guest-b", "fixture_id": "fixture-b", "approved": True, "bounded": True},
+    }
+    monkeypatch.setattr(credentials, "resolve_guest", lambda **_kwargs: object())
+    guest_calls: list[tuple[str, str]] = []
+    attestation_count = 0
+
+    def run_guest(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal attestation_count
+        script = kwargs["script"]
+        guest_calls.append((script, kwargs["vm_id"]))
+        attested_guest = "guest-b"
+        if "-Method 'attestation'" not in script:
+            attested_guest = "guest-a"
+        else:
+            attestation_count += 1
+            if attestation_count > 1:
+                attested_guest = "guest-a"
+        payload = {
+            "verified": True, "admin": True, "version": "2.2.0",
+            "guest_id": attested_guest,
+        }
+        return {"ok": True, "exit_code": 0, "stdout": json.dumps(payload)}
+
+    monkeypatch.setattr(guestexec, "guest_run_ps", run_guest)
+    service = networkfault.build_service(cfg, environ={})
+    request = networkfault.FaultRequest(
+        backend_id="windivert", vm_key=VM, owner=OWNER, confirm=True,
+        desired={"template_id": "second"},
+    )
+    validated = service.backends["windivert"].validate(request.desired, request=request)
+    assert validated.path_key.endswith("guest-b")
+    with pytest.raises(networkfault.NetworkFaultDenied):
+        service.backends["windivert"].apply(
+            request.desired, request=request, path_key=validated.path_key, generation=1,
+        )
+    assert [call[1] for call in guest_calls] == ["guest-b", "guest-b"]
+    assert "-Method 'attestation'" in guest_calls[0][0]
+    assert "-Method 'attestation'" in guest_calls[1][0]
+
+
+def test_pre_v7_backup_is_locked_validated_and_not_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = str(tmp_path / "concurrent.db")
+    created = statestore.open(db)
+    created.close()
+    con = sqlite3.connect(db)
+    try:
+        con.execute("DROP TABLE network_fault_profiles")
+        con.execute("DELETE FROM meta WHERE key='network_fault_v7_backup'")
+        con.execute("PRAGMA user_version=6")
+        con.commit()
+    finally:
+        con.close()
+    original = statestore._backup_pre_v7
+    calls: list[int] = []
+
+    def locked_backup(con: sqlite3.Connection, path: str) -> str:
+        if con.in_transaction:
+            calls.append(int(con.execute("PRAGMA user_version").fetchone()[0]))
+        return original(con, path)
+
+    monkeypatch.setattr(statestore, "_backup_pre_v7", locked_backup)
+    migrated = statestore.open(db)
+    try:
+        assert calls == [6]
+        con = sqlite3.connect(db)
+        try:
+            backup_path = con.execute(
+                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+            ).fetchone()[0]
+        finally:
+            con.close()
+        backup = sqlite3.connect(backup_path)
+        try:
+            assert 0 < backup.execute("PRAGMA user_version").fetchone()[0] < 7
+            assert backup.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='network_fault_profiles'"
+            ).fetchone() is None
+        finally:
+            backup.close()
+        con = sqlite3.connect(db)
+        try:
+            assert con.execute(
+                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+            ).fetchone()[0] == backup_path
+        finally:
+            con.close()
     finally:
         migrated.close()

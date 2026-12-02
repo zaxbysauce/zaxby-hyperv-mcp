@@ -197,7 +197,11 @@ class NativeBandwidthBackend:
             cap = result.get("bits_per_s")
             baseline_cap = (baseline or {}).get("bits_per_s")
             cleared = cap == baseline_cap or (baseline_cap is None and cap == 0)
-            state = STATE_APPLIED if cap == desired.get("bits_per_s") else (STATE_CLEARED if cleared else STATE_UNKNOWN)
+            state = STATE_CLEARED if baseline is not None and cleared else (
+                STATE_APPLIED if cap == desired.get("bits_per_s") else (
+                    STATE_CLEARED if cleared else STATE_UNKNOWN
+                )
+            )
             return {"state": state, "adapter_id": desired["adapter_id"], "bits_per_s": cap}
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
@@ -413,6 +417,7 @@ class WinDivertBackend:
         self.agent = agent
         self.templates = dict(templates)
         self.required_version = required_version or self.REQUIRED_VERSION
+        self._attestations: dict[str, dict[str, Any]] = {}
 
     def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
         if set(desired) - {"template_id"}:
@@ -428,12 +433,23 @@ class WinDivertBackend:
         if not isinstance(template_id, str) or not template_id:
             raise NetworkFaultInvalid("template_id is required", reason="invalid_bounds")
         try:
-            attestation = self.agent.attestation()
+            if isinstance(self.agent, WinDivertAgentClient):
+                attestation = self.agent.attestation(template_id=template.template_id)
+            else:
+                attestation = self.agent.attestation()
         except Exception as exc:
             raise NetworkFaultDenied("managed guest capability is unavailable", reason="unsupported_capability") from exc
+        attested_guest = attestation.get("guest_id") if isinstance(attestation, dict) else None
+        identity_matches = (
+            attested_guest == template.guest_id
+            if isinstance(self.agent, WinDivertAgentClient)
+            else attested_guest in (None, template.guest_id)
+        )
         if (not isinstance(attestation, dict) or attestation.get("verified") is not True
-                or attestation.get("admin") is not True or attestation.get("version") != self.required_version):
+                or attestation.get("admin") is not True or attestation.get("version") != self.required_version
+                or not identity_matches):
             raise NetworkFaultDenied("managed guest capability is not verified", reason="unsupported_capability")
+        self._attestations[template.guest_id] = dict(attestation)
         return ValidatedProfile({"template_id": template_id}, f"windivert:guest:{template.guest_id}", template.shared_guest)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
@@ -446,6 +462,9 @@ class WinDivertBackend:
             template = next((item for item in self.templates.values() if path_key.endswith(item.guest_id)), None)
         if template is None:
             raise NetworkFaultInvalid("template is no longer registered", reason="not_allowlisted")
+        attestation = self._attestations.get(template.guest_id)
+        if attestation is None or attestation.get("verified") is not True or attestation.get("admin") is not True or attestation.get("version") != self.required_version:
+            raise NetworkFaultDenied("selected guest capability has not been verified", reason="unsupported_capability")
         return template
 
     def apply(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
@@ -453,7 +472,8 @@ class WinDivertBackend:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 self.agent.apply_filter(template_id=template.template_id, generation=generation,
-                                        fixture_id=template.fixture_id, ttl_s=request.ttl_s or 60)
+                                        fixture_id=template.fixture_id, ttl_s=request.ttl_s or 60,
+                                        attestation=self._attestations[template.guest_id])
             else:
                 self.agent.apply_filter(template_id=template.template_id, generation=generation,
                                         fixture_id=template.fixture_id)
@@ -468,7 +488,8 @@ class WinDivertBackend:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 value = self.agent.read_filter(template_id=template.template_id, generation=generation,
-                                               ttl_s=request.ttl_s or 60)
+                                               ttl_s=request.ttl_s or 60,
+                                               attestation=self._attestations[template.guest_id])
             else:
                 value = self.agent.read_filter(template_id=template.template_id, generation=generation)
         except Exception as exc:
@@ -486,7 +507,8 @@ class WinDivertBackend:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 self.agent.clear_filter(template_id=template.template_id, generation=generation,
-                                        fixture_id=template.fixture_id)
+                                        fixture_id=template.fixture_id,
+                                        attestation=self._attestations[template.guest_id])
             else:
                 self.agent.clear_filter(template_id=template.template_id, generation=generation)
         except Exception as exc:
@@ -587,7 +609,7 @@ class NetworkFaultService:
                     self._store().profile_finalize(
                         profile_id, claim["claim_id"], generation, STATE_UNKNOWN,
                         desired=prior_desired, baseline=baseline, effective={"state": STATE_UNKNOWN},
-                        expires_at=self._store().now() + ttl_s, quarantine=True,
+                        expires_at=self._store().now() + ttl_s, quarantine=True, preserve_prior=True,
                     )
                     raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
             if not baseline:
@@ -867,20 +889,24 @@ class WinDivertAgentClient:
     def __init__(self, transport: Any) -> None:
         self.transport = transport
 
-    def attestation(self) -> dict:
-        return self.transport.call("attestation", {})
+    def attestation(self, *, template_id: str = "") -> dict:
+        return self.transport.call("attestation", {"template_id": template_id})
 
-    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str, ttl_s: int = 60) -> dict:
+    def apply_filter(self, *, template_id: str, generation: int, fixture_id: str,
+                     ttl_s: int = 60, attestation: dict[str, Any] | None = None) -> dict:
         return self.transport.call("apply_filter", {"template_id": template_id, "generation": generation,
-                                                    "fixture_id": fixture_id, "ttl_s": ttl_s})
+                                                    "fixture_id": fixture_id, "ttl_s": ttl_s,
+                                                    "attestation": attestation or {}})
 
-    def read_filter(self, *, template_id: str, generation: int, ttl_s: int = 60) -> dict:
+    def read_filter(self, *, template_id: str, generation: int, ttl_s: int = 60,
+                    attestation: dict[str, Any] | None = None) -> dict:
         return self.transport.call("read_filter", {"template_id": template_id, "generation": generation,
-                                                   "ttl_s": ttl_s})
+                                                   "ttl_s": ttl_s, "attestation": attestation or {}})
 
-    def clear_filter(self, *, template_id: str, generation: int, fixture_id: str = "") -> dict:
+    def clear_filter(self, *, template_id: str, generation: int, fixture_id: str = "",
+                     attestation: dict[str, Any] | None = None) -> dict:
         return self.transport.call("clear_filter", {"template_id": template_id, "generation": generation,
-                                                    "fixture_id": fixture_id})
+                                                    "fixture_id": fixture_id, "attestation": attestation or {}})
 
     def pass_through(self) -> Any:
         return self.transport.call("pass_through", {})
@@ -955,15 +981,26 @@ class _GuestTransport:
         self.cfg = cfg
         self.manifest = manifest
         self.environ = environ
+        self._attesting_template_id = ""
+
+    @staticmethod
+    def _attestation_digest(value: dict[str, Any]) -> str:
+        fields = {key: value.get(key) for key in ("verified", "admin", "version", "guest_id", "sha256")}
+        return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+    def _attest_guest(self, template_id: str) -> dict[str, Any]:
+        return self.call("attestation", {"template_id": template_id})
 
     def call(self, method: str, values: dict[str, Any]) -> dict:
         from .guestexec import guest_run_ps
 
-        template_id = values.get("template_id")
+        template_id = values.get("template_id") or self._attesting_template_id
+        if method == "attestation" and not template_id:
+            candidates = list(self.manifest.windivert_templates)
+            template_id = candidates[0] if candidates else ""
         template = self.manifest.windivert_templates.get(template_id, {}) if isinstance(template_id, str) else {}
         if method == "attestation":
-            candidates = list(self.manifest.windivert_templates.values())
-            guest_id = str(candidates[0].get("guest_id", "")) if candidates else ""
+            guest_id = str(template.get("guest_id", ""))
             if not guest_id:
                 raise NetworkFaultDenied("guest target is not in the operator manifest", reason="not_allowlisted")
         else:
@@ -978,10 +1015,18 @@ class _GuestTransport:
                     or (method == "apply_filter" and values.get("fixture_id") != fixture_id)
                     or (method == "clear_filter" and values.get("fixture_id") != fixture_id)):
                 raise NetworkFaultDenied("guest template is not approved and bounded", reason="not_allowlisted")
+        if method != "attestation" and values.get("attestation"):
+            supplied = values["attestation"]
+            expected = self._attestation_digest(supplied)
+            actual = self._attest_guest(template_id)
+            if actual.get("verified") is not True or actual.get("admin") is not True or actual.get("version") != WinDivertBackend.REQUIRED_VERSION:
+                raise NetworkFaultDenied("selected guest capability is not verified", reason="unsupported_capability")
+            if expected != self._attestation_digest(actual):
+                raise NetworkFaultDenied("selected guest attestation changed before mutation", reason="unsupported_capability")
         if method not in {"attestation", "apply_filter", "read_filter", "clear_filter", "pass_through", "watchdog"}:
             raise NetworkFaultInvalid("unknown managed guest method", reason="not_allowlisted")
         args = json.dumps(values, separators=(",", ":"))
-        script = f"$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; if (-not (Test-Path -LiteralPath $agent)) {{ throw 'managed network-fault agent is not installed' }}; & $agent -Method {pswindows.ps_quote(method)} -Payload {pswindows.ps_quote(args)}; if ($LASTEXITCODE -ne 0) {{ throw 'managed network-fault agent failed' }}"
+        script = f"$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; if (-not (Test-Path -LiteralPath $agent)) {{ throw 'managed network-fault agent is not installed' }}; & $agent -Method {pswindows.ps_quote(method)} -Payload {pswindows.ps_quote(args)}; if ($LASTEXITCODE -ne 0) {{ throw 'managed network-fault agent failed' }}; $LASTEXITCODE = 0"
         vm_key = guest_id
         credential = credentials.resolve_guest(vm_name=vm_key, environ=self.environ)
         result = guest_run_ps(

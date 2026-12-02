@@ -65,7 +65,10 @@ switch ($Method) {
             $verified = [bool]$expected -and $hash -eq $expected.ToLowerInvariant()
         }
         $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        @{ verified=$verified; admin=$admin; version=$Version; sha256=$hash; path=$PSCommandPath } | ConvertTo-Json -Compress
+        $manifest = Read-Manifest
+        $templateId = [string]$InputObject.template_id
+        if (-not $manifest.ContainsKey($templateId)) { throw 'Template is not in the signed manifest' }
+        @{ verified=$verified; admin=$admin; version=$Version; sha256=$hash; guest_id=[string]$manifest[$templateId].guest_id } | ConvertTo-Json -Compress
     }
     'apply_filter' {
         $template = [string]$InputObject.template_id
@@ -74,13 +77,15 @@ switch ($Method) {
         if ($generation -le [int]$State.generation) { throw 'Stale generation' }
         $ttl = [int]$InputObject.ttl_s
         if ($ttl -le 0 -or $ttl -gt 3600) { throw 'Profile TTL is outside the bounded lease interval' }
-        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
-        Save-State $State
-        $installed = Invoke-Fixture $approved 'Apply'
         $watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File `"$PSCommandPath`" -Method watchdog"
         $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
         Register-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' -Action $watchdogAction -Trigger $watchdogTrigger -RunLevel Highest -User 'SYSTEM' -Force | Out-Null
-        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; installed=[bool]$installed.installed; pass_through=[bool]$installed.pass_through; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
+        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; pending_apply=$true; attestation=$InputObject.attestation; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
+        Save-State $State
+        $installed = Invoke-Fixture $approved 'Apply'
+        $actual = Invoke-Fixture $approved 'Read'
+        if ($actual.installed -and $actual.generation -ne $generation) { throw 'Fixture installed a different generation' }
+        $State.pending_apply=$false; $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through
         Save-State $State
         @{ installed=[bool]$installed.installed; generation=$generation; pass_through=[bool]$installed.pass_through } | ConvertTo-Json -Compress
     }
@@ -112,10 +117,22 @@ switch ($Method) {
     }
     'watchdog' {
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        if ($State.template_id -and ($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires)) {
+        if ($State.template_id) {
             $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
-            if ($State.installed) { $null = Set-PassThrough $approved }
-            $State.installed=$false; $State.pass_through=$true; Save-State $State
+            $actual = Invoke-Fixture $approved 'Read'
+            if ($State.pending_apply) {
+                if ($actual.installed -and $actual.generation -ne [int]$State.generation) { throw 'Pending fixture generation does not match' }
+                $State.pending_apply=$false
+                $State.installed=[bool]$actual.installed
+                $State.pass_through=[bool]$actual.pass_through
+                Save-State $State
+            }
+            if (($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires) -and $actual.installed) {
+                $null = Set-PassThrough $approved
+                $actual = Invoke-Fixture $approved 'Read'
+                $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through
+                Save-State $State
+            }
         }
         @{ installed=[bool]$State.installed; pass_through=[bool]$State.pass_through } | ConvertTo-Json -Compress
     }
