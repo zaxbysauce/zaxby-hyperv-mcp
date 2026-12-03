@@ -69,7 +69,9 @@ def _stage_guest(
     fixture_script.write_text(
         """param([string]$Action, [string]$FixtureId)
 $statePath = '__FIXTURE_STATE__'
-Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('fixture:' + $Action)
+$agentStatePath = Join-Path $env:ProgramData 'HyperV-Mcp\\network-fault-state.json'
+$agentState = Get-Content -Raw -LiteralPath $agentStatePath | ConvertFrom-Json
+Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('fixture:' + $Action + ':pending=' + [string]$agentState.pending_apply + ':generation=' + [string]$agentState.generation)
 $actual = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
 if ($Action -eq 'Clear') {
     $actual = [ordered]@{ installed=$false; generation=$null; pass_through=$true; cleared=$true }
@@ -157,9 +159,28 @@ def test_apply_registers_the_watchdog_before_it_mutates_the_fixture(
     assert result.returncode == 0, result.stdout + result.stderr
     order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
     registration = "register:HyperV-Mcp-NetworkFault-Watchdog"
+    apply = "fixture:Apply:pending=True:generation=8"
     assert registration in order, order
-    assert "fixture:Apply" in order, order
-    assert order.index(registration) < order.index("fixture:Apply"), order
+    assert apply in order, order
+    assert order.index(registration) < order.index(apply), order
+
+
+def test_apply_persists_the_pending_state_before_it_mutates_the_fixture(
+    powershell: str, tmp_path: Path,
+) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(generation=7, installed=False, pending_apply=False),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": 600, "attestation": {"verified": True}},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+    assert "fixture:Apply:pending=True:generation=8" in order, order
 
 
 def test_stale_pending_apply_clears_owned_fixture_and_persists(powershell: str, tmp_path: Path) -> None:
