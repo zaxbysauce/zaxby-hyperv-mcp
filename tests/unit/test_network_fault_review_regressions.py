@@ -573,3 +573,113 @@ def test_native_takeover_verifies_restored_nonzero_prior_baseline(
         (VM, "nic-a", 50_000),
         (VM, "nic-a", 200_000),
     ]
+
+
+def test_shared_native_adapter_takeover_restores_each_adapters_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    _store(monkeypatch, cfg)
+    host = _NativeHost(
+        {VM: [
+            {"adapter_id": "nic-a", "name": "nic-a"},
+            {"adapter_id": "nic-b", "name": "nic-b"},
+        ]},
+        bandwidth={(VM, "nic-a"): 50_000, (VM, "nic-b"): 75_000},
+    )
+    service, backend = _native_service(cfg, host, shared_vms=(VM,))
+
+    first = service.apply(_native_request(adapter_id="nic-a", bits_per_s=100_000))
+    takeover = service.apply(_native_request(
+        adapter_id="nic-b", owner="peer-owner", acknowledge=True,
+        bits_per_s=200_000))
+
+    assert first.state == networkfault.STATE_APPLIED
+    assert takeover.state == networkfault.STATE_APPLIED
+    assert takeover.baseline == {"bits_per_s": 75_000, "adapter_id": "nic-b"}
+    assert host.bandwidth[(VM, "nic-a")] == 50_000
+    assert host.bandwidth[(VM, "nic-b")] == 200_000
+
+    cleared = service.clear(
+        backend_id=networkfault.NativeBandwidthBackend.backend_id,
+        path_key=takeover.path_key, owner="peer-owner",
+        generation=takeover.generation, confirm=True,
+    )
+
+    assert cleared.state == networkfault.STATE_CLEARED
+    assert host.bandwidth[(VM, "nic-a")] == 50_000
+    assert host.bandwidth[(VM, "nic-b")] == 75_000
+    assert host.mutations == [
+        (VM, "nic-a", 100_000),
+        (VM, "nic-a", 50_000),
+        (VM, "nic-b", 200_000),
+        (VM, "nic-b", 75_000),
+    ]
+
+    with pytest.raises(networkfault.NetworkFaultUnknown):
+        backend.clear(
+            {"effective": {"adapter_id": "nic-b"},
+             "baseline": {"adapter_id": "nic-a", "bits_per_s": 50_000}},
+            request=_native_request(adapter_id="nic-b"),
+            path_key=takeover.path_key, generation=takeover.generation,
+        )
+    assert host.bandwidth[(VM, "nic-a")] == 50_000
+    assert host.bandwidth[(VM, "nic-b")] == 75_000
+
+
+@pytest.mark.parametrize("recovery", ["reconcile", "clear"])
+def test_native_interrupted_takeover_recovery_verifies_nonzero_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: str) -> None:
+    class RecordingBackend(networkfault.NativeBandwidthBackend):
+        def __init__(self, host: Any) -> None:
+            super().__init__(host=host)
+            self.readbacks: list[tuple[int, dict[str, Any] | None, dict[str, Any]]] = []
+
+        def readback(
+                self, desired: dict, *, request: networkfault.FaultRequest,
+                path_key: str, generation: int,
+                baseline: dict[str, Any] | None = None) -> dict:
+            result = super().readback(
+                desired, request=request, path_key=path_key,
+                generation=generation, baseline=baseline)
+            self.readbacks.append((generation, baseline, result))
+            return result
+
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    host = _NativeHost(
+        {VM: [{"adapter_id": "nic-a", "name": "nic-a"}]},
+        bandwidth={(VM, "nic-a"): 50_000},
+    )
+    backend = RecordingBackend(host)
+    service = networkfault.NetworkFaultService(
+        cfg, backends={backend.backend_id: backend})
+    first = service.apply(_native_request(bits_per_s=100_000))
+    interrupted_generation = first.generation + 1
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, prior_generation=?, "
+        "prior_effect_json=?, state='applying' WHERE profile_id=?",
+        (interrupted_generation, first.generation, json.dumps(first.effective), first.profile_id),
+    )
+
+    if recovery == "reconcile":
+        recovered = service.reconcile_profile(
+            backend_id=first.backend_id, path_key=first.path_key)
+    else:
+        recovered = service.clear(
+            backend_id=first.backend_id, path_key=first.path_key, owner=OWNER,
+            generation=interrupted_generation, confirm=True)
+
+    assert recovered is not None
+    assert host.bandwidth[(VM, "nic-a")] == 50_000
+    assert host.mutations[-1] == (VM, "nic-a", 50_000)
+    prior_restoration_checks = [
+        (baseline, result)
+        for generation, baseline, result in backend.readbacks
+        if generation == first.generation and result.get("bits_per_s") == 50_000
+    ]
+    assert prior_restoration_checks, "recovery must read back the restored prior adapter"
+    assert prior_restoration_checks[-1][0] == {
+        "bits_per_s": 50_000, "adapter_id": "nic-a"}
+    assert prior_restoration_checks[-1][1]["state"] == networkfault.STATE_CLEARED
+    if recovery == "clear":
+        assert recovered.state == networkfault.STATE_CLEARED

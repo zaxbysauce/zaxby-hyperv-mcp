@@ -217,6 +217,10 @@ class NativeBandwidthBackend:
         baseline = context.get("baseline", {})
         bits = baseline.get("bits_per_s")
         adapter_id = context.get("effective", {}).get("adapter_id") or context.get("baseline", {}).get("adapter_id") or request.desired.get("adapter_id", "")
+        baseline_adapter_id = context.get("baseline", {}).get("adapter_id")
+        if baseline_adapter_id and adapter_id != baseline_adapter_id:
+            raise NetworkFaultUnknown(
+                "native baseline belongs to a different adapter", reason="baseline_mismatch")
         try:
             self.host.write_bandwidth(request.vm_key, adapter_id, bits)
             return {"state": STATE_CLEARED, "adapter_id": adapter_id, "bits_per_s": bits}
@@ -639,8 +643,13 @@ class NetworkFaultService:
                     )
                     raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
             try:
-                if not baseline:
-                    baseline = backend.baseline(validated.desired, request=request, path_key=validated.path_key)
+                baseline_adapter_id = baseline.get("adapter_id")
+                desired_adapter_id = validated.desired.get("adapter_id")
+                if not baseline or (
+                        baseline_adapter_id is not None
+                        and desired_adapter_id != baseline_adapter_id):
+                    baseline = backend.baseline(
+                        validated.desired, request=request, path_key=validated.path_key)
                 self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
                     generation=generation, vm_key=request.vm_key, ttl_s=ttl_s,
                     desired=validated.desired, baseline=baseline, expires_at=self._store().now() + ttl_s,
@@ -696,6 +705,9 @@ class NetworkFaultService:
                 observed = backend.readback(
                     recovery_desired, request=request, path_key=path_key,
                     generation=recovery_generation,
+                    **({"baseline": profile.baseline}
+                       if backend_id == NativeBandwidthBackend.backend_id
+                       and int(claim.get("prior_generation", 0)) else {}),
                 )
                 if purpose == "reconcile" and int(claim.get("prior_generation", 0)):
                     prior_generation = int(claim["prior_generation"])
@@ -710,6 +722,8 @@ class NetworkFaultService:
                             verified = backend.readback(
                                 recovery_desired, request=request, path_key=path_key,
                                 generation=prior_generation,
+                                **({"baseline": profile.baseline}
+                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
                             )
                             if verified.get("state") != STATE_CLEARED:
                                 effective = {"state": STATE_UNKNOWN}
@@ -740,6 +754,8 @@ class NetworkFaultService:
                         prior_observed = backend.readback(
                             prior_desired, request=request, path_key=path_key,
                             generation=prior_generation,
+                            **({"baseline": profile.baseline}
+                               if backend_id == NativeBandwidthBackend.backend_id else {}),
                         )
                         if prior_observed.get("state") not in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
                             effective = {"state": STATE_UNKNOWN}
@@ -749,6 +765,8 @@ class NetworkFaultService:
                             verified = backend.readback(
                                 prior_desired, request=request, path_key=path_key,
                                 generation=prior_generation,
+                                **({"baseline": profile.baseline}
+                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
                             )
                             effective = verified if verified.get("state") == STATE_CLEARED else {"state": STATE_UNKNOWN}
                         else:
