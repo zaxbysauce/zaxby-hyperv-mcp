@@ -12,6 +12,30 @@ $Version = '2.2.0'
 $PENDING_GRACE_S = 120
 $StatePath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-state.json'
 $ManifestPath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-manifest.json'
+function ConvertTo-Hashtable($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $result = @{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $result[$property.Name] = ConvertTo-Hashtable $property.Value
+        }
+        return ,$result
+    }
+    if ($Value -is [System.Array]) {
+        $result = @()
+        foreach ($item in $Value) { $result += ,(ConvertTo-Hashtable $item) }
+        return ,$result
+    }
+    return $Value
+}
+function ConvertFrom-Json {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline=$true)]$InputObject, [switch]$AsHashtable)
+    process {
+        $value = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
+        if ($AsHashtable) { ConvertTo-Hashtable $value } else { $value }
+    }
+}
 function Read-State {
     if (Test-Path -LiteralPath $StatePath) { return Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json -AsHashtable }
     return @{ template_id=''; generation=0; installed=$false; pass_through=$true; lease_expires=0; ttl_expires=0; service_name='' }
@@ -132,11 +156,11 @@ switch ($Method) {
                             $null = Set-PassThrough $approved
                             $actual = Invoke-Fixture $approved 'Read'
                         }
+                        $State.pending_apply=$false
+                        $State.installed=[bool]$actual.installed
+                        $State.pass_through=[bool]$actual.pass_through
+                        Save-State $State
                     }
-                    $State.pending_apply=$false
-                    $State.installed=[bool]$actual.installed
-                    $State.pass_through=[bool]$actual.pass_through
-                    Save-State $State
                 }
             }
             if (-not $foreignGeneration -and ($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires) -and $actual.installed) {

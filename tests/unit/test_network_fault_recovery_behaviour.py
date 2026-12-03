@@ -22,30 +22,6 @@ OWNER = "recovery-owner"
 
 _PS_COMPAT = r"""
 param([string]$AgentPath, [string]$Method, [string]$Payload)
-function ConvertTo-TestHashtable($Value) {
-    if ($null -eq $Value) { return $null }
-    if ($Value -is [System.Management.Automation.PSCustomObject]) {
-        $result = @{}
-        foreach ($property in $Value.PSObject.Properties) {
-            $result[$property.Name] = ConvertTo-TestHashtable $property.Value
-        }
-        return ,$result
-    }
-    if ($Value -is [System.Array]) {
-        $result = @()
-        foreach ($item in $Value) { $result += ,(ConvertTo-TestHashtable $item) }
-        return ,$result
-    }
-    return $Value
-}
-function ConvertFrom-Json {
-    [CmdletBinding()]
-    param([Parameter(ValueFromPipeline=$true)]$InputObject, [switch]$AsHashtable)
-    process {
-        $value = Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
-        if ($AsHashtable) { ConvertTo-TestHashtable $value } else { $value }
-    }
-}
 # Spies for the scheduled-task registration.  The guest must schedule the
 # watchdog BEFORE it mutates the fixture, so the harness records both events in
 # ONE ordered log; the test then reads the order out of that log.  A source-text
@@ -203,10 +179,13 @@ def test_stale_pending_apply_clears_owned_fixture_and_persists(powershell: str, 
     assert saved["installed"] is False and saved["pass_through"] is True
 
 
-def test_fresh_pending_apply_adopts_fixture_without_clearing(powershell: str, tmp_path: Path) -> None:
+def test_fresh_pending_apply_is_left_pending_for_later_recovery(
+    powershell: str, tmp_path: Path,
+) -> None:
     data, state_path = _guest_fixture(
         tmp_path, {"installed": True, "generation": 7, "pass_through": False},
-        _state(pending_apply=True, pending_since=int(time.time()) - 5),
+        _state(installed=False, pass_through=True, pending_apply=True,
+               pending_since=int(time.time()) - 5),
     )
     result = _invoke_guest(powershell, tmp_path, data, "watchdog")
 
@@ -215,7 +194,9 @@ def test_fresh_pending_apply_adopts_fixture_without_clearing(powershell: str, tm
         "installed": True, "generation": 7, "pass_through": False,
     }
     saved = _read_json(state_path)
-    assert saved["pending_apply"] is False and saved["installed"] is True
+    assert saved["pending_apply"] is True
+    assert saved["installed"] is False
+    assert json.loads(result.stdout.strip().splitlines()[-1])["installed"] is False
 
 
 def test_expiry_preserves_installed_foreign_generation(powershell: str, tmp_path: Path) -> None:
