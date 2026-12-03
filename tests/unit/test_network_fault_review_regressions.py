@@ -56,7 +56,10 @@ class _Backend:
     def apply(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str, generation: int) -> dict:
         return {"state": networkfault.STATE_APPLIED, "generation": generation}
 
-    def readback(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str, generation: int) -> dict:
+    def readback(
+        self, desired: dict, *, request: networkfault.FaultRequest, path_key: str,
+        generation: int, baseline: dict[str, Any] | None = None,
+    ) -> dict:
         self.reads.append(generation)
         return {"state": self.state, "generation": generation}
 
@@ -65,6 +68,40 @@ class _Backend:
         if self.fail_clear:
             raise networkfault.NetworkFaultUnknown("clear unavailable", reason="unreachable")
         return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+
+class _NativeHost:
+    def __init__(self, adapters: dict[str, list[dict[str, Any]]], bandwidth: dict | None = None) -> None:
+        self._adapters = adapters
+        self.bandwidth = dict(bandwidth or {})
+        self.mutations: list[tuple[str, str, int | None]] = []
+
+    def adapters(self, vm_key: str) -> list[dict[str, Any]]:
+        return list(self._adapters.get(vm_key, []))
+
+    def read_bandwidth(self, vm_key: str, adapter_id: str) -> dict[str, Any]:
+        return {"bits_per_s": self.bandwidth.get((vm_key, adapter_id))}
+
+    def write_bandwidth(self, vm_key: str, adapter_id: str, bits_per_s: int | None) -> None:
+        self.mutations.append((vm_key, adapter_id, bits_per_s))
+        if bits_per_s is None:
+            self.bandwidth.pop((vm_key, adapter_id), None)
+        else:
+            self.bandwidth[(vm_key, adapter_id)] = bits_per_s
+
+
+def _native_service(cfg: Config, host: Any, *, shared_vms: tuple[str, ...] = ()) -> tuple[networkfault.NetworkFaultService, networkfault.NativeBandwidthBackend]:
+    backend = networkfault.NativeBandwidthBackend(host=host, shared_vms=shared_vms)
+    return networkfault.NetworkFaultService(cfg, backends={backend.backend_id: backend}), backend
+
+
+def _native_request(
+        *, vm_key: str = VM, adapter_id: str = "nic-a", owner: str = OWNER,
+        acknowledge: bool = False, bits_per_s: int = 100_000) -> networkfault.FaultRequest:
+    return networkfault.FaultRequest(
+        backend_id=networkfault.NativeBandwidthBackend.backend_id, vm_key=vm_key,
+        owner=owner, confirm=True, acknowledge=acknowledge,
+        desired={"adapter_id": adapter_id, "bits_per_s": bits_per_s})
 
 
 def _request() -> networkfault.FaultRequest:
@@ -470,3 +507,69 @@ def test_an_established_pre_v7_backup_is_never_replaced(tmp_path: Path, monkeypa
             backup.close()
     finally:
         first.close()
+
+
+def test_shared_native_vm_serializes_different_adapters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    _store(monkeypatch, cfg)
+    host = _NativeHost({
+        VM: [
+            {"adapter_id": "nic-a", "name": "nic-a"},
+            {"adapter_id": "nic-b", "name": "nic-b"},
+        ],
+    })
+    service, _backend = _native_service(cfg, host, shared_vms=(VM,))
+
+    service.apply(_native_request(adapter_id="nic-a"))
+    writes_before = len(host.mutations)
+    with pytest.raises(networkfault.NetworkFaultConflict):
+        service.apply(_native_request(adapter_id="nic-b", owner="peer-owner"))
+
+    assert len(host.mutations) == writes_before
+    profiles = service.status(backend_id="native_hyperv_bandwidth", vm_key=VM)
+    assert len(profiles) == 1 and profiles[0].owner == OWNER
+
+
+def test_native_baseline_read_failure_finalizes_unknown_without_writing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class UnreadableBaselineHost(_NativeHost):
+        def read_bandwidth(self, vm_key, adapter_id):
+            raise RuntimeError("host unavailable during baseline capture")
+
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    host = UnreadableBaselineHost({VM: [{"adapter_id": "nic-a", "name": "nic-a"}]})
+    service, _backend = _native_service(cfg, host)
+
+    profile = service.apply(_native_request())
+
+    assert profile.state == networkfault.STATE_UNKNOWN
+    assert profile.effective == {"state": networkfault.STATE_UNKNOWN}
+    assert host.mutations == []
+    durable = store.profile_by_path(profile.backend_id, profile.path_key)
+    assert durable is not None and durable["state"] == networkfault.STATE_UNKNOWN
+    assert durable["quarantine"] == 1
+
+
+def test_native_takeover_verifies_restored_nonzero_prior_baseline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    _store(monkeypatch, cfg)
+    host = _NativeHost(
+        {VM: [{"adapter_id": "nic-a", "name": "nic-a"}]},
+        bandwidth={(VM, "nic-a"): 50_000},
+    )
+    service, _backend = _native_service(cfg, host)
+
+    service.apply(_native_request(bits_per_s=100_000))
+    takeover = service.apply(_native_request(
+        owner="peer-owner", acknowledge=True, bits_per_s=200_000))
+
+    assert takeover.state == networkfault.STATE_APPLIED
+    assert takeover.baseline["bits_per_s"] == 50_000
+    assert host.bandwidth[(VM, "nic-a")] == 200_000
+    assert host.mutations == [
+        (VM, "nic-a", 100_000),
+        (VM, "nic-a", 50_000),
+        (VM, "nic-a", 200_000),
+    ]

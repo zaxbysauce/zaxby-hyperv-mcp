@@ -170,12 +170,18 @@ class NativeBandwidthBackend:
         if len(matches) != 1 or matches[0].get("is_management_os", False):
             raise NetworkFaultInvalid("adapter is not a guest adapter", reason="invalid_target")
         self._selected[request.vm_key] = str(adapter_id)
-        path = f"native_hyperv_bandwidth:vm:{request.vm_key}:{adapter_id}"
-        return ValidatedProfile({"adapter_id": adapter_id, "bits_per_s": cap}, path,
-                                request.vm_key in self.shared_vms)
+        shared = request.vm_key in self.shared_vms
+        path = (f"native_hyperv_bandwidth:vm:{request.vm_key}" if shared else
+                f"native_hyperv_bandwidth:vm:{request.vm_key}:{adapter_id}")
+        return ValidatedProfile({"adapter_id": adapter_id, "bits_per_s": cap}, path, shared)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
-        baseline = dict(self.host.read_bandwidth(request.vm_key, desired["adapter_id"]))
+        try:
+            baseline = dict(self.host.read_bandwidth(request.vm_key, desired["adapter_id"]))
+        except NetworkFaultError:
+            raise
+        except Exception as exc:
+            raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
         baseline["adapter_id"] = desired["adapter_id"]
         return baseline
 
@@ -303,7 +309,10 @@ class NetemBackend:
         result["state"] = state
         return result
 
-    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+    def readback(
+        self, desired: dict, *, request: FaultRequest, path_key: str, generation: int,
+        baseline: dict[str, Any] | None = None,
+    ) -> dict:
         topology = self._topology_for(request.desired, path_key)
         result = self._read_directions(desired, topology)
         if result.get("state") == STATE_PARTIAL:
@@ -388,7 +397,10 @@ class ToxiproxyBackend:
                 "upstream": service.upstream, "protocol": "tcp",
                 "mode": "tls_passthrough" if service.tls_passthrough else "tcp", "toxics": toxics}
 
-    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+    def readback(
+        self, desired: dict, *, request: FaultRequest, path_key: str, generation: int,
+        baseline: dict[str, Any] | None = None,
+    ) -> dict:
         service = self._service_for(request.desired, path_key)
         try:
             toxics = list(self.proxy.read_proxy(proxy_id=service.proxy_id).get("toxics", []))
@@ -492,7 +504,10 @@ class WinDivertBackend:
         except Exception as exc:
             raise NetworkFaultUnknown(_error_text(exc), reason="unreachable") from exc
 
-    def readback(self, desired: dict, *, request: FaultRequest, path_key: str, generation: int) -> dict:
+    def readback(
+        self, desired: dict, *, request: FaultRequest, path_key: str, generation: int,
+        baseline: dict[str, Any] | None = None,
+    ) -> dict:
         template = self._template_for(request.desired, path_key)
         try:
             if isinstance(self.agent, WinDivertAgentClient):
@@ -606,12 +621,14 @@ class NetworkFaultService:
                 prior_desired = claim.get("prior_desired") or validated.desired
                 try:
                     old_check = backend.readback(prior_desired, request=request,
-                                                 path_key=validated.path_key, generation=prior_generation)
+                                                 path_key=validated.path_key, generation=prior_generation,
+                                                 baseline=baseline)
                     if old_check.get("state") != STATE_CLEARED:
                         backend.clear({"effective": prior_effect, "baseline": baseline}, request=request,
                                       path_key=validated.path_key, generation=prior_generation)
                         old_check = backend.readback(prior_desired, request=request,
-                                                     path_key=validated.path_key, generation=prior_generation)
+                                                     path_key=validated.path_key, generation=prior_generation,
+                                                     baseline=baseline)
                 except NetworkFaultUnknown:
                     old_check = {"state": STATE_UNKNOWN}
                 if old_check.get("state") != STATE_CLEARED:
@@ -621,13 +638,13 @@ class NetworkFaultService:
                         expires_at=self._store().now() + ttl_s, quarantine=True, preserve_prior=True,
                     )
                     raise NetworkFaultUnknown("prior network fault could not be verified cleared", reason="unreachable")
-            if not baseline:
-                baseline = backend.baseline(validated.desired, request=request, path_key=validated.path_key)
-            self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
-                generation=generation, vm_key=request.vm_key, ttl_s=ttl_s,
-                desired=validated.desired, baseline=baseline, expires_at=self._store().now() + ttl_s,
-                acknowledged=request.acknowledge)
             try:
+                if not baseline:
+                    baseline = backend.baseline(validated.desired, request=request, path_key=validated.path_key)
+                self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
+                    generation=generation, vm_key=request.vm_key, ttl_s=ttl_s,
+                    desired=validated.desired, baseline=baseline, expires_at=self._store().now() + ttl_s,
+                    acknowledged=request.acknowledge)
                 backend.apply(validated.desired, request=request, path_key=validated.path_key, generation=generation)
                 effective = backend.readback(validated.desired, request=request, path_key=validated.path_key, generation=generation)
             except NetworkFaultUnknown:
