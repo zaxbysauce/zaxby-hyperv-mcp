@@ -46,6 +46,22 @@ function ConvertFrom-Json {
         if ($AsHashtable) { ConvertTo-TestHashtable $value } else { $value }
     }
 }
+# Spies for the scheduled-task registration.  The guest must schedule the
+# watchdog BEFORE it mutates the fixture, so the harness records both events in
+# ONE ordered log; the test then reads the order out of that log.  A source-text
+# assertion cannot do this: it is satisfied by a COMMENTED-OUT registration.
+function New-ScheduledTaskAction {
+    param([string]$Execute, [string]$Argument)
+    return @{ Execute = $Execute; Argument = $Argument }
+}
+function New-ScheduledTaskTrigger {
+    param([switch]$Once, $At, $RepetitionInterval, $RepetitionDuration)
+    return @{ Once = [bool]$Once; At = $At }
+}
+function Register-ScheduledTask {
+    param([string]$TaskName, $Action, $Trigger, [string]$RunLevel, [string]$User, [switch]$Force)
+    Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('register:' + $TaskName)
+}
 try {
     & $AgentPath -Method $Method -Payload $Payload
     if (-not $?) { exit 1 }
@@ -77,6 +93,7 @@ def _stage_guest(
     fixture_script.write_text(
         """param([string]$Action, [string]$FixtureId)
 $statePath = '__FIXTURE_STATE__'
+Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('fixture:' + $Action)
 $actual = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
 if ($Action -eq 'Clear') {
     $actual = [ordered]@{ installed=$false; generation=$null; pass_through=$true; cleared=$true }
@@ -107,6 +124,7 @@ def _invoke_guest(
     manifest = data / "HyperV-Mcp" / "network-fault-manifest.json"
     env = os.environ.copy()
     env["ProgramData"] = str(data)
+    env["HYPERV_MCP_PROBE_ORDER_LOG"] = str(tmp_path / "order.log")
     env["HYPERV_MCP_NETFAULT_MANIFEST_SHA256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
     return subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -135,6 +153,37 @@ def _state(generation: int = 7, **changes: Any) -> dict[str, Any]:
 
 def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def test_apply_registers_the_watchdog_before_it_mutates_the_fixture(
+    powershell: str, tmp_path: Path,
+) -> None:
+    """The guest must schedule the watchdog BEFORE it mutates the fixture.
+
+    A crash between the fixture mutation and the registration would leave an
+    impaired guest with no supervisor, so the registration has to come first.
+    The assertion is BEHAVIOURAL: the staged harness spies on the
+    scheduled-task registration and on the fixture mutation and records both in
+    ONE ordered log, and this test reads the order out of that log.  A
+    source-text assertion cannot express this property, and one that merely
+    searched for the text would be satisfied by a COMMENTED-OUT registration.
+    """
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(generation=7, installed=False, pending_apply=False),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": 600, "attestation": {"verified": True}},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+    registration = "register:HyperV-Mcp-NetworkFault-Watchdog"
+    assert registration in order, order
+    assert "fixture:Apply" in order, order
+    assert order.index(registration) < order.index("fixture:Apply"), order
 
 
 def test_stale_pending_apply_clears_owned_fixture_and_persists(powershell: str, tmp_path: Path) -> None:
