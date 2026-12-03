@@ -1138,7 +1138,7 @@ class Store:
             cur = self._connect().execute(
                 "UPDATE network_fault_profiles SET owner = ?, vm_key = ?, desired_json = ?, "
                 "baseline_json = ?, ttl_s = ?, expires_at = ?, acknowledged = ?, state = 'applying', "
-                "updated_at = ? WHERE profile_id = ? AND claim_id = ? AND generation = ?",
+                "effective_json = '{}', updated_at = ? WHERE profile_id = ? AND claim_id = ? AND generation = ?",
                 (owner, vm_key, json.dumps(desired, sort_keys=True), json.dumps(baseline, sort_keys=True),
                  int(ttl_s), float(expires_at), int(acknowledged), now, profile_id, claim_id, int(generation)),
             )

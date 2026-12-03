@@ -171,8 +171,7 @@ class NativeBandwidthBackend:
             raise NetworkFaultInvalid("adapter is not a guest adapter", reason="invalid_target")
         self._selected[request.vm_key] = str(adapter_id)
         shared = request.vm_key in self.shared_vms
-        path = (f"native_hyperv_bandwidth:vm:{request.vm_key}" if shared else
-                f"native_hyperv_bandwidth:vm:{request.vm_key}:{adapter_id}")
+        path = f"native_hyperv_bandwidth:vm:{request.vm_key}:{adapter_id}"
         return ValidatedProfile({"adapter_id": adapter_id, "bits_per_s": cap}, path, shared)
 
     def baseline(self, desired: dict, *, request: FaultRequest, path_key: str) -> dict:
@@ -579,9 +578,10 @@ class NetworkFaultService:
         rows = store.lease_candidates_by_vm(vm_key, now, owner)
         return any(str(r[4]) == "lifecycle" for r in rows)
 
-    def _path_lease(self, path_key: str, owner: str, ttl_s: int) -> str:
+    def _path_lease(self, path_key: str, owner: str, ttl_s: int, *, lease_key: str = "") -> str:
         try:
-            return leases.acquire(self.cfg, path_key, [SCOPE], owner, ttl_s=ttl_s)[0].lease_id
+            return leases.acquire(
+                self.cfg, lease_key or path_key, [SCOPE], owner, ttl_s=ttl_s)[0].lease_id
         except leases.LeaseConflict as exc:
             raise NetworkFaultConflict("network fault path lease is held", reason="conflict") from exc
 
@@ -604,9 +604,20 @@ class NetworkFaultService:
         ttl_s = request.ttl_s if request.ttl_s is not None else self.cfg.leases.default_ttl_s
         if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s <= 0 or ttl_s > self.cfg.leases.max_ttl_s:
             raise NetworkFaultInvalid("ttl_s is outside the configured range", reason="invalid_bounds")
-        lease_id = self._path_lease(validated.path_key, request.owner, ttl_s)
+        native_shared = (
+            request.backend_id == NativeBandwidthBackend.backend_id and validated.shared)
+        lease_key = f"native_hyperv_bandwidth:vm:{request.vm_key}" if native_shared else ""
+        lease_id = self._path_lease(
+            validated.path_key, request.owner, ttl_s, lease_key=lease_key)
         try:
             existing = self._store().profile_by_path(request.backend_id, validated.path_key)
+            if native_shared and any(
+                    profile.vm_key == request.vm_key
+                    and profile.desired.get("adapter_id") != validated.desired.get("adapter_id")
+                    for profile in self.status(backend_id=request.backend_id, vm_key=request.vm_key)
+            ):
+                raise NetworkFaultConflict(
+                    "shared VM has an active profile on another adapter", reason="conflict")
             if existing and existing["state"] != STATE_CLEARED and existing["owner"] != request.owner and not request.acknowledge:
                 raise NetworkFaultConflict("shared network-fault path is occupied", reason="conflict")
             if existing and existing["quarantine"]:
@@ -616,7 +627,7 @@ class NetworkFaultService:
                 acknowledge=request.acknowledge, expected_generation=None, purpose="apply",
                 vm_key=request.vm_key, ttl_s=ttl_s,
             )
-            profile_id = claim["profile_id"]
+            profile_id = str(claim["profile_id"])
             generation = int(claim["generation"])
             baseline = json.loads(claim.get("baseline_json") or "{}")
             prior_generation = int(claim.get("prior_generation", 0))
@@ -648,6 +659,8 @@ class NetworkFaultService:
                 if not baseline or (
                         baseline_adapter_id is not None
                         and desired_adapter_id != baseline_adapter_id):
+                    # Shared native VMs are refused cross-adapter before claim; keep
+                    # re-capture as defence-in-depth for retained mismatched baselines.
                     baseline = backend.baseline(
                         validated.desired, request=request, path_key=validated.path_key)
                 self._store().profile_update_intent(profile_id, claim["claim_id"], owner=request.owner,
@@ -690,7 +703,12 @@ class NetworkFaultService:
         if backend is None:
             raise NetworkFaultDenied("backend is not registered", reason="unknown_backend")
         ttl_s = int(row["ttl_s"])
-        lease_id = self._path_lease(path_key, owner, ttl_s)
+        shared_native = (
+            backend_id == NativeBandwidthBackend.backend_id
+            and str(row["vm_key"]) in getattr(backend, "shared_vms", ()))
+        lease_key = (
+            f"native_hyperv_bandwidth:vm:{row['vm_key']}" if shared_native else "")
+        lease_id = self._path_lease(path_key, owner, ttl_s, lease_key=lease_key)
         try:
             claim = self._store().profile_claim_path(backend_id, path_key, owner=owner,
                 acknowledge=False, expected_generation=generation, purpose=purpose,
@@ -731,11 +749,15 @@ class NetworkFaultService:
                                 effective = backend.readback(
                                     profile.desired, request=request, path_key=path_key,
                                     generation=generation,
+                                    **({"baseline": profile.baseline}
+                                       if backend_id == NativeBandwidthBackend.backend_id else {}),
                                 )
                         else:
                             effective = backend.readback(
                                 profile.desired, request=request, path_key=path_key,
                                 generation=generation,
+                                **({"baseline": profile.baseline}
+                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
                             )
                 elif observed.get("state") == STATE_CLEARED:
                     if profile.state == STATE_CLEARED and purpose == "reconcile":
