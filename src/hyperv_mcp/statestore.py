@@ -669,6 +669,15 @@ class StateStoreError(RuntimeError):
     """Raised when the state store cannot be opened or is the wrong version."""
 
 
+class ProfileConflict(StateStoreError):
+    """A profile claim was refused because another profile owns the same scope.
+
+    Distinct from the generic StateStoreError so the service can refuse with
+    the reason that actually applies: a path occupied by another profile is a
+    CONFLICT, not a store failure.
+    """
+
+
 @dataclass(frozen=True)
 class JobRow:
     """The persisted projection of a guest job. Never carries a secret."""
@@ -1038,11 +1047,43 @@ class Store:
             rows = self._connect().execute(sql, params).fetchall()
         return [self._profile_dict(row) for row in rows]
 
+    def profile_vm_conflict(
+        self, backend_id: str, vm_key: str, path_key: str,
+    ) -> dict[str, Any] | None:
+        """The other path on the same VM that still holds a fault, or None.
+
+        The predicate for a VM whose adapters are shared: a profile on a
+        DIFFERENT path of the same backend and VM blocks a new apply until it
+        is settled.  A CLEARED row says its path was restored, so it does not
+        block; every other state (applying, applied, partial, unknown) means
+        the VM's fault state is not settled, so it blocks - fail closed.
+
+        The path key names the adapter, so "another path" is "another
+        adapter" for the backends that scope a path per adapter.
+        """
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles "
+                "WHERE backend_id = ? AND vm_key = ? AND path_key <> ? AND state <> 'cleared' "
+                "ORDER BY created_at, profile_id LIMIT 1",
+                (backend_id, vm_key, path_key),
+            ).fetchone()
+        return self._profile_dict(row) if row is not None else None
+
     def profile_claim_path(
         self, backend_id: str, path_key: str, *, owner: str, acknowledge: bool,
         expected_generation: int | None, purpose: str, vm_key: str, ttl_s: int,
+        exclusive_vm: bool = False,
     ) -> dict[str, Any]:
-        """Atomically reserve a profile path and advance generation only on apply."""
+        """Atomically reserve a profile path and advance generation only on apply.
+
+        With `exclusive_vm` the claim also refuses when another path of the
+        same backend and VM still holds a fault.  The refusal is decided inside
+        this transaction, so the check and the claim are one serialized
+        read/write pair: two concurrent callers - including two with the SAME
+        owner, which the lease layer cannot serialize - cannot both read an
+        empty VM and then claim two paths.
+        """
         if purpose not in {"apply", "clear", "expire", "reconcile"}:
             raise ValueError("invalid profile claim purpose")
         now = self.now()
@@ -1050,6 +1091,11 @@ class Store:
         profile_id = secrets.token_urlsafe(18)
         expired_reservation = False
         with self.transaction():
+            if exclusive_vm and purpose == "apply":
+                conflict = self.profile_vm_conflict(backend_id, vm_key, path_key)
+                if conflict is not None:
+                    raise ProfileConflict(
+                        "shared VM has an active profile on another adapter")
             row = self._connect().execute(
                 "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles "
                 "WHERE backend_id = ? AND path_key = ?", (backend_id, path_key),

@@ -611,21 +611,20 @@ class NetworkFaultService:
             validated.path_key, request.owner, ttl_s, lease_key=lease_key)
         try:
             existing = self._store().profile_by_path(request.backend_id, validated.path_key)
-            if native_shared and any(
-                    profile.vm_key == request.vm_key
-                    and profile.desired.get("adapter_id") != validated.desired.get("adapter_id")
-                    for profile in self.status(backend_id=request.backend_id, vm_key=request.vm_key)
-            ):
-                raise NetworkFaultConflict(
-                    "shared VM has an active profile on another adapter", reason="conflict")
             if existing and existing["state"] != STATE_CLEARED and existing["owner"] != request.owner and not request.acknowledge:
                 raise NetworkFaultConflict("shared network-fault path is occupied", reason="conflict")
             if existing and existing["quarantine"]:
                 raise NetworkFaultConflict("network-fault path is quarantined", reason="conflict")
+            # The shared-VM exclusivity is decided INSIDE the claim's own store
+            # transaction, so the check and the claim are one serialized
+            # read/write pair whoever the owner is.  It cannot ride on the
+            # lease: the lease's conflict probe deliberately excludes the
+            # caller's OWN leases, so two concurrent operations from the same
+            # owner never see one another.
             claim = self._store().profile_claim_path(
                 request.backend_id, validated.path_key, owner=request.owner,
                 acknowledge=request.acknowledge, expected_generation=None, purpose="apply",
-                vm_key=request.vm_key, ttl_s=ttl_s,
+                vm_key=request.vm_key, ttl_s=ttl_s, exclusive_vm=native_shared,
             )
             profile_id = str(claim["profile_id"])
             generation = int(claim["generation"])
@@ -681,6 +680,8 @@ class NetworkFaultService:
             row = self._store().profile_by_path(request.backend_id, validated.path_key)
             assert row is not None
             return self._profile(row)
+        except statestore.ProfileConflict as exc:
+            raise NetworkFaultConflict(str(exc), reason="conflict") from exc
         except (leases.LeaseConflict, statestore.StateStoreError) as exc:
             if isinstance(exc, NetworkFaultError):
                 raise

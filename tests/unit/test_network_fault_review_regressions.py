@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -723,3 +724,169 @@ def test_native_interrupted_takeover_recovery_verifies_nonzero_baseline(
     assert finalized["claim_id"] == ""
     assert finalized["prior_generation"] == 0
     assert json.loads(finalized["prior_effect_json"]) == {}
+
+
+def _shared_vm_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A shared native VM with two adapters, and the store it runs on."""
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    host = _NativeHost({
+        VM: [
+            {"adapter_id": "nic-a", "name": "nic-a"},
+            {"adapter_id": "nic-b", "name": "nic-b"},
+        ],
+    })
+    service, _backend = _native_service(cfg, host, shared_vms=(VM,))
+    return cfg, store, host, service
+
+
+def _seed_profile(store: statestore.Store, adapter_id: str, state: str) -> dict:
+    """A durable profile row for one adapter, left in the given state."""
+    path_key = f"native_hyperv_bandwidth:vm:{VM}:{adapter_id}"
+    claim = store.profile_claim_path(
+        "native_hyperv_bandwidth", path_key, owner=OWNER, acknowledge=False,
+        expected_generation=None, purpose="apply", vm_key=VM, ttl_s=60)
+    if state != "applying":
+        store.profile_finalize(
+            claim["profile_id"], claim["claim_id"], int(claim["generation"]), state,
+            desired={"adapter_id": adapter_id, "bits_per_s": 100_000},
+            baseline={"adapter_id": adapter_id, "bits_per_s": None},
+            effective={"state": state, "adapter_id": adapter_id},
+            expires_at=store.now() + 60, quarantine=state == "unknown")
+    return claim
+
+
+def test_shared_vm_refuses_another_adapter_for_the_same_owner(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same owner cannot claim a second adapter of a shared VM either."""
+    _cfg_, store, host, service = _shared_vm_service(tmp_path, monkeypatch)
+    service.apply(_native_request(adapter_id="nic-a"))
+    writes_before = len(host.mutations)
+    with pytest.raises(networkfault.NetworkFaultConflict) as refused:
+        service.apply(_native_request(adapter_id="nic-b"))
+    assert refused.value.reason == "conflict"
+    assert len(host.mutations) == writes_before
+    assert store.profile_by_path(
+        "native_hyperv_bandwidth", f"native_hyperv_bandwidth:vm:{VM}:nic-b") is None
+
+
+@pytest.mark.parametrize("state", ["applying", "applied", "partial", "unknown"])
+def test_shared_vm_refuses_another_adapter_while_a_fault_is_unsettled(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    """Every unsettled state blocks another adapter; only a settled one does not."""
+    _cfg_, store, host, service = _shared_vm_service(tmp_path, monkeypatch)
+    _seed_profile(store, "nic-a", state)
+    writes_before = len(host.mutations)
+    with pytest.raises(networkfault.NetworkFaultConflict) as refused:
+        service.apply(_native_request(adapter_id="nic-b"))
+    assert refused.value.reason == "conflict"
+    assert len(host.mutations) == writes_before
+    assert store.profile_by_path(
+        "native_hyperv_bandwidth", f"native_hyperv_bandwidth:vm:{VM}:nic-b") is None
+
+
+def test_shared_vm_cleared_adapter_does_not_block_a_later_adapter(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cleared adapter is restored, so it must not keep the shared VM unusable."""
+    _cfg_, store, host, service = _shared_vm_service(tmp_path, monkeypatch)
+    applied = service.apply(_native_request(adapter_id="nic-a"))
+    cleared = service.clear(
+        backend_id=networkfault.NativeBandwidthBackend.backend_id,
+        path_key=applied.path_key, owner=OWNER, generation=applied.generation, confirm=True)
+    assert cleared.state == networkfault.STATE_CLEARED
+
+    writes_before = len(host.mutations)
+    profile = service.apply(_native_request(adapter_id="nic-b"))
+    assert profile.state == networkfault.STATE_APPLIED
+    assert profile.desired["adapter_id"] == "nic-b"
+    assert len(host.mutations) == writes_before + 1
+
+
+def test_shared_vm_recovery_is_not_blocked_by_the_exclusivity(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exclusivity guards an APPLY; a recovery of another adapter still runs."""
+    _cfg_, store, host, service = _shared_vm_service(tmp_path, monkeypatch)
+    claim_a = _seed_profile(store, "nic-a", "applied")
+    _seed_profile(store, "nic-b", "unknown")
+    path_a = f"native_hyperv_bandwidth:vm:{VM}:nic-a"
+    row = store.profile_by_path("native_hyperv_bandwidth", path_a)
+    assert row is not None and row["owner"] == OWNER
+    cleared = service.clear(
+        backend_id=networkfault.NativeBandwidthBackend.backend_id,
+        path_key=path_a, owner=OWNER, generation=int(claim_a["generation"]), confirm=True)
+    assert cleared.state == networkfault.STATE_CLEARED
+
+
+def test_shared_vm_serializes_concurrent_same_owner_applies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two concurrent applies from the SAME owner must not both reach the host.
+
+    The first operation is paused after it has READ the exclusivity check and
+    before it claims, so the second one would read an empty VM if the check and
+    the claim were not one transaction.  The pause ends when the second
+    operation has claimed - which is what an unserialized implementation does -
+    or after a short timeout, which is what happens when the claim is correctly
+    serialized behind the first operation's transaction.
+    """
+    _cfg_, store, host, service = _shared_vm_service(tmp_path, monkeypatch)
+    original_list = store.profile_list
+    # The store-side predicate is what the fixed implementation reads; an
+    # implementation that decides the exclusivity in the service reads the
+    # profile list instead.  The pin pauses after whichever read it observes,
+    # so it bites both shapes.
+    original_conflict = getattr(store, "profile_vm_conflict", None)
+    original_claim = store.profile_claim_path
+    paused = threading.Event()
+    claimed = threading.Event()
+    resume = threading.Event()
+
+    def pause_after_read() -> None:
+        if not paused.is_set():
+            paused.set()
+            resume.wait(10)
+
+    def pausing_list(*args, **kwargs):
+        rows = original_list(*args, **kwargs)
+        pause_after_read()
+        return rows
+
+    def pausing_conflict(*args, **kwargs):
+        conflict = original_conflict(*args, **kwargs)
+        pause_after_read()
+        return conflict
+
+    def signalling_claim(*args, **kwargs):
+        result = original_claim(*args, **kwargs)
+        claimed.set()
+        return result
+
+    monkeypatch.setattr(store, "profile_list", pausing_list)
+    if original_conflict is not None:
+        monkeypatch.setattr(store, "profile_vm_conflict", pausing_conflict)
+    monkeypatch.setattr(store, "profile_claim_path", signalling_claim)
+
+    results: dict[str, str] = {}
+
+    def run(name: str, adapter_id: str) -> None:
+        try:
+            service.apply(_native_request(adapter_id=adapter_id))
+        except networkfault.NetworkFaultError:
+            results[name] = "refused"
+        else:
+            results[name] = "applied"
+
+    first = threading.Thread(target=run, args=("first", "nic-a"))
+    first.start()
+    assert paused.wait(10), "the first apply never reached the exclusivity check"
+    second = threading.Thread(target=run, args=("second", "nic-b"))
+    second.start()
+    claimed.wait(2)
+    resume.set()
+    first.join(30)
+    second.join(30)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert sorted(results.values()) == ["applied", "refused"], results
+    assert len(host.mutations) == 1, host.mutations
+    profiles = service.status(backend_id="native_hyperv_bandwidth", vm_key=VM)
+    assert len(profiles) == 1, profiles

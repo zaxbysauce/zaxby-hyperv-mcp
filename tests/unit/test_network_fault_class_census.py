@@ -309,9 +309,17 @@ def test_census_counts_and_reviewed_broad_matches():
         ("src/hyperv_mcp/uia.py", "_ps_guest_text"),
         ("src/hyperv_mcp/vmident.py", "_run"),
     }
+    # The two P4 matches are the SAME two writes as before the shared-VM
+    # exclusivity moved into the claim's own transaction: the expired
+    # reservation's quarantine UPDATE inside `profile_claim_path` and the
+    # ops status write in `op_transition`.  Neither match was added, removed
+    # or re-classified - both line numbers moved because `statestore.py` grew
+    # the exclusivity predicate above them, so the pin is re-disposed to the
+    # measured lines.  The structural assertion below is the real guard: the
+    # non-generation write must stay inside the serialized transaction.
     assert {(row["symbol"], row["line"]) for row in hits["P4"]} == {
-        ("profile_claim_path", 1083),
-        ("op_transition", 1650),
+        ("profile_claim_path", 1129),
+        ("op_transition", 1696),
     }
     store_source = (SRC / "statestore.py").read_text(encoding="utf-8")
     claim_start = store_source.index("def profile_claim_path(")
