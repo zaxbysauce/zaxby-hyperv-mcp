@@ -11,7 +11,7 @@ reported below (issue #143).
 | trace | pairs | OK | CHANGED | verify-checkpoint |
 |---|---:|---:|---:|---|
 | 10-agent-identity-audit-correlation | 12 | 12 | 0 | clean |
-| 102-103-104-105-network-fault-capability | 51 | 51 | 0 | clean |
+| 102-103-104-105-network-fault-capability | 63 | 63 | 0 | clean |
 | 11-job-relay-ownership | 12 | 12 | 0 | clean |
 | 115-86-71-60-collated | 9 | 9 | 0 | clean |
 | 12-remote-hyperv-host | 7 | 7 | 0 | clean |
