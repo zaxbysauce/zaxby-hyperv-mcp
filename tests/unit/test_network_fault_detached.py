@@ -304,6 +304,19 @@ def test_network_fault_clear_idempotency_key_replays_without_a_second_clear(
     # wrong payload with the `replayed` flag set would satisfy the two
     # assertions above, so the replayed response must carry the same profile
     # the first call produced.
+    #
+    # The FIRST response's identity fields are asserted PRESENT before they are
+    # compared.  Comparing two possibly-absent fields proves nothing: `None ==
+    # None` passes, so a replay carrying only `replayed: true` and a cleared
+    # state would satisfy the comparison if the first response omitted them
+    # too.  Asserting the first response carries the expected profile id and
+    # path makes the comparison meaningful.
+    assert first.get("profile_id") == "profile-1", (
+        f"the first call must return the applied profile; got {json.dumps(first)[:300]}"
+    )
+    assert first.get("path_key") == "native_hyperv_bandwidth:vm:test-vm:nic-a", (
+        f"the first call must return the named path; got {json.dumps(first)[:300]}"
+    )
     assert second.get("profile_id") == first.get("profile_id"), (
         "the replayed response must carry the stored profile; "
         f"first {json.dumps(first)[:200]} second {json.dumps(second)[:200]}"
