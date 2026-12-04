@@ -28,7 +28,8 @@ from typing import Any
 
 import pytest
 
-from hyperv_mcp import networkfault, server as server_module
+from hyperv_mcp import networkfault
+from hyperv_mcp import server as server_module
 
 CONFIG_DOC = {
     "allowed_vm_patterns": ["test-*"],
