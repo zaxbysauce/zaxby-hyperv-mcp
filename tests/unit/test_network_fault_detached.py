@@ -288,7 +288,8 @@ def test_network_fault_clear_idempotency_key_replays_without_a_second_clear(
     monkeypatch.setattr(mod, "_NETWORK_FAULT_SERVICE", fake)
     mcp = mod.get_mcp()
 
-    _call(mcp, "hyperv_network_fault_clear", _clear_args(idempotency_key="nf-clear-1"))
+    first = _call(mcp, "hyperv_network_fault_clear",
+                  _clear_args(idempotency_key="nf-clear-1"))
     second = _call(mcp, "hyperv_network_fault_clear",
                    _clear_args(idempotency_key="nf-clear-1"))
 
@@ -298,4 +299,20 @@ def test_network_fault_clear_idempotency_key_replays_without_a_second_clear(
     )
     assert second.get("replayed") is True, (
         f"the second call must be marked replayed; got {json.dumps(second)[:300]}"
+    )
+    # The STORED RESULT, not just the marker: a replay that returned an empty or
+    # wrong payload with the `replayed` flag set would satisfy the two
+    # assertions above, so the replayed response must carry the same profile
+    # the first call produced.
+    assert second.get("profile_id") == first.get("profile_id"), (
+        "the replayed response must carry the stored profile; "
+        f"first {json.dumps(first)[:200]} second {json.dumps(second)[:200]}"
+    )
+    assert second.get("path_key") == first.get("path_key"), (
+        "the replayed response must carry the stored path; "
+        f"first {json.dumps(first)[:200]} second {json.dumps(second)[:200]}"
+    )
+    assert second.get("state") == networkfault.STATE_CLEARED, (
+        "the replayed response must carry the cleared state; "
+        f"got {second.get('state')!r}"
     )
