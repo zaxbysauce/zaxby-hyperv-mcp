@@ -459,3 +459,111 @@ def test_watchdog_skips_cleared_profile_and_preserves_cleared_state(
     row = store.profile_by_path("windivert", applied.path_key)
     assert row is not None and row["state"] == networkfault.STATE_CLEARED
     assert row["quarantine"] == 0
+
+
+class _NativeHost:
+    """The native backend's host seam: an adapter inventory and a bandwidth cap.
+
+    Two adapters on ONE VM give two independent native paths, so a test can
+    hold one of them busy and still show that the other is recovered.
+    """
+
+    def __init__(self, adapters: dict[str, list[dict[str, str]]]) -> None:
+        self._adapters = adapters
+        self.bandwidth: dict[tuple[str, str], int | None] = {}
+
+    def adapters(self, vm_key: str) -> list[dict[str, str]]:
+        return list(self._adapters.get(vm_key, []))
+
+    def read_bandwidth(self, vm_key: str, adapter_id: str) -> dict[str, Any]:
+        return {"bits_per_s": self.bandwidth.get((vm_key, adapter_id))}
+
+    def write_bandwidth(self, vm_key: str, adapter_id: str,
+                        bits_per_s: int | None) -> dict[str, Any]:
+        if bits_per_s is None:
+            self.bandwidth.pop((vm_key, adapter_id), None)
+        else:
+            self.bandwidth[(vm_key, adapter_id)] = bits_per_s
+        return {}
+
+
+def test_watchdog_treats_a_live_profile_reservation_as_a_retryable_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live store reservation is a retryable skip, not a fatal error.
+
+    The watchdog owns expiry and reconciliation from durable state, so a
+    profile another caller is mutating RIGHT NOW must not stop it.  The
+    contention is reported as the DOMAIN's conflict - so every per-profile
+    handler skips it and the next sweep retries it - and the OTHER profile is
+    still recovered in the same sweep.
+
+    The store raises its own `StateStoreError` for a live reservation.  That
+    error is a sibling of the domain's `NetworkFaultError`, not a subclass, so
+    if the recovery path lets it escape the watchdog dies on an ordinary
+    concurrent mutation and strands every other profile.
+    """
+    cfg = _cfg(tmp_path)
+    clock = _Clock()
+    statestore.open(str(cfg.state_db_path)).close()
+    store = statestore.Store(str(cfg.state_db_path), clock=clock)
+    monkeypatch.setattr(statestore, "store_for", lambda *_args, **_kwargs: store)
+
+    host = _NativeHost({VM: [{"adapter_id": "nic-a"}, {"adapter_id": "nic-b"}]})
+    baseline = 5_000_000
+    host.bandwidth[(VM, "nic-a")] = baseline
+    host.bandwidth[(VM, "nic-b")] = baseline
+    backend = networkfault.NativeBandwidthBackend(host=host)
+    service = networkfault.NetworkFaultService(
+        cfg, backends={"native_hyperv_bandwidth": backend})
+
+    def _apply(adapter_id: str, bits_per_s: int) -> networkfault.NetworkFaultProfile:
+        return service.apply(networkfault.FaultRequest(
+            backend_id="native_hyperv_bandwidth", vm_key=VM, owner=OWNER,
+            desired={"adapter_id": adapter_id, "bits_per_s": bits_per_s},
+            confirm=True, ttl_s=60))
+
+    busy = _apply("nic-a", 1_000_000)
+    other = _apply("nic-b", 2_000_000)
+
+    # Another caller holds a LIVE reservation on the busy profile's path and
+    # has not finalized it.
+    store.profile_claim_path(
+        "native_hyperv_bandwidth", busy.path_key, owner=OWNER, acknowledge=False,
+        expected_generation=None, purpose="expire", vm_key=VM, ttl_s=300)
+
+    # Both profiles are now expired, so the watchdog wants to recover them.
+    clock.now += 120
+
+    # The contention is the DOMAIN's conflict, so every per-profile handler
+    # skips it.  If the store's own error escaped instead, this call would
+    # raise `StateStoreError`, which is NOT a `NetworkFaultError`.
+    with pytest.raises(networkfault.NetworkFaultError):
+        service.reconcile_profile(
+            backend_id="native_hyperv_bandwidth", path_key=busy.path_key)
+
+    class StopLoop(Exception):
+        pass
+
+    monkeypatch.setattr(Config, "load", staticmethod(lambda: cfg))
+    monkeypatch.setattr(networkfault.credentials, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault.pswindows, "init", lambda *_args: None)
+    monkeypatch.setattr(auditlog, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault, "build_service", lambda _cfg: service)
+    monkeypatch.setattr(networkfault.time, "sleep",
+                        lambda _interval: (_ for _ in ()).throw(StopLoop()))
+
+    # The watchdog survives the busy profile and completes a sweep.
+    with pytest.raises(StopLoop):
+        networkfault.watchdog_main()
+
+    # The busy profile was SKIPPED, not recovered and not corrupted.
+    busy_row = store.profile_by_path("native_hyperv_bandwidth", busy.path_key)
+    assert busy_row is not None
+    assert busy_row["state"] != networkfault.STATE_CLEARED
+    assert host.bandwidth[(VM, "nic-a")] == 1_000_000
+
+    # The OTHER profile was still recovered in the same sweep.
+    other_row = store.profile_by_path("native_hyperv_bandwidth", other.path_key)
+    assert other_row is not None and other_row["state"] == networkfault.STATE_CLEARED
+    assert host.bandwidth[(VM, "nic-b")] == baseline

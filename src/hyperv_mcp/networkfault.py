@@ -821,6 +821,18 @@ class NetworkFaultService:
             result = self._store().profile_get(profile.profile_id)
             assert result is not None
             return self._profile(result)
+        except statestore.ProfileConflict as exc:
+            raise NetworkFaultConflict(str(exc), reason="conflict") from exc
+        except (leases.LeaseConflict, statestore.StateStoreError) as exc:
+            # A profile another caller is mutating RIGHT NOW carries a live
+            # store reservation.  That is expected contention, not a failure of
+            # this recovery: it is reported as the domain's own conflict, so
+            # every per-profile handler SKIPS this profile and the next sweep
+            # retries it.  Letting the store's error escape would terminate
+            # the watchdog and strand the other profiles.
+            if isinstance(exc, NetworkFaultError):
+                raise
+            raise NetworkFaultConflict("network-fault path claim conflicted", reason="conflict") from exc
         finally:
             self._release_lease(lease_id, owner)
 
@@ -993,13 +1005,26 @@ def watchdog_main() -> int:
     service = build_service(cfg)
     interval = max(1, int(cfg.network_fault.watchdog_interval_s))
     while True:
-        service.expire()
-        for profile in service.status():
+        # The watchdog owns expiry and reconciliation from durable state, so it
+        # must OUTLIVE a profile it cannot recover right now.  A profile that
+        # another caller is mutating (its store reservation is live), or one
+        # whose recovery fails, is SKIPPED for this sweep and retried by the
+        # next one; it must never terminate the watchdog or stop the other
+        # profiles from being recovered.
+        try:
+            service.expire()
+        except (NetworkFaultError, statestore.StateStoreError):
+            pass
+        try:
+            candidates = service.status()
+        except (NetworkFaultError, statestore.StateStoreError):
+            candidates = []
+        for profile in candidates:
             if profile.state == STATE_CLEARED:
                 continue
             try:
                 service.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
-            except NetworkFaultError:
+            except (NetworkFaultError, statestore.StateStoreError):
                 continue
         time.sleep(interval)
 
