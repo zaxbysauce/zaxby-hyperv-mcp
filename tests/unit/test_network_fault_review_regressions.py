@@ -549,6 +549,68 @@ def test_shared_native_vm_serializes_different_adapters(tmp_path: Path, monkeypa
     assert lease_keys == [f"native_hyperv_bandwidth:vm:{VM}"] * 3
 
 
+def test_unacknowledged_peer_mutation_is_refused_before_the_durable_claim(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused peer mutation is an ADMISSION decision: nothing durable moves.
+
+    The shared-path conflict is decided BEFORE the durable claim, so a refused
+    peer's apply must leave the owner's profile row byte-for-byte as it was - not
+    only its owner, but its generation, its state, its intent and its recorded
+    effect - and must not have entered the claim at all.  A refusal that advanced
+    the generation or replaced the intent would still refuse, still write no
+    adapter and still leave the owner unchanged, and the profile would be
+    corrupt.
+
+    The claim is spied on because the refusal exists at two levels: an early
+    service-level check and the store's own in-transaction backstop.  They are
+    the same condition, so the refusal ALONE cannot tell them apart - but the
+    early one is observable, because the store's claim is never entered.
+    """
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    host = _NativeHost({VM: [{"adapter_id": "nic-a", "name": "nic-a"}]})
+    service, _backend = _native_service(cfg, host, shared_vms=(VM,))
+
+    owner_profile = service.apply(_native_request(adapter_id="nic-a"))
+    path_key = owner_profile.path_key
+    before = store.profile_by_path("native_hyperv_bandwidth", path_key)
+    assert before is not None, "the owner's profile must be durable"
+    snapshot = dict(before)
+    writes_before = len(host.mutations)
+
+    claims: list[tuple] = []
+    real_claim = statestore.Store.profile_claim_path
+
+    def spy_claim(self, *args, **kwargs):
+        claims.append((args, kwargs))
+        return real_claim(self, *args, **kwargs)
+
+    monkeypatch.setattr(statestore.Store, "profile_claim_path", spy_claim)
+
+    with pytest.raises(networkfault.NetworkFaultConflict) as refused:
+        service.apply(_native_request(adapter_id="nic-a", owner="peer-owner"))
+    assert refused.value.reason == "conflict"
+
+    assert not claims, (
+        f"the shared-path conflict must be decided before the durable claim, "
+        f"but the claim was entered {len(claims)} time(s)")
+    assert len(host.mutations) == writes_before, (
+        f"a refused peer mutation must write no adapter, got "
+        f"{host.mutations[writes_before:]}")
+    after = store.profile_by_path("native_hyperv_bandwidth", path_key)
+    assert after is not None, "the owner's profile must still be there"
+    changed = [(key, snapshot.get(key), after.get(key))
+               for key in sorted(set(snapshot) | set(after))
+               if snapshot.get(key) != after.get(key)]
+    assert not changed, (
+        f"a refused peer mutation must change no durable column, changed {changed}")
+    assert after["generation"] == snapshot["generation"]
+    assert after["state"] == snapshot["state"]
+    assert after["owner"] == snapshot["owner"]
+    assert after["desired_json"] == snapshot["desired_json"]
+    assert after["effective_json"] == snapshot["effective_json"]
+
+
 def test_native_baseline_read_failure_finalizes_unknown_without_writing(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class UnreadableBaselineHost(_NativeHost):
