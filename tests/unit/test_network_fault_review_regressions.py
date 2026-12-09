@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from hyperv_mcp import networkfault, statestore
+from hyperv_mcp import leases, networkfault, statestore
 from hyperv_mcp.config import Config
 
 VM = "e953c649-1234-5678-9abc-def012345678"
@@ -952,3 +952,50 @@ def test_shared_vm_serializes_concurrent_same_owner_applies(
     assert len(host.mutations) == 1, host.mutations
     profiles = service.status(backend_id="native_hyperv_bandwidth", vm_key=VM)
     assert len(profiles) == 1, profiles
+
+
+def test_a_live_network_fault_path_lease_refuses_a_foreign_lifecycle_acquire(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lease layer's REVERSE exclusion is behavioural, not merely present.
+
+    `leases.acquire` carries two arms. A `network_fault` acquire is refused while a
+    `lifecycle` lease is live on the owning VM (lines 341-350) — that direction is
+    pinned by the frozen C18. A `lifecycle` acquire is refused while a `network_fault`
+    row is live on that VM (lines 351-357) — and until now NOTHING asserted it: the
+    Phase 4.5 review's mutant M29-R50 deleted the whole arm and the selected suite
+    stayed green (55 passed, 0 failed, 0 errors), which is dead code wearing the costume
+    of an invariant.
+
+    This is a behavioural pin, not a source-text one: it drives the real acquire path
+    and observes the refusal. Deleting the arm fails here.
+
+    The requester must be a DIFFERENT agent from the fault holder. The repo's lease
+    model never lets an identity block itself (``leases.conflicts`` arm 3 and the owner
+    filter in ``statestore.lease_candidates_by_scope``), so a same-owner pin would pass
+    for the wrong reason and the mutant would survive it too.
+    """
+    cfg = _cfg(tmp_path)
+    _store(monkeypatch, cfg)
+    # A VM-scoped path key: `leases._path_vm` recovers the owning VM from the ":vm:"
+    # marker, and that mapping is what lets a path-keyed fault row block a VM-keyed
+    # lifecycle acquire. Without the marker the reverse arm cannot see the row at all.
+    path_key = f"native_hyperv_bandwidth:vm:{VM}:nic-a"
+    requester = "review-lifecycle-requester"
+
+    granted = leases.acquire(cfg, path_key, ["network_fault"], OWNER)
+    assert granted, "the fault-side lease must be granted before its blocking power is tested"
+
+    # Negative control: a foreign lifecycle acquire on the OWNING VM is refused, and the
+    # refusal names the fault holder and the fault scope rather than being anonymous.
+    with pytest.raises(leases.LeaseConflict) as refused:
+        leases.acquire(cfg, VM, ["lifecycle"], requester)
+    assert refused.value.holder_agent == OWNER, refused.value.holder_agent
+    assert "network_fault" in refused.value.scopes, refused.value.scopes
+    assert refused.value.expires_at > 0, refused.value.expires_at
+
+    # Positive control: the refusal is THIS row's doing and nothing else. Once it is
+    # released, the identical lifecycle acquire must succeed — so the negative leg above
+    # cannot be passing because lifecycle acquires are broken outright.
+    leases.release(cfg, granted[0].lease_id, OWNER)
+    allowed = leases.acquire(cfg, VM, ["lifecycle"], requester)
+    assert allowed, "the lifecycle acquire must be permitted once no fault row is live"
