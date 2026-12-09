@@ -40,6 +40,22 @@ function Read-State {
     if (Test-Path -LiteralPath $StatePath) { return Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json -AsHashtable }
     return @{ template_id=''; generation=0; installed=$false; pass_through=$true; lease_expires=0; ttl_expires=0; service_name='' }
 }
+function Get-Sha256Hex($Path) {
+    # .NET hashing, not Get-FileHash: cmdlet autodiscovery can fail on
+    # runners whose inherited PSModulePath does not carry the host module
+    # directories (observed on the CI windows-2025 image, "Unit tests (no
+    # Hyper-V)"), and the same .NET pattern is what uia_helper.ps1 uses.
+    # Encoding matches the repo's canonical cross-language hash form
+    # (lowercase hex SHA-256).
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString(
+            $sha.ComputeHash([System.IO.File]::ReadAllBytes([string]$Path))
+        ).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
 function Save-State($State) {
     $directory = Split-Path -Parent $StatePath
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
@@ -50,7 +66,7 @@ function Save-State($State) {
 function Read-Manifest {
     if (-not (Test-Path -LiteralPath $ManifestPath)) { throw 'Signed network-fault manifest is unavailable' }
     $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json -AsHashtable
-    $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ManifestPath).Hash.ToLowerInvariant()
+    $manifestHash = (Get-Sha256Hex $ManifestPath)
     $expected = [Environment]::GetEnvironmentVariable('HYPERV_MCP_NETFAULT_MANIFEST_SHA256')
     if (-not $expected -or $manifestHash -ne $expected.ToLowerInvariant()) { throw 'Network-fault manifest signature hash is not verified' }
     return $manifest
@@ -67,7 +83,7 @@ function Invoke-Fixture($Template, $Action) {
     $filterPath = [string]$Template.filter_path
     $fixtureHash = [string]$Template.fixture_sha256
     if (-not $filterPath -or -not $fixtureHash -or -not (Test-Path -LiteralPath $filterPath)) { throw 'Signed fixture script is unavailable' }
-    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $filterPath).Hash.ToLowerInvariant()
+    $actualHash = (Get-Sha256Hex $filterPath)
     if ($actualHash -ne $fixtureHash.ToLowerInvariant()) { throw 'Signed fixture script hash does not match the manifest' }
     $result = & $filterPath -Action $Action -FixtureId ([string]$Template.fixture_id)
     if (-not $?) { throw 'Signed fixture operation failed' }
@@ -85,7 +101,7 @@ switch ($Method) {
         $hash = ''
         $verified = $false
         if (Test-Path -LiteralPath $PSCommandPath) {
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()
+            $hash = (Get-Sha256Hex $PSCommandPath)
             $expected = [Environment]::GetEnvironmentVariable('HYPERV_MCP_NETFAULT_AGENT_SHA256')
             $verified = [bool]$expected -and $hash -eq $expected.ToLowerInvariant()
         }
