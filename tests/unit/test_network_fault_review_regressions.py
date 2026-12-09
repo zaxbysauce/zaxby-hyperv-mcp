@@ -999,3 +999,70 @@ def test_a_live_network_fault_path_lease_refuses_a_foreign_lifecycle_acquire(
     leases.release(cfg, granted[0].lease_id, OWNER)
     allowed = leases.acquire(cfg, VM, ["lifecycle"], requester)
     assert allowed, "the lifecycle acquire must be permitted once no fault row is live"
+
+
+def test_a_live_network_fault_path_lease_refuses_a_foreign_lifecycle_call_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The call-row path carries the same reverse exclusion as acquire.
+
+    Every lease-gated lifecycle tool call goes through `vm_lock`, which inserts
+    its own call row via `leases.begin_call_row`. The `elif scope == LIFECYCLE`
+    arm there is the PRODUCTION enforcement of "a live VM-scoped fault lease
+    blocks lifecycle work": the `acquire`-path arm pinned above never runs on
+    this path. Phase 4.6 finding FC-6: nothing pinned it — deleting the arm
+    left the whole selected suite green.
+
+    The requester is a different agent from the fault holder (the lease model
+    never lets an identity block itself), and the positive control releases the
+    fault row and repeats the call-row insert so the negative leg cannot be
+    passing because lifecycle call rows are refused outright.
+    """
+    cfg = _cfg(tmp_path)
+    _store(monkeypatch, cfg)
+    path_key = f"native_hyperv_bandwidth:vm:{VM}:nic-a"
+    requester = "review-callrow-requester"
+
+    granted = leases.acquire(cfg, path_key, ["network_fault"], OWNER)
+    assert granted, "the fault-side lease must be granted before its blocking power is tested"
+
+    with pytest.raises(leases.LeaseConflict) as refused:
+        leases.begin_call_row(cfg, VM, "lifecycle", False, requester)
+    assert refused.value.holder_agent == OWNER, refused.value.holder_agent
+    assert "network_fault" in refused.value.scopes, refused.value.scopes
+
+    leases.release(cfg, granted[0].lease_id, OWNER)
+    row_key, _token = leases.begin_call_row(cfg, VM, "lifecycle", False, requester)
+    assert row_key, "the lifecycle call row must be inserted once no fault row is live"
+
+
+def test_build_service_registers_the_default_cleanup_provider(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """build_service must wire the fault service as the default cleanup provider.
+
+    AC22's clear-before-delete consult only works in production when
+    `build_service` calls `agent_isolation.register_default_cleanup_provider`;
+    C22 registers the provider BY HAND, so nothing else would notice if the
+    registration line were deleted. Phase 4.6 finding FC-7: deleting it left
+    the whole selected suite green, and `hyperv_vm_remove` would then delete a
+    VM that still carries an applied profile.
+    """
+    from hyperv_mcp import agent_isolation, credentials, guestexec
+
+    cfg = _cfg(tmp_path)
+    cfg.network_fault.windivert_templates = {
+        "safe": {"guest_id": VM, "fixture_id": "fixture-safe", "approved": True, "bounded": True}
+    }
+    monkeypatch.setattr(credentials, "resolve_guest", lambda **_kwargs: object())
+    monkeypatch.setattr(guestexec, "guest_run_ps", lambda *_a, **_k: {"ok": True})
+    agent_isolation.clear_default_cleanup_provider()
+    try:
+        service = networkfault.build_service(cfg, environ={})
+        resolved = agent_isolation.resolve_cleanup_provider(cfg)
+        assert resolved is service, (
+            "resolve_cleanup_provider must return the build_service-constructed fault service "
+            "when a backend is configured; a None here means AC22's clear-before-delete "
+            "consult is dead in production")
+    finally:
+        # The provider registry is module-global; clear it so this test cannot
+        # leak a stale service into another test's registry lookup.
+        agent_isolation.clear_default_cleanup_provider()
