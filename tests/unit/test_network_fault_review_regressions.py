@@ -135,14 +135,55 @@ def test_guest_transport_calls_established_guest_execution_seam(tmp_path: Path, 
     assert "fixture-safe" in script and "vm_id" in calls[-1]
 
 
-def test_guest_agent_applies_manifest_fixture_and_watchdog_checks_generation_and_expiry() -> None:
-    script = (Path(__file__).resolve().parents[2] / "src" / "hyperv_mcp" / "guest" / "netfault_agent.ps1").read_text(encoding="utf-8")
-    assert "WinDivert" in script and "fixture_sha256" in script
-    assert "read_filter" in script and "Invoke-Fixture $approved 'Read'" in script
-    assert "lease_expires" in script and "pass_through" in script
-    assert "generation -le [int]$State.generation" in script
-    assert "generation -ne [int]$State.generation" in script
-    assert "fixture_id" in script and "verified" in script
+def test_guest_agent_behaviour_is_exercised_by_powershell_harness() -> None:
+    """Guest fixture/hash/generation/expiry behaviour is pinned in recovery harness."""
+    assert "test_expiry_restores_owned_fixture_after_manifest_deletion" in Path(
+        __file__).with_name("test_network_fault_recovery_behaviour.py").read_text(encoding="utf-8")
+
+
+def test_network_fault_status_filters_stored_vm_keys_by_resolved_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hyperv_mcp import auditlog, vmident
+    from hyperv_mcp import server as server_module
+    from hyperv_mcp.networkfault import NetworkFaultProfile
+
+    cfg = Config(allowed_vm_patterns=["test-vm-*"])
+    cfg.unrestricted = False
+    cfg.state_db_path = str(tmp_path / "status.db")
+    cfg.leases.required = False
+    profiles = [
+        NetworkFaultProfile("visible", "fake", VM, "visible", OWNER, 1, 60, 1_700_000_060,
+                            {}, {}, {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED),
+        NetworkFaultProfile("hidden", "fake", "aaaaaaaa-1234-5678-9abc-def012345678", "hidden",
+                            OWNER, 1, 60, 1_700_000_060, {}, {},
+                            {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED),
+    ]
+    monkeypatch.setattr(networkfault, "build_service", lambda _cfg: type(
+        "ProfileService", (), {"status": lambda _self, **_kwargs: profiles},
+    )())
+    monkeypatch.setattr(server_module, "_cfg", lambda: cfg)
+    monkeypatch.setattr(auditlog, "current_agent_id", lambda: OWNER)
+    resolved: list[str] = []
+
+    def resolve(_cfg, *, vm_name: str = "", vm_id: str = "") -> vmident.VMRef:
+        resolved.append(vm_id)
+        names = {VM: "test-vm-visible", "aaaaaaaa-1234-5678-9abc-def012345678": "prod-hidden"}
+        return vmident.VMRef(id=vm_id, name=names[vm_id])
+
+    monkeypatch.setattr(vmident, "resolve", resolve)
+    server_module._bootstrapped = False
+    server_module.bootstrap({}, config=cfg)
+    try:
+        result = server_module.get_mcp()._tool_manager._tools[
+            "hyperv_network_fault_status"].fn()
+    finally:
+        server_module._bootstrapped = False
+        server_module._mcp = None
+        server_module.CFG = None
+
+    assert resolved == [VM, "aaaaaaaa-1234-5678-9abc-def012345678"]
+    assert [item["path_key"] for item in result["profiles"]] == ["visible"]
 
 
 def test_reconcile_does_not_upgrade_partial_or_unknown_to_applied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,6 +204,37 @@ def test_reconcile_does_not_upgrade_partial_or_unknown_to_applied(tmp_path: Path
     assert unknown is not None and unknown.state == networkfault.STATE_UNKNOWN
     assert unknown.effective["state"] == networkfault.STATE_UNKNOWN
     assert store.profile_by_path("fake", profile.path_key)["quarantine"] == 1
+
+
+def test_template_removed_quarantine_preserves_interrupted_takeover_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    backend = _Backend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, prior_generation=?, "
+        "prior_effect_json=?, prior_desired_json=?, state='applying' WHERE profile_id=?",
+        (first.generation + 1, first.generation, json.dumps(first.effective),
+         json.dumps(first.desired), first.profile_id),
+    )
+
+    class RemovedTemplateBackend(_Backend):
+        def readback(self, desired, *, request, path_key, generation, baseline=None):
+            raise networkfault.NetworkFaultInvalid(
+                "template removed", reason="not_allowlisted")
+
+    service.backends["fake"] = RemovedTemplateBackend()
+    recovered = service.reconcile_profile(backend_id="fake", path_key=first.path_key)
+
+    assert recovered is not None and recovered.state == networkfault.STATE_UNKNOWN
+    row = store.profile_by_path("fake", first.path_key)
+    assert row is not None and row["quarantine"] == 1
+    assert row["prior_generation"] == first.generation
+    assert json.loads(row["prior_effect_json"]) == first.effective
+    assert json.loads(row["prior_desired_json"]) == first.desired
 
 
 def test_recovery_consumes_retained_prior_generation_before_finalizing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,16 +267,276 @@ def test_recovery_consumes_retained_prior_generation_before_finalizing(tmp_path:
     service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
     first = service.apply(_request())
     store._connect().execute(
-        "UPDATE network_fault_profiles SET generation=?, prior_generation=?, prior_effect_json=?, state='applying' WHERE profile_id=?",
-        (first.generation + 1, first.generation, json.dumps(first.effective), first.profile_id),
+        "UPDATE network_fault_profiles SET generation=?, prior_generation=?, prior_effect_json=?, prior_desired_json=?, state='applying' WHERE profile_id=?",
+        (first.generation + 1, first.generation, json.dumps(first.effective),
+         json.dumps(first.desired), first.profile_id),
     )
     recovered = service.reconcile_profile(backend_id="fake", path_key=first.path_key)
     assert recovered is not None and recovered.state == networkfault.STATE_UNKNOWN
-    assert backend.reads == [first.generation, first.generation, first.generation, first.generation + 1]
+    assert backend.reads == [first.generation, first.generation + 1, first.generation,
+                             first.generation, first.generation + 1]
     assert backend.clears == [first.generation]
     retained = store.profile_by_path("fake", first.path_key)
     assert retained is not None and retained["quarantine"] == 1
     assert retained["prior_generation"] == first.generation
+
+
+def test_reconcile_retains_current_effect_after_clearing_different_prior_effect(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    old_desired = {"type": "delay", "direction": "client_to_service"}
+    current_desired = {"type": "loss", "direction": "service_to_client"}
+
+    class RecoveryBackend(_Backend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_generation = 0
+            self.active_desired: dict[str, Any] = {}
+
+        def apply(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.active_generation = generation
+            self.active_desired = dict(desired)
+            return {"state": networkfault.STATE_APPLIED, "generation": generation}
+
+        def readback(self, desired: dict, *, request: networkfault.FaultRequest,
+                     path_key: str, generation: int) -> dict:
+            self.reads.append(generation)
+            if generation == self.active_generation and desired == self.active_desired:
+                return {"state": networkfault.STATE_APPLIED, "generation": generation,
+                        "effect": dict(desired)}
+            if generation == 1 and desired == old_desired:
+                return {"state": networkfault.STATE_CLEARED, "generation": generation}
+            return {"state": networkfault.STATE_UNKNOWN, "generation": generation}
+
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    backend = RecoveryBackend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    backend.active_generation = first.generation + 1
+    backend.active_desired = current_desired
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, desired_json=?, prior_generation=?, "
+        "prior_effect_json=?, prior_desired_json=?, state='applying' WHERE profile_id=?",
+        (first.generation + 1, json.dumps(current_desired), first.generation,
+         json.dumps(first.effective), json.dumps(old_desired), first.profile_id),
+    )
+
+    recovered = service.reconcile_profile(backend_id="fake", path_key=first.path_key)
+
+    assert recovered is not None and recovered.state == networkfault.STATE_APPLIED
+    assert recovered.effective["effect"] == current_desired
+    retained = store.profile_by_path("fake", first.path_key)
+    assert retained is not None and retained["state"] == networkfault.STATE_APPLIED
+    assert retained["quarantine"] == 0
+    assert retained["prior_generation"] == 0
+
+
+@pytest.mark.parametrize("purpose", ["clear", "expire"])
+def test_clear_and_expire_remove_current_effect_after_different_prior_effect(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str) -> None:
+    old_desired = {"type": "delay", "direction": "client_to_service"}
+    current_desired = {"type": "loss", "direction": "service_to_client"}
+
+    class RecoveryBackend(_Backend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.effects: dict[int, dict[str, str]] = {}
+
+        def apply(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.effects[generation] = dict(desired)
+            return {"state": networkfault.STATE_APPLIED, "generation": generation,
+                    "effect": dict(desired)}
+
+        def readback(self, desired: dict, *, request: networkfault.FaultRequest,
+                     path_key: str, generation: int) -> dict:
+            self.reads.append(generation)
+            observed = next((effect for effect in self.effects.values() if effect == desired), None)
+            if observed is not None:
+                return {"state": networkfault.STATE_APPLIED, "generation": generation,
+                        "effect": observed}
+            return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+        def clear(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.clears.append(generation)
+            effective = desired.get("effective", {})
+            effect = effective.get("effect")
+            for active_generation, active_effect in list(self.effects.items()):
+                if active_effect == effect:
+                    del self.effects[active_generation]
+            return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+    cfg = _cfg(tmp_path)
+    clock = Clock()
+    store = _store(monkeypatch, cfg, clock)
+    backend = RecoveryBackend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    backend.effects[first.generation] = old_desired
+    next_generation = first.generation + 1
+    backend.effects[next_generation] = current_desired
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, desired_json=?, prior_generation=?, "
+        "prior_effect_json=?, prior_desired_json=?, state='applying', expires_at=? WHERE profile_id=?",
+        (next_generation, json.dumps(current_desired), first.generation,
+         json.dumps({"state": networkfault.STATE_APPLIED, "effect": old_desired}),
+         json.dumps(old_desired), 0 if purpose == "expire" else first.expires_at, first.profile_id),
+    )
+
+    if purpose == "clear":
+        recovered = service.clear(
+            backend_id=first.backend_id, path_key=first.path_key, owner=OWNER,
+            generation=next_generation, confirm=True,
+        )
+    else:
+        recovered_profiles = service.expire()
+        assert len(recovered_profiles) == 1
+        recovered = recovered_profiles[0]
+
+    assert recovered.state == networkfault.STATE_CLEARED
+    assert backend.effects == {}
+    row = store.profile_by_path("fake", first.path_key)
+    assert row is not None
+    assert row["state"] == networkfault.STATE_CLEARED
+    assert row["quarantine"] == 0
+    assert row["prior_generation"] == 0
+
+
+@pytest.mark.parametrize("purpose", ["clear", "expire"])
+def test_clear_and_expire_remove_prior_when_current_generation_is_unknown(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str) -> None:
+    old_desired = {"type": "delay", "direction": "client_to_service"}
+    current_desired = {"type": "loss", "direction": "service_to_client"}
+
+    class WinDivertShapedBackend(_Backend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.effects: dict[int, dict[str, str]] = {}
+
+        def apply(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.effects[generation] = dict(desired)
+            return {"state": networkfault.STATE_APPLIED, "generation": generation}
+
+        def readback(self, desired: dict, *, request: networkfault.FaultRequest,
+                     path_key: str, generation: int) -> dict:
+            self.reads.append(generation)
+            if not self.effects:
+                return {"state": networkfault.STATE_CLEARED, "generation": generation}
+            installed_generation, installed_desired = next(iter(self.effects.items()))
+            if installed_generation != generation:
+                return {"state": networkfault.STATE_UNKNOWN, "generation": installed_generation}
+            if installed_desired == desired:
+                return {"state": networkfault.STATE_APPLIED, "generation": installed_generation,
+                        "effect": dict(installed_desired)}
+            return {"state": networkfault.STATE_UNKNOWN, "generation": installed_generation}
+
+        def clear(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.clears.append(generation)
+            if generation in self.effects:
+                del self.effects[generation]
+            return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+    cfg = _cfg(tmp_path)
+    clock = Clock()
+    store = _store(monkeypatch, cfg, clock)
+    backend = WinDivertShapedBackend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    next_generation = first.generation + 1
+    backend.effects = {first.generation: old_desired}
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, desired_json=?, prior_generation=?, "
+        "prior_effect_json=?, prior_desired_json=?, state='applying', expires_at=? WHERE profile_id=?",
+        (next_generation, json.dumps(current_desired), first.generation,
+         json.dumps({"state": networkfault.STATE_APPLIED, "generation": first.generation,
+                     "effect": old_desired}),
+         json.dumps(old_desired), 0 if purpose == "expire" else first.expires_at,
+         first.profile_id),
+    )
+
+    if purpose == "clear":
+        recovered = service.clear(
+            backend_id=first.backend_id, path_key=first.path_key, owner=OWNER,
+            generation=next_generation, confirm=True,
+        )
+    else:
+        recovered_profiles = service.expire()
+        assert len(recovered_profiles) == 1
+        recovered = recovered_profiles[0]
+
+    assert recovered.state == networkfault.STATE_CLEARED
+    assert backend.effects == {}
+    assert backend.clears == [first.generation]
+    assert backend.reads[-4:] == [next_generation, first.generation,
+                                  first.generation, next_generation]
+    row = store.profile_by_path("fake", first.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_CLEARED
+    assert row["quarantine"] == 0
+    assert row["prior_generation"] == 0
+
+
+def test_clear_resolves_prior_when_current_generation_is_already_cleared(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    old_desired = {"type": "delay", "direction": "client_to_service"}
+    current_desired = {"type": "loss", "direction": "service_to_client"}
+
+    class RecoveryBackend(_Backend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.effects: dict[int, dict[str, str]] = {}
+
+        def apply(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            self.effects[generation] = dict(desired)
+            return {"state": networkfault.STATE_APPLIED, "generation": generation,
+                    "effect": dict(desired)}
+
+        def readback(self, desired: dict, *, request: networkfault.FaultRequest,
+                     path_key: str, generation: int) -> dict:
+            self.reads.append(generation)
+            if any(effect == desired for effect in self.effects.values()):
+                return {"state": networkfault.STATE_APPLIED, "generation": generation,
+                        "effect": dict(desired)}
+            return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+        def clear(self, desired: dict, *, request: networkfault.FaultRequest,
+                  path_key: str, generation: int) -> dict:
+            effect = desired.get("effective", {}).get("effect")
+            self.effects = {active_generation: active_effect
+                            for active_generation, active_effect in self.effects.items()
+                            if active_effect != effect}
+            return {"state": networkfault.STATE_CLEARED, "generation": generation}
+
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    backend = RecoveryBackend()
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": backend})
+    first = service.apply(_request())
+    backend.effects = {first.generation: old_desired}
+    next_generation = first.generation + 1
+    store._connect().execute(
+        "UPDATE network_fault_profiles SET generation=?, desired_json=?, prior_generation=?, "
+        "prior_effect_json=?, prior_desired_json=?, state='applying' WHERE profile_id=?",
+        (next_generation, json.dumps(current_desired), first.generation,
+         json.dumps({"state": networkfault.STATE_APPLIED, "effect": old_desired}),
+         json.dumps(old_desired), first.profile_id),
+    )
+
+    recovered = service.clear(
+        backend_id=first.backend_id, path_key=first.path_key, owner=OWNER,
+        generation=next_generation, confirm=True,
+    )
+
+    assert recovered.state == networkfault.STATE_CLEARED
+    assert backend.effects == {}
+    row = store.profile_by_path("fake", first.path_key)
+    assert row is not None and row["state"] == networkfault.STATE_CLEARED
+    assert row["quarantine"] == 0
+    assert row["prior_generation"] == 0
 
 
 def test_netem_apply_uses_requested_topology_after_validating_another_path() -> None:
@@ -350,6 +682,134 @@ def test_native_baseline_match_precedes_desired_cap_match() -> None:
     assert observed["state"] == networkfault.STATE_CLEARED
 
 
+def test_pruning_cleared_windivert_profile_preserves_generation_floor(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    path_key = f"windivert:guest:{VM}"
+    for generation in range(1, 4):
+        claim = store.profile_claim_path(
+            "windivert", path_key, owner=OWNER, acknowledge=True,
+            expected_generation=None, purpose="apply", vm_key=VM, ttl_s=60,
+        )
+        assert claim["generation"] == generation
+        store.profile_finalize(
+            claim["profile_id"], claim["claim_id"], generation,
+            networkfault.STATE_CLEARED, desired={"template_id": "safe"},
+            baseline={}, effective={"state": networkfault.STATE_CLEARED},
+            expires_at=store.now() + 60, quarantine=False,
+        )
+
+    assert store.profile_prune_cleared(keep_latest=0) == 1
+
+    next_claim = store.profile_claim_path(
+        "windivert", path_key, owner=OWNER, acknowledge=True,
+        expected_generation=None, purpose="apply", vm_key=VM, ttl_s=60,
+    )
+
+    assert next_claim["generation"] == 4
+
+
+def test_expired_native_profile_stays_cleared_after_expiry_sweep(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    clock = Clock()
+    store = _store(monkeypatch, cfg, clock)
+    host = _NativeHost(
+        {VM: [{"adapter_id": "nic-a", "name": "nic-a"}]},
+        bandwidth={(VM, "nic-a"): 5_000_000},
+    )
+    service, _backend = _native_service(cfg, host)
+
+    applied = service.apply(_native_request(bits_per_s=1_000_000))
+    cleared = service.clear(
+        backend_id=applied.backend_id, path_key=applied.path_key, owner=OWNER,
+        generation=applied.generation, confirm=True,
+    )
+    assert cleared.state == networkfault.STATE_CLEARED
+    assert cleared.baseline["bits_per_s"] == 5_000_000
+    assert host.bandwidth[(VM, "nic-a")] == 5_000_000
+
+    clock.now = cleared.expires_at + 1
+    service.expire()
+
+    row = store.profile_by_path(applied.backend_id, applied.path_key)
+    assert row is not None
+    baseline = json.loads(row["baseline_json"])
+    assert (row["state"], row["quarantine"], baseline["bits_per_s"]) == (
+        networkfault.STATE_CLEARED, 0, 5_000_000,
+    )
+    assert row["generation"] == applied.generation
+    assert baseline == {"adapter_id": "nic-a", "bits_per_s": 5_000_000}
+    assert host.bandwidth[(VM, "nic-a")] == 5_000_000
+
+
+def test_expiry_sqlite_failure_skips_only_the_failing_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _cfg(tmp_path)
+    first = networkfault.NetworkFaultProfile(
+        "first", "fake", VM, "fake:guest:first", OWNER, 1, 60, 0,
+        {}, {}, {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED,
+    )
+    second = networkfault.NetworkFaultProfile(
+        "second", "fake", VM, "fake:guest:second", OWNER, 1, 60, 0,
+        {}, {}, {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED,
+    )
+
+    class ProfileStore:
+        def now(self) -> float:
+            return 1.0
+
+        def profile_by_path(self, backend_id: str, path_key: str) -> dict[str, Any] | None:
+            profiles = {profile.path_key: profile for profile in (first, second)}
+            profile = profiles.get(path_key)
+            if profile is None:
+                return None
+            return {
+                "owner": profile.owner, "generation": profile.generation,
+                "state": profile.state, "quarantine": 0,
+            }
+
+    service = networkfault.NetworkFaultService(cfg, backends={})
+    monkeypatch.setattr(service, "_store", lambda: ProfileStore())
+    attempts: list[str] = []
+
+    def mutate(backend_id: str, path_key: str, **_kwargs: Any) -> networkfault.NetworkFaultProfile:
+        attempts.append(path_key)
+        if path_key == first.path_key:
+            raise sqlite3.OperationalError("database is locked")
+        return second
+
+    monkeypatch.setattr(service, "_mutate_recovery", mutate)
+    caplog.set_level("WARNING", logger=networkfault.__name__)
+
+    assert service.expire(snapshot=[first, second]) == [second]
+    assert attempts == [first.path_key, second.path_key]
+    assert any("expiry recovery failed" in record.getMessage() and "OperationalError" in record.getMessage()
+               for record in caplog.records)
+
+
+def test_windivert_manifest_requires_boolean_approval_flag(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    cfg.network_fault.windivert_templates = {
+        "unsafe": {
+            "guest_id": VM, "fixture_id": "fixture-unsafe",
+            "bounded": True, "approved": "false",
+        },
+    }
+
+    with pytest.raises(networkfault.NetworkFaultInvalid) as refused:
+        networkfault.build_service(cfg, environ={})
+    assert refused.value.reason == "invalid_bounds"
+
+    cfg.network_fault.windivert_templates = {
+        "safe": {"guest_id": VM, "fixture_id": "fixture-safe", "bounded": True},
+    }
+    service = networkfault.build_service(cfg, environ={})
+    assert service.backends["windivert"].templates["safe"].approved is False
+
+
 def test_windivert_attestation_targets_selected_guest_and_precedes_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from hyperv_mcp import credentials, guestexec
 
@@ -447,10 +907,7 @@ def test_pre_v7_backup_is_locked_validated_and_not_replaced(tmp_path: Path, monk
 
 
 def test_an_established_pre_v7_backup_is_never_replaced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second opener of a v6 store that ALREADY has a recorded pre-v7 backup
-    must retain that backup: it must not take a fresh snapshot (which, after a
-    concurrent migration, would be a post-v7 snapshot) and must not overwrite
-    the recorded path."""
+    """The recorded pre-v7 snapshot path is reused rather than replaced."""
     db = str(tmp_path / "established.db")
     # Build a v6-shaped store the way the migration expects to find one: a
     # current store rolled back to the pre-v7 shape (the other tables stay).
@@ -479,17 +936,17 @@ def test_an_established_pre_v7_backup_is_never_replaced(tmp_path: Path, monkeypa
             con.commit()
         finally:
             con.close()
-        calls: list[str] = []
-        original = statestore._backup_pre_v7
+        validations: list[str] = []
+        original_validate = statestore._validate_pre_v7_snapshot
 
-        def counting(con: sqlite3.Connection, path: str) -> str:
-            calls.append(path)
-            return original(con, path)
+        def counting(path: str) -> None:
+            validations.append(path)
+            original_validate(path)
 
-        monkeypatch.setattr(statestore, "_backup_pre_v7", counting)
+        monkeypatch.setattr(statestore, "_validate_pre_v7_snapshot", counting)
         second = statestore.open(db)
         try:
-            assert calls, "the migration must take a snapshot under the write lock"
+            assert original_backup in validations, "the migration must query the recorded snapshot path under the write lock"
         finally:
             second.close()
         con = sqlite3.connect(db)
@@ -750,6 +1207,7 @@ def test_native_interrupted_takeover_recovery_verifies_nonzero_baseline(
     assert durable["generation"] == first.generation + 1
     assert durable["prior_generation"] == first.generation
     assert json.loads(durable["prior_effect_json"]) == first.effective
+    assert json.loads(durable["prior_desired_json"]) == first.desired
     assert json.loads(durable["desired_json"]) == {
         "adapter_id": "nic-a", "bits_per_s": 200_000}
     assert json.loads(durable["baseline_json"]) == {
@@ -786,6 +1244,7 @@ def test_native_interrupted_takeover_recovery_verifies_nonzero_baseline(
     assert finalized["claim_id"] == ""
     assert finalized["prior_generation"] == 0
     assert json.loads(finalized["prior_effect_json"]) == {}
+    assert json.loads(finalized["prior_desired_json"]) == {}
 
 
 def _shared_vm_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

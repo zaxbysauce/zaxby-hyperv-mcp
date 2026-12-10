@@ -131,8 +131,9 @@ def test_tool_inventory_registered(fresh_server):
     # tests/unit/test_f04_sequences.py::test_sequence_tool_schema_and_boot_epoch_reporting);
     # 76 with issue #29's eight hyperv_ui_* tools; 80 with PR #112's four
     # Workstream G tools (vm_clone, vm_remove, deployment_status, harvest);
-    # 84 with issue #137's hyperv_ui_snapshot + hyperv_ui_act; 89 with issue
-    # #127's four hyperv_cdp_* tools; 92 with the three network-fault tools.
+    # 84 with issue #137's hyperv_ui_snapshot + hyperv_ui_act; 88 with issue
+    # #127's four hyperv_cdp_* tools; 91 with the three network-fault tools;
+    # 96 after five later tool additions.
     assert len(schemas) == 96
 
 
@@ -583,6 +584,78 @@ def test_wait_frame_stable_audits_read_category(tmp_path, monkeypatch):
     wait_rows = [r for r in rows if r.get("tool") == "hyperv_console_wait_frame_stable"]
     assert wait_rows, f"no audit row for the settle wait: {rows}"
     assert all(r.get("category") == "read" for r in wait_rows), wait_rows
+
+
+def test_network_fault_apply_and_clear_write_success_audit_rows(
+        tmp_path, fresh_server, monkeypatch):
+    """A successful apply and clear each leave a success audit row."""
+    from hyperv_mcp import networkfault, statestore, vmident
+
+    audit_path = tmp_path / "network-fault-audit.jsonl"
+    cfg_path = tmp_path / "network-fault-cfg.json"
+    cfg_path.write_text(json.dumps({
+        "allowed_vm_patterns": ["test-*"],
+        "audit_log_path": str(audit_path),
+        "destructive": {"network_fault": True, "require_confirm": True},
+    }), encoding="utf-8")
+    mod = fresh_server({"HYPERV_MCP_CONFIG": str(cfg_path)})
+    cfg = mod.CFG
+    cfg.state_db_path = str(tmp_path / "network-fault-state.db")
+    statestore.open(cfg.state_db_path).close()
+    store = statestore.Store(cfg.state_db_path)
+    monkeypatch.setattr(statestore, "store_for", lambda *_args, **_kwargs: store)
+
+    class Host:
+        bandwidth = {("test-vm-guid", "nic-a"): 5_000_000}
+
+        def adapters(self, vm_key):
+            return [{"adapter_id": "nic-a", "name": "nic-a"}]
+
+        def read_bandwidth(self, vm_key, adapter_id):
+            return {"bits_per_s": self.bandwidth.get((vm_key, adapter_id))}
+
+        def write_bandwidth(self, vm_key, adapter_id, bits_per_s):
+            self.bandwidth[(vm_key, adapter_id)] = bits_per_s
+
+    backend = networkfault.NativeBandwidthBackend(host=Host())
+    service = networkfault.NetworkFaultService(
+        cfg, backends={backend.backend_id: backend})
+    monkeypatch.setattr(mod, "_NETWORK_FAULT_SERVICE", service)
+    monkeypatch.setattr(
+        vmident, "resolve",
+        lambda *_args, **_kwargs: vmident.VMRef(
+            id="test-vm-guid", name="test-vm"),
+    )
+    mcp = mod.get_mcp()
+
+    applied = _envelope_from_call(mcp, "hyperv_network_fault_apply", {
+        "backend_id": backend.backend_id,
+        "desired": {"adapter_id": "nic-a", "bits_per_s": 1_000_000},
+        "vm_name": "test-vm",
+        "confirm": True,
+    })
+    assert applied["ok"] is True, applied
+    cleared = _envelope_from_call(mcp, "hyperv_network_fault_clear", {
+        "backend_id": applied["backend_id"],
+        "path_key": applied["path_key"],
+        "generation": applied["generation"],
+        "confirm": True,
+    })
+    assert cleared["ok"] is True, cleared
+
+    if not audit_path.exists():
+        rows = []
+    else:
+        rows = [
+            json.loads(line)
+            for line in audit_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    for tool_name in ("hyperv_network_fault_apply", "hyperv_network_fault_clear"):
+        tool_rows = [row for row in rows if row.get("tool") == tool_name]
+        assert tool_rows, f"no audit row was written for {tool_name}: {rows}"
+        assert tool_rows[-1].get("ok") is True, tool_rows[-1]
+        assert tool_rows[-1].get("category") == "network_fault", tool_rows[-1]
 
 
 # ---------------------------------------------------------------------------

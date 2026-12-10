@@ -7,13 +7,15 @@ come only from operator configuration.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
+import sqlite3
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import agent_isolation, credentials, leases, policy, pswindows, statestore
@@ -25,6 +27,8 @@ STATE_APPLIED = "applied"
 STATE_UNKNOWN = "unknown"
 STATE_CLEARED = "cleared"
 STATE_PARTIAL = "partial"
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class NetworkFaultError(RuntimeError):
@@ -496,7 +500,8 @@ class WinDivertBackend:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 self.agent.apply_filter(template_id=template.template_id, generation=generation,
-                                        fixture_id=template.fixture_id, ttl_s=request.ttl_s or 60,
+                                        fixture_id=template.fixture_id,
+                                        ttl_s=request.ttl_s if request.ttl_s is not None else 60,
                                         attestation=self._attestations[template.guest_id])
             else:
                 self.agent.apply_filter(template_id=template.template_id, generation=generation,
@@ -515,7 +520,7 @@ class WinDivertBackend:
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 value = self.agent.read_filter(template_id=template.template_id, generation=generation,
-                                               ttl_s=request.ttl_s or 60,
+                                               ttl_s=request.ttl_s if request.ttl_s is not None else 60,
                                                attestation=self._attestations[template.guest_id])
             else:
                 value = self.agent.read_filter(template_id=template.template_id, generation=generation)
@@ -598,12 +603,17 @@ class NetworkFaultService:
         if backend is None:
             raise NetworkFaultDenied("backend is not registered", reason="unknown_backend")
         path_kind = getattr(backend, "path_kind", "vm")
+        if path_kind == "vm" and not request.vm_key:
+            raise NetworkFaultInvalid("a VM-scoped backend requires a VM target", reason="invalid_target")
         if path_kind == "vm" and self._lifecycle_held(request.vm_key, request.owner):
             raise NetworkFaultConflict("lifecycle lease blocks network fault work", reason="conflict")
-        validated = backend.validate(dict(request.desired), request=request)
         ttl_s = request.ttl_s if request.ttl_s is not None else self.cfg.leases.default_ttl_s
         if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s <= 0 or ttl_s > self.cfg.leases.max_ttl_s:
             raise NetworkFaultInvalid("ttl_s is outside the configured range", reason="invalid_bounds")
+        if request.backend_id == WinDivertBackend.backend_id and ttl_s > 3600:
+            raise NetworkFaultInvalid("windivert ttl_s must not exceed 3600 seconds", reason="invalid_bounds")
+        request = replace(request, ttl_s=ttl_s)
+        validated = backend.validate(dict(request.desired), request=request)
         native_shared = (
             request.backend_id == NativeBandwidthBackend.backend_id and validated.shared)
         lease_key = f"native_hyperv_bandwidth:vm:{request.vm_key}" if native_shared else ""
@@ -715,51 +725,144 @@ class NetworkFaultService:
                 acknowledge=False, expected_generation=generation, purpose=purpose,
                 vm_key=str(row["vm_key"]), ttl_s=ttl_s)
             profile = self._profile(row)
-            recovery_generation = int(claim.get("prior_generation", 0)) or generation
+            prior_generation = int(claim.get("prior_generation", 0))
+            prior_desired = claim.get("prior_desired") or profile.desired
             request = FaultRequest(backend_id, profile.vm_key, owner, profile.desired, confirm=True, ttl_s=ttl_s)
+            prior_resolved = False
             try:
                 recovery_desired = profile.desired
-                if purpose == "reconcile" and int(claim.get("prior_generation", 0)):
-                    recovery_desired = claim.get("prior_desired") or profile.desired
+                recovery_generation = generation
+                recovery_kwargs = (
+                    {"baseline": profile.baseline}
+                    if backend_id == NativeBandwidthBackend.backend_id else {}
+                )
                 observed = backend.readback(
                     recovery_desired, request=request, path_key=path_key,
                     generation=recovery_generation,
-                    **({"baseline": profile.baseline}
-                       if backend_id == NativeBandwidthBackend.backend_id
-                       and int(claim.get("prior_generation", 0)) else {}),
+                    **recovery_kwargs,
                 )
-                if purpose == "reconcile" and int(claim.get("prior_generation", 0)):
-                    prior_generation = int(claim["prior_generation"])
+                if (purpose in ("clear", "expire") and prior_generation
+                        and backend_id != NativeBandwidthBackend.backend_id):
+                    current_cleared = observed.get("state") == STATE_CLEARED
+                    prior_cleared = False
+                    prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
+                    if observed.get("state") in (STATE_APPLIED, STATE_PARTIAL):
+                        backend.clear(
+                            {"effective": observed, "baseline": profile.baseline},
+                            request=request, path_key=path_key, generation=generation,
+                        )
+                        current_verified = backend.readback(
+                            profile.desired, request=request, path_key=path_key,
+                            generation=generation, **recovery_kwargs,
+                        )
+                        current_cleared = current_verified.get("state") == STATE_CLEARED
+                    elif observed.get("state") != STATE_CLEARED:
+                        effective = {"state": STATE_UNKNOWN}
+                    if observed.get("state") in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
+                        prior_observed = backend.readback(
+                            prior_desired, request=request, path_key=path_key,
+                            generation=prior_generation, **recovery_kwargs,
+                        )
+                        prior_cleared = prior_observed.get("state") == STATE_CLEARED
+                        if prior_observed.get("state") in (STATE_APPLIED, STATE_PARTIAL):
+                            backend.clear(
+                                {"effective": prior_effect, "baseline": profile.baseline},
+                                request=request, path_key=path_key, generation=prior_generation,
+                            )
+                            prior_verified = backend.readback(
+                                prior_desired, request=request, path_key=path_key,
+                                generation=prior_generation, **recovery_kwargs,
+                            )
+                            prior_cleared = prior_verified.get("state") == STATE_CLEARED
+                    elif observed.get("state") == STATE_UNKNOWN:
+                        prior_observed = backend.readback(
+                            prior_desired, request=request, path_key=path_key,
+                            generation=prior_generation, **recovery_kwargs,
+                        )
+                        prior_identified = (
+                            prior_observed.get("state") in (STATE_APPLIED, STATE_PARTIAL)
+                            and prior_observed.get("generation") == prior_generation
+                        )
+                        prior_cleared = prior_observed.get("state") == STATE_CLEARED
+                        if prior_identified:
+                            backend.clear(
+                                {"effective": prior_effect, "baseline": profile.baseline},
+                                request=request, path_key=path_key, generation=prior_generation,
+                            )
+                            prior_verified = backend.readback(
+                                prior_desired, request=request, path_key=path_key,
+                                generation=prior_generation, **recovery_kwargs,
+                            )
+                            prior_cleared = prior_verified.get("state") == STATE_CLEARED
+                        if prior_cleared:
+                            current_verified = backend.readback(
+                                profile.desired, request=request, path_key=path_key,
+                                generation=generation, **recovery_kwargs,
+                            )
+                            current_cleared = current_verified.get("state") == STATE_CLEARED
+                            effective = (
+                                {**current_verified, "state": STATE_CLEARED}
+                                if current_cleared else {"state": STATE_UNKNOWN}
+                            )
+                        if not prior_cleared:
+                            effective = {"state": STATE_UNKNOWN}
+                    prior_resolved = current_cleared and prior_cleared
+                    effective = (
+                        {**observed, "state": STATE_CLEARED}
+                        if prior_resolved and observed.get("state") != STATE_UNKNOWN
+                        else effective if observed.get("state") == STATE_UNKNOWN
+                        else {"state": STATE_UNKNOWN}
+                    )
+                elif prior_generation and backend_id == NativeBandwidthBackend.backend_id:
+                    if observed.get("state") in (STATE_APPLIED, STATE_PARTIAL):
+                        backend.clear(
+                            {"effective": observed, "baseline": profile.baseline},
+                            request=request, path_key=path_key, generation=generation,
+                        )
+                    elif observed.get("state") != STATE_CLEARED:
+                        effective = {"state": STATE_UNKNOWN}
+                    if observed.get("state") in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
+                        effective = backend.readback(
+                            prior_desired, request=request, path_key=path_key,
+                            generation=prior_generation, **recovery_kwargs,
+                        )
+                        if effective.get("state") != STATE_CLEARED:
+                            effective = {**effective, "state": STATE_UNKNOWN}
+                elif purpose == "reconcile" and prior_generation:
+                    recovery_desired = prior_desired
+                    recovery_generation = prior_generation
+                    observed = backend.readback(
+                        recovery_desired, request=request, path_key=path_key,
+                        generation=recovery_generation,
+                    )
                     if observed.get("state") not in (STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED):
                         effective = {"state": STATE_UNKNOWN}
                     else:
                         prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
-                        if observed.get("state") != STATE_CLEARED:
+                        prior_cleared = observed.get("state") == STATE_CLEARED
+                        if not prior_cleared:
                             backend.clear({"effective": prior_effect, "baseline": profile.baseline},
                                           request=request, path_key=path_key,
                                           generation=prior_generation)
                             verified = backend.readback(
                                 recovery_desired, request=request, path_key=path_key,
                                 generation=prior_generation,
-                                **({"baseline": profile.baseline}
-                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
                             )
-                            if verified.get("state") != STATE_CLEARED:
-                                effective = {"state": STATE_UNKNOWN}
-                            else:
-                                effective = backend.readback(
-                                    profile.desired, request=request, path_key=path_key,
-                                    generation=generation,
-                                    **({"baseline": profile.baseline}
-                                       if backend_id == NativeBandwidthBackend.backend_id else {}),
-                                )
-                        else:
-                            effective = backend.readback(
+                            prior_cleared = verified.get("state") == STATE_CLEARED
+                        if prior_cleared:
+                            current_observed = backend.readback(
                                 profile.desired, request=request, path_key=path_key,
                                 generation=generation,
-                                **({"baseline": profile.baseline}
-                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
                             )
+                            if current_observed.get("state") in (STATE_APPLIED, STATE_PARTIAL,
+                                                                   STATE_CLEARED):
+                                effective = current_observed
+                            else:
+                                effective = {**current_observed, "state": STATE_UNKNOWN}
+                            prior_resolved = current_observed.get("state") in (
+                                STATE_APPLIED, STATE_PARTIAL, STATE_CLEARED)
+                        else:
+                            effective = {"state": STATE_UNKNOWN}
                 elif observed.get("state") == STATE_CLEARED:
                     if profile.state == STATE_CLEARED and purpose == "reconcile":
                         effective = {**observed, "state": STATE_UNKNOWN}
@@ -771,6 +874,7 @@ class NetworkFaultService:
                     # Recovery of an interrupted takeover first verifies and
                     # unwinds the retained prior generation/effect.
                     if int(claim.get("prior_generation", 0)):
+                        prior_resolved = False
                         prior_effect = json.loads(claim.get("prior_effect_json") or "{}")
                         prior_desired = claim.get("prior_desired") or profile.desired
                         prior_generation = int(claim["prior_generation"])
@@ -788,12 +892,13 @@ class NetworkFaultService:
                             verified = backend.readback(
                                 prior_desired, request=request, path_key=path_key,
                                 generation=prior_generation,
-                                **({"baseline": profile.baseline}
-                                   if backend_id == NativeBandwidthBackend.backend_id else {}),
+                                **recovery_kwargs,
                             )
                             effective = verified if verified.get("state") == STATE_CLEARED else {"state": STATE_UNKNOWN}
+                            prior_resolved = verified.get("state") == STATE_CLEARED
                         else:
                             effective = prior_observed
+                            prior_resolved = True
                     elif observed.get("state") in (STATE_APPLIED, STATE_PARTIAL):
                         # Native clear restores the first captured baseline; the
                         # other backends remove only the active generation's effect.
@@ -809,6 +914,17 @@ class NetworkFaultService:
                     else:
                         # Unreadable state does not authorize a blind mutation.
                         effective = {"state": STATE_UNKNOWN}
+            except NetworkFaultInvalid:
+                self._store().profile_finalize(
+                    profile.profile_id, claim["claim_id"], generation, STATE_UNKNOWN,
+                    desired=profile.desired, baseline=profile.baseline,
+                    effective={"state": STATE_UNKNOWN, "reason": "template_removed"},
+                    expires_at=profile.expires_at, quarantine=True,
+                    preserve_prior=bool(claim.get("prior_generation")),
+                )
+                result = self._store().profile_get(profile.profile_id)
+                assert result is not None
+                return self._profile(result)
             except NetworkFaultUnknown:
                 effective = {"state": STATE_UNKNOWN}
             state = str(effective.get("state", STATE_UNKNOWN))
@@ -816,8 +932,8 @@ class NetworkFaultService:
             self._store().profile_finalize(profile.profile_id, claim["claim_id"], generation, state,
                 desired=profile.desired, baseline=profile.baseline, effective=effective,
                 expires_at=profile.expires_at,
-                quarantine=quarantine or (purpose == "reconcile" and state not in (STATE_APPLIED, STATE_CLEARED)) or (bool(claim.get("prior_generation")) and state != STATE_CLEARED),
-                preserve_prior=bool(claim.get("prior_generation")) and state != STATE_CLEARED)
+                quarantine=quarantine or (purpose == "reconcile" and state not in (STATE_APPLIED, STATE_CLEARED)) or (bool(claim.get("prior_generation")) and not prior_resolved and state != STATE_CLEARED),
+                preserve_prior=bool(claim.get("prior_generation")) and not prior_resolved and state != STATE_CLEARED)
             result = self._store().profile_get(profile.profile_id)
             assert result is not None
             return self._profile(result)
@@ -855,14 +971,25 @@ class NetworkFaultService:
             current = self._store().profile_by_path(profile.backend_id, profile.path_key)
             if current is None or current["owner"] != profile.owner or int(current["generation"]) != profile.generation:
                 continue
+            if current["state"] == STATE_CLEARED:
+                continue
             if profile.expires_at > now and not current.get("quarantine"):
                 continue
             try:
                 updated = self._mutate_recovery(profile.backend_id, profile.path_key,
                     owner=profile.owner, generation=profile.generation, confirm=False, purpose="expire")
-                if updated.state != STATE_CLEARED or updated.state == STATE_UNKNOWN:
-                    touched.append(updated)
-            except NetworkFaultError:
+                touched.append(updated)
+            except NetworkFaultError as exc:
+                _LOGGER.warning(
+                    "network-fault expiry recovery failed backend=%s path=%s: %s",
+                    profile.backend_id, profile.path_key, _error_text(exc),
+                )
+                continue
+            except sqlite3.Error as exc:
+                _LOGGER.warning(
+                    "network-fault expiry recovery failed backend=%s path=%s: %s",
+                    profile.backend_id, profile.path_key, _error_text(exc),
+                )
                 continue
         return touched
 
@@ -990,10 +1117,6 @@ class WinDivertAgentClient:
         return self.transport.call("clear_filter", {"template_id": template_id, "generation": generation,
                                                     "fixture_id": fixture_id, "attestation": attestation or {}})
 
-    def pass_through(self) -> Any:
-        return self.transport.call("pass_through", {})
-
-
 def watchdog_main() -> int:
     """Run the independent network-fault expiry and reconciliation loop."""
     from . import auditlog, credentials
@@ -1001,6 +1124,11 @@ def watchdog_main() -> int:
     cfg = Config.load()
     credentials.init(cfg)
     pswindows.init(cfg, credentials.redact)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    _LOGGER.setLevel(logging.INFO)
     auditlog.init(cfg)
     service = build_service(cfg)
     interval = max(1, int(cfg.network_fault.watchdog_interval_s))
@@ -1012,20 +1140,44 @@ def watchdog_main() -> int:
         # next one; it must never terminate the watchdog or stop the other
         # profiles from being recovered.
         try:
-            service.expire()
-        except (NetworkFaultError, statestore.StateStoreError):
-            pass
+            expired = service.expire()
+            for profile in expired:
+                _LOGGER.info(
+                    "network-fault watchdog expire finalized backend=%s path=%s state=%s",
+                    profile.backend_id, profile.path_key, profile.state,
+                )
+                if profile.state == STATE_UNKNOWN:
+                    _LOGGER.warning(
+                        "network-fault watchdog quarantine set backend=%s path=%s",
+                        profile.backend_id, profile.path_key,
+                    )
+        except (NetworkFaultError, statestore.StateStoreError, sqlite3.Error) as exc:
+            _LOGGER.warning("network-fault watchdog expiry sweep failed: %s", _error_text(exc))
         try:
             candidates = service.status()
-        except (NetworkFaultError, statestore.StateStoreError):
+        except (NetworkFaultError, statestore.StateStoreError, sqlite3.Error) as exc:
+            _LOGGER.warning("network-fault watchdog status sweep failed: %s", _error_text(exc))
             candidates = []
         for profile in candidates:
             if profile.state == STATE_CLEARED:
                 continue
             try:
-                service.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
-            except (NetworkFaultError, statestore.StateStoreError):
-                continue
+                updated = service.reconcile_profile(backend_id=profile.backend_id, path_key=profile.path_key)
+                if updated is not None:
+                    _LOGGER.info(
+                        "network-fault watchdog reconcile finalized backend=%s path=%s state=%s",
+                        updated.backend_id, updated.path_key, updated.state,
+                    )
+                    if updated.state == STATE_UNKNOWN:
+                        _LOGGER.warning(
+                            "network-fault watchdog quarantine set backend=%s path=%s",
+                            updated.backend_id, updated.path_key,
+                        )
+            except (NetworkFaultError, statestore.StateStoreError, sqlite3.Error) as exc:
+                _LOGGER.warning(
+                    "network-fault watchdog reconcile failed backend=%s path=%s: %s",
+                    profile.backend_id, profile.path_key, _error_text(exc),
+                )
         time.sleep(interval)
 
 
@@ -1034,34 +1186,74 @@ def build_service(cfg: Config, *, environ: dict[str, str] | None = None) -> Netw
     env = dict(os.environ if environ is None else environ)
     manifest = cfg.network_fault
     backends: dict[str, Any] = {}
+
+    def manifest_specs(
+        section: str, specs: Mapping[str, Any], allowed: set[str],
+        safe_defaults: Mapping[str, bool],
+    ) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for name, raw_spec in specs.items():
+            if not isinstance(raw_spec, dict) or set(raw_spec) - allowed:
+                raise NetworkFaultInvalid(
+                    f"network_fault.{section}[{name!r}] contains invalid keys",
+                    reason="invalid_bounds",
+                )
+            safety_flags = set(safe_defaults)
+            if section == "windivert_templates":
+                safety_flags.add("approved")
+            if any(not isinstance(raw_spec[key], bool) for key in safety_flags if key in raw_spec):
+                raise NetworkFaultInvalid(
+                    f"network_fault.{section}[{name!r}] has invalid safety flags",
+                    reason="invalid_bounds",
+                )
+            result[name] = {**safe_defaults, **raw_spec}
+        return result
+
     if manifest.native_vms:
         backends[NativeBandwidthBackend.backend_id] = NativeBandwidthBackend(host=NativeBandwidthHost(cfg), shared_vms=manifest.native_vms)
     if manifest.routers:
+        router_specs = manifest_specs(
+            "routers", manifest.routers,
+            {"management_nic", "data_interface", "egress_queues", "ipv4_covered",
+             "ipv6_covered", "supported_impairments", "shared_path"},
+            {"ipv4_covered": False, "ipv6_covered": False, "shared_path": False},
+        )
         topologies = {name: RouterTopology(
             topology_id=name, management_nic=str(spec.get("management_nic", "")),
             data_interface=str(spec.get("data_interface", "")),
             egress_queues=dict(spec.get("egress_queues", {})),
-            ipv4_covered=bool(spec.get("ipv4_covered", True)), ipv6_covered=bool(spec.get("ipv6_covered", True)),
+            ipv4_covered=bool(spec["ipv4_covered"]), ipv6_covered=bool(spec["ipv6_covered"]),
             supported_impairments=tuple(spec.get("supported_impairments", ("delay", "loss", "rate", "reorder"))),
-            shared_path=bool(spec.get("shared_path", False))) for name, spec in manifest.routers.items()}
+            shared_path=bool(spec["shared_path"])) for name, spec in router_specs.items()}
         router = NetemRouterClient(manifest.router_control_url, manifest.router_auth_env, timeout=manifest.guest_agent_timeout_s)
         backends["netem"] = NetemBackend(router=router, topologies=topologies)
     if manifest.toxiproxy_services:
+        service_specs = manifest_specs(
+            "toxiproxy_services", manifest.toxiproxy_services,
+            {"proxy_id", "listener", "upstream", "protocol", "tls_passthrough",
+             "supported_toxics", "shared_listener"},
+            {"shared_listener": False},
+        )
         services = {name: ToxiproxyService(service_id=name,
             proxy_id=str(spec.get("proxy_id", "")), listener=str(spec.get("listener", "")),
             upstream=str(spec.get("upstream", "")), protocol=str(spec.get("protocol", "tcp")),
             tls_passthrough=bool(spec.get("tls_passthrough", False)),
             supported_toxics=tuple(spec.get("supported_toxics", ("latency", "timeout", "bandwidth"))),
-            shared_listener=bool(spec.get("shared_listener", False)))
-            for name, spec in manifest.toxiproxy_services.items()}
+            shared_listener=bool(spec["shared_listener"]))
+            for name, spec in service_specs.items()}
         proxy = ToxiproxyControlClient(manifest.toxiproxy_control_url, manifest.toxiproxy_auth_env)
         backends["toxiproxy"] = ToxiproxyBackend(proxy=proxy, services=services)
     if manifest.windivert_templates:
+        template_specs = manifest_specs(
+            "windivert_templates", manifest.windivert_templates,
+            {"guest_id", "fixture_id", "bounded", "approved", "shared_guest"},
+            {"bounded": False, "shared_guest": False},
+        )
         templates = {name: WinDivertTemplate(template_id=name,
             guest_id=str(spec.get("guest_id", "")), fixture_id=str(spec.get("fixture_id", "")),
-            bounded=bool(spec.get("bounded", True)), approved=bool(spec.get("approved", False)),
-            shared_guest=bool(spec.get("shared_guest", False)))
-            for name, spec in manifest.windivert_templates.items()}
+            bounded=bool(spec["bounded"]), approved=bool(spec.get("approved", False)),
+            shared_guest=bool(spec["shared_guest"]))
+            for name, spec in template_specs.items()}
         transport = _GuestTransport(cfg, manifest, env)
         backends["windivert"] = WinDivertBackend(agent=WinDivertAgentClient(transport), templates=templates)
     service = NetworkFaultService(cfg, backends=backends)

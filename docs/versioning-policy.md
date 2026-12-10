@@ -49,11 +49,12 @@ A version move MUST update exactly these sites, all in the same PR:
    Historical sections are append-only and must not be rewritten.
 
 Do not hand-edit `server.py VERSION` — it derives from site 2; editing it
-re-introduces the literal-desync class issue #108 closed. The pair
-site-1/site-2 equality against the INSTALLED distribution metadata is
-pinned by `tests/unit/test_version_consistency.py`; the README coupling,
-marker uniqueness, and the server_info payload version by
-`tests/unit/test_versioning_provenance.py`.
+re-introduces the literal-desync class issue #108 closed. The site-1/site-2
+equality against the source-tree `pyproject.toml` version is pinned by
+`tests/unit/test_version_consistency.py`; installed distribution metadata may
+be stale in a worktree and is not used as that test's oracle. The README
+coupling, marker uniqueness, server_info payload version, and policy topics
+are pinned by `tests/unit/test_versioning_provenance.py`.
 
 ## Consumer-side build identity (how to tell two builds apart)
 

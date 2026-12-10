@@ -27,12 +27,33 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 README_PATH = REPO_ROOT / "README.md"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 POLICY_PATH = REPO_ROOT / "docs" / "versioning-policy.md"
+README_REQUIRED_LITERALS = (
+    "this release sets 7",
+    "v6→v7 additive",
+    "prior-desired persistence",
+    "full `.pre-v7 .bak` copy",
+    "restore_pre_v7_backup",
+    "A 0.26\nconfig with a `network_fault` block also fails on 0.25",
+    "self-attested, elevated, version-pinned managed guest agent",
+    "SYSTEM scheduled task in the guest to enforce expiry",
+    "Only an IN-FLIGHT fault call holding its path lease blocks lifecycle work; an applied profile alone does not.",
+    "path keys that lack the `:vm:` marker",
+    "Follow-up #178 can key the guest path on the guest GUID.",
+    "Enable both `destructive.network_fault` and `destructive.elevated_exec`",
+    "`%ProgramData%\\HyperV-Mcp\\netfault_agent.ps1` must be the agent shipped",
+    "version 2.2.0",
+    "`HYPERV_MCP_NETFAULT_AGENT_SHA256` must be readable by the elevated session",
+    "`HYPERV_MCP_NETFAULT_MANIFEST_SHA256` must also be readable",
+    "manifest-pin availability is required at apply, not expiry",
+    "ACL the directory to SYSTEM and Administrators",
+    "No installer or deployment script ships.",
+)
 
 # The versioning policy must enumerate every bump site and the supporting
 # rituals/semantics (issue #67, AC4). Every literal below is required —
 # a policy that silently omits a bump site or semantic fails here.
 POLICY_REQUIRED_LITERALS = (
-    "pyproject.toml",      # bump site: [project] version literal
+    "pyproject.toml",      # bump site: [project] version
     "__version__",         # bump site: src/hyperv_mcp/__init__.py literal
     "test_c03_sdk_port",   # bump site: frozen AC7 re-pin via the issue-16 AMEND
     "README",              # bump site: "## <version> changes" + today-marker
@@ -46,7 +67,10 @@ POLICY_REQUIRED_LITERALS = (
     # hyperv_server_info's mcp_sdk_version field — the policy must name both.
     "0.4.0",
     "mcp_sdk_version",
+    "installed distribution metadata",
+    "stale in a worktree",
 )
+
 
 # plan-critic round 2: the re-pin reference must be a REAL heading line
 # (fragment-linkable), not a substring anywhere; and the README may carry
@@ -56,8 +80,8 @@ VENDORED_REPIN_HEADING_RE = re.compile(r"(?m)^#{1,6}[ \t]+vendored-repin[ \t]*$"
 TODAY_MARKER_RE = re.compile(r"\((\d+\.\d+\.\d+) today\)")
 
 
-def _metadata_version() -> str:
-    """The source-tree project version (installed metadata may be stale)."""
+def _source_project_version() -> str:
+    """Read the source-tree [project] version from pyproject.toml."""
     return _pyproject_version()
 
 
@@ -102,29 +126,28 @@ def _fake_provenance_run_ps(monkeypatch):
 
 
 def test_version_literals_single_sourced():
-    """AC4: every independent version literal must equal the installed
-    distribution metadata version, so no surface can drift on a future
-    bump (checked dynamically — this test survives 0.13.0 and beyond)."""
-    ver = _metadata_version()
+    """AC4: every independent version literal must equal the source-tree
+    project version, so no surface can drift on a future bump."""
+    ver = _source_project_version()
     assert hyperv_mcp.__version__ == ver, (
         f"src/hyperv_mcp/__init__.py __version__={hyperv_mcp.__version__!r} "
-        f"!= installed metadata version {ver!r}"
+        f"!= pyproject.toml project.version {ver!r}"
     )
     assert server_module.VERSION == ver, (
-        f"server.VERSION={server_module.VERSION!r} != installed metadata "
-        f"version {ver!r}"
+        f"server.VERSION={server_module.VERSION!r} != pyproject.toml "
+        f"project.version {ver!r}"
     )
     assert _pyproject_version() == ver, (
-        f"pyproject.toml version={_pyproject_version()!r} != installed "
-        f"metadata version {ver!r}"
+        f"pyproject.toml project.version={_pyproject_version()!r} != "
+        f"source-tree project.version {ver!r}"
     )
 
 
 def test_readme_carries_current_release_section():
     """AC4: README must carry the CURRENT version's changelog section
-    (``## <ver> changes``) and today-marker (``(<ver> today)``), so a
+    (``## <ver> changes``), today-marker (``(<ver> today)``), and policy link, so a
     release that misses the README is caught without reading source."""
-    ver = _metadata_version()
+    ver = _source_project_version()
     text = README_PATH.read_text(encoding="utf-8")
     assert f"## {ver} changes" in text, (
         f"README.md has no '## {ver} changes' section; every release must "
@@ -152,6 +175,12 @@ def test_readme_carries_current_release_section():
     )
 
 
+def test_readme_network_fault_operational_requirements():
+    text = README_PATH.read_text(encoding="utf-8")
+    missing = [literal for literal in README_REQUIRED_LITERALS if literal not in text]
+    assert missing == [], f"README network-fault guidance is missing: {missing}"
+
+
 def test_readme_preserves_release_history():
     """Guard against over-assertion: the README's historical 0.12.0 section
     stays present after future bumps (history is append-only)."""
@@ -164,7 +193,7 @@ def test_readme_preserves_release_history():
 
 def test_server_info_payload_reports_full_provenance(monkeypatch):
     """AC4: the real hyperv_server_info payload builder (default Config,
-    a01-style provenance stub) reports the installed version and the full
+    a01-style provenance stub) reports the source-tree version and the full
     provenance field set — the consumer-side build-distinguishability
     surface. git_revision is a call-time tree probe, so only its presence
     and shape are pinned, never its value."""
@@ -187,9 +216,10 @@ def test_server_info_payload_reports_full_provenance(monkeypatch):
     assert missing == [], (
         f"_server_info_payload is missing provenance fields: {missing}"
     )
-    assert payload["version"] == _metadata_version(), (
-        f"_server_info_payload version {payload['version']!r} != installed "
-        f"metadata version {_metadata_version()!r}"
+    project_version = _source_project_version()
+    assert payload["version"] == project_version, (
+        f"_server_info_payload version {payload['version']!r} != source-tree "
+        f"project.version {project_version!r}"
     )
     assert isinstance(payload["git_revision"], str) and payload["git_revision"], (
         "_server_info_payload git_revision is empty; it must carry the "
@@ -201,6 +231,9 @@ def test_server_info_payload_reports_full_provenance(monkeypatch):
 def test_versioning_policy_document_names_every_required_topic():
     """The existing versioning-policy companion remains available."""
     assert POLICY_PATH.is_file()
+    assert "[docs/versioning-policy.md](docs/versioning-policy.md)" in README_PATH.read_text(encoding="utf-8"), (
+        "README.md must link to docs/versioning-policy.md"
+    )
     text = POLICY_PATH.read_text(encoding="utf-8")
     missing = [literal for literal in POLICY_REQUIRED_LITERALS if literal not in text]
     assert missing == [], f"versioning policy is missing existing topics: {missing}"

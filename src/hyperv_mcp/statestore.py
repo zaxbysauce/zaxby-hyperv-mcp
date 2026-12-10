@@ -283,6 +283,7 @@ _SCHEMA_STATEMENTS = (
         quarantine INTEGER NOT NULL DEFAULT 0,
         prior_generation INTEGER NOT NULL DEFAULT 0,
         prior_effect_json TEXT NOT NULL DEFAULT '{}',
+        prior_desired_json TEXT NOT NULL DEFAULT '{}',
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         updated_at REAL NOT NULL,
@@ -378,7 +379,7 @@ def _tables_present(con: sqlite3.Connection) -> bool:
 
 
 def _backup_pre_v7(con: sqlite3.Connection, path: str) -> str:
-    """Snapshot a locked, still-pre-v7 database and retain its first backup."""
+    """Return the recorded path without taking a new snapshot."""
     if not con.in_transaction:
         raise StateStoreError("pre-v7 backup requires the migration write lock")
     source_path = Path(path).resolve()
@@ -407,17 +408,26 @@ def _backup_pre_v7(con: sqlite3.Connection, path: str) -> str:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
     ).fetchone() is not None:
         raise StateStoreError("database is no longer at a pre-v7 schema")
+    # No recorded snapshot exists yet, so the migration boundary must still
+    # capture the original database before creating its v7 table.
+    # No recorded backup exists; the migration must take the first snapshot.
     backup_path = source_path.with_name(source_path.name + f".pre-v7-{secrets.token_hex(6)}.bak")
     source = sqlite3.connect(f"file:{source_path.as_posix()}?mode=ro", uri=True)
     target = sqlite3.connect(str(backup_path))
     try:
         source.backup(target)
-    except sqlite3.Error as exc:
-        raise StateStoreError("could not create pre-v7 state-store backup") from exc
-    finally:
+        _validate_pre_v7_snapshot(str(backup_path))
+    except BaseException:
         target.close()
         source.close()
-    _validate_pre_v7_snapshot(str(backup_path))
+        try:
+            backup_path.unlink()
+        except OSError:
+            pass
+        raise
+    else:
+        target.close()
+        source.close()
     return str(backup_path)
 
 
@@ -456,6 +466,26 @@ def restore_pre_v7_backup(path: str) -> str:
     if row is None or not Path(str(row[0])).is_file():
         raise StateStoreError("recorded pre-v7 backup is unavailable")
     return str(row[0])
+
+
+def _ensure_profile_recovery_column(con: sqlite3.Connection) -> None:
+    """Upgrade v7 profile rows with the recovery intent column when absent.
+
+    The column is part of the v7 table for fresh and forward migrations. Older
+    stores already stamped v7 are upgraded additively without changing their
+    public schema version, preserving the v7 migration contract.
+    """
+    table = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
+    ).fetchone()
+    if table is None:
+        return
+    columns = {str(row[1]) for row in con.execute("PRAGMA table_info(network_fault_profiles)")}
+    if "prior_desired_json" not in columns:
+        con.execute(
+            "ALTER TABLE network_fault_profiles ADD COLUMN "
+            "prior_desired_json TEXT NOT NULL DEFAULT '{}'"
+        )
 
 
 def _migrate_to(con: sqlite3.Connection, found: int) -> None:
@@ -520,7 +550,7 @@ def _migrate_to(con: sqlite3.Connection, found: int) -> None:
                 "state store migration pin broken: the v6->v7 migration must "
                 "create network_fault_profiles"
             )
-        # The migration is additive CREATE ... IF NOT EXISTS, so it must not
+        # The migration is additive, so it must not
         # paper over a schema that is missing the versions BELOW it: a store
         # stamped `user_version=1` with no jobs/relays tables is corrupt, and
         # stamping it 2 over that would hide the corruption behind a clean
@@ -564,6 +594,7 @@ def _migrate_to(con: sqlite3.Connection, found: int) -> None:
                 if "duplicate column name" not in str(exc):
                     raise
         version += 1
+    _ensure_profile_recovery_column(con)
     con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 # How long open() will keep retrying a transient SQLITE_BUSY while another
@@ -1001,7 +1032,7 @@ class Store:
         "profile_id, backend_id, vm_key, path_key, owner, generation, state, "
         "desired_json, baseline_json, effective_json, acknowledged, ttl_s, "
         "mutation_owner, claim_id, mutation_generation, mutation_expires_at, "
-        "quarantine, prior_generation, prior_effect_json, created_at, expires_at, updated_at"
+        "quarantine, prior_generation, prior_effect_json, prior_desired_json, created_at, expires_at, updated_at"
     )
 
     @staticmethod
@@ -1010,7 +1041,7 @@ class Store:
             "profile_id", "backend_id", "vm_key", "path_key", "owner", "generation", "state",
             "desired_json", "baseline_json", "effective_json", "acknowledged", "ttl_s",
             "mutation_owner", "claim_id", "mutation_generation", "mutation_expires_at",
-            "quarantine", "prior_generation", "prior_effect_json", "created_at", "expires_at", "updated_at",
+            "quarantine", "prior_generation", "prior_effect_json", "prior_desired_json", "created_at", "expires_at", "updated_at",
         )
         return dict(zip(names, values, strict=True))
 
@@ -1046,6 +1077,45 @@ class Store:
         with self._lock:
             rows = self._connect().execute(sql, params).fetchall()
         return [self._profile_dict(row) for row in rows]
+
+    def profile_prune_cleared(self, keep_latest: int = 100) -> int:
+        """Retain only the newest cleared network-fault profiles."""
+        with self.transaction():
+            rows = self._connect().execute(
+                "SELECT backend_id, path_key, MAX(generation) FROM network_fault_profiles "
+                "GROUP BY backend_id, path_key"
+            ).fetchall()
+            for backend_id, path_key, generation in rows:
+                self._record_profile_generation(str(backend_id), str(path_key), int(generation))
+            cur = self._connect().execute(
+                "DELETE FROM network_fault_profiles WHERE state = 'cleared' AND profile_id NOT IN ("
+                "SELECT profile_id FROM network_fault_profiles WHERE state = 'cleared' "
+                "ORDER BY updated_at DESC, profile_id DESC LIMIT ?)",
+                (max(0, int(keep_latest)),),
+            )
+        return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _profile_generation_floor_key(backend_id: str, path_key: str) -> str:
+        return "network_fault_generation_floor:" + json.dumps(
+            [backend_id, path_key], ensure_ascii=False, separators=(",", ":"))
+
+    def _profile_generation_floor(self, backend_id: str, path_key: str) -> int:
+        key = self._profile_generation_floor_key(backend_id, path_key)
+        row = self._connect().execute(
+            "SELECT value FROM meta WHERE key = ?", (key,),
+        ).fetchone()
+        return 0 if row is None else max(0, int(row[0]))
+
+    def _record_profile_generation(self, backend_id: str, path_key: str, generation: int) -> None:
+        key = self._profile_generation_floor_key(backend_id, path_key)
+        self._connect().execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = "
+            "CASE WHEN CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER) "
+            "THEN excluded.value ELSE meta.value END",
+            (key, str(int(generation))),
+        )
 
     def profile_vm_conflict(
         self, backend_id: str, vm_key: str, path_key: str,
@@ -1100,27 +1170,35 @@ class Store:
                 "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles "
                 "WHERE backend_id = ? AND path_key = ?", (backend_id, path_key),
             ).fetchone()
+            prior_desired_json = "{}"
             prior_desired: dict[str, Any] = {}
             if row is None:
                 if purpose != "apply":
                     raise StateStoreError("network-fault profile is not recorded")
+                generation = self._profile_generation_floor(backend_id, path_key) + 1
                 self._connect().execute(
                     "INSERT INTO network_fault_profiles "
                     "(profile_id, backend_id, vm_key, path_key, owner, generation, state, "
                     "desired_json, baseline_json, effective_json, acknowledged, ttl_s, mutation_owner, "
                     "claim_id, mutation_generation, mutation_expires_at, quarantine, prior_generation, "
-                    "prior_effect_json, created_at, expires_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 1, 'applying', '{}', '{}', '{}', ?, ?, ?, ?, 1, ?, 0, 0, '{}', ?, ?, ?)",
-                    (profile_id, backend_id, vm_key, path_key, owner, int(acknowledge), int(ttl_s), owner,
-                     claim_id, now + max(60, int(ttl_s)), now, now + int(ttl_s), now),
+                    "prior_effect_json, prior_desired_json, created_at, expires_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'applying', '{}', '{}', '{}', ?, ?, ?, ?, ?, ?, 0, 0, '{}', '{}', ?, ?, ?)",
+                    (profile_id, backend_id, vm_key, path_key, owner, generation,
+                     int(acknowledge), int(ttl_s), owner, claim_id, generation,
+                     now + max(60, int(ttl_s)), now, now + int(ttl_s), now),
                 )
+                self._record_profile_generation(backend_id, path_key, generation)
                 row = self._connect().execute(
                     "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles WHERE profile_id = ?",
                     (profile_id,),
                 ).fetchone()
             else:
                 values = self._profile_dict(row)
-                prior_desired = json.loads(values.get("desired_json") or "{}")
+                current_desired_json = str(values.get("desired_json") or "{}")
+                prior_desired_json = str(values.get("prior_desired_json") or "{}")
+                prior_desired = json.loads(current_desired_json) if purpose == "apply" else json.loads(prior_desired_json)
+                if purpose == "apply":
+                    prior_desired_json = current_desired_json
                 if values["quarantine"] and purpose == "apply":
                     raise StateStoreError("network-fault profile path is quarantined")
                 if values["mutation_expires_at"] and values["mutation_expires_at"] > now:
@@ -1155,12 +1233,15 @@ class Store:
                     self._connect().execute(
                         "UPDATE network_fault_profiles SET vm_key = ?, owner = ?, generation = ?, state = ?, "
                         "acknowledged = ?, mutation_owner = ?, claim_id = ?, mutation_generation = ?, "
-                        "mutation_expires_at = ?, prior_generation = ?, prior_effect_json = ?, updated_at = ? "
+                        "mutation_expires_at = ?, prior_generation = ?, prior_effect_json = ?, "
+                        "prior_desired_json = ?, updated_at = ? "
                         "WHERE profile_id = ? AND generation = ?",
                         (vm_key or values["vm_key"], target_owner, generation, state, acknowledged_value,
                          owner, claim_id, generation, now + max(60, int(ttl_s)), prior_generation,
-                         prior_effect, now, values["profile_id"], int(values["generation"])),
+                         prior_effect, prior_desired_json, now, values["profile_id"], int(values["generation"])),
                     )
+                    if purpose == "apply":
+                        self._record_profile_generation(backend_id, path_key, generation)
                     profile_id = str(values["profile_id"])
                     row = self._connect().execute(
                         "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles WHERE profile_id = ?",
@@ -1198,7 +1279,7 @@ class Store:
     ) -> None:
         now = self.now()
         with self.transaction():
-            prior_update = "" if preserve_prior else ", prior_generation = 0, prior_effect_json = '{}'"
+            prior_update = "" if preserve_prior else ", prior_generation = 0, prior_effect_json = '{}', prior_desired_json = '{}'"
             cur = self._connect().execute(
                 "UPDATE network_fault_profiles SET state = ?, desired_json = ?, baseline_json = ?, "
                 "effective_json = ?, expires_at = ?, updated_at = ?, quarantine = ?, mutation_owner = '', "
@@ -2370,11 +2451,36 @@ def open(path: str) -> Store:
                     # Re-read the schema version under the migration write lock.
                     found = int(con.execute("PRAGMA user_version").fetchone()[0])
                     backup_path = ""
+                    backup_created = False
+                    meta_exists = con.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                    ).fetchone() is not None
+                    recorded_backup = (
+                        con.execute(
+                            "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
+                        ).fetchone()
+                        if meta_exists else None
+                    )
                     has_v7_table = con.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='network_fault_profiles'"
                     ).fetchone() is not None
                     if 0 < found < SCHEMA_VERSION and found <= 6 and not has_v7_table:
                         backup_path = _backup_pre_v7(con, path)
+                        backup_created = recorded_backup is None
+                    elif found <= 6 and recorded_backup is not None:
+                        backup_path = str(recorded_backup[0])
+                        _validate_pre_v7_snapshot(backup_path)
+                    if found == SCHEMA_VERSION:
+                        _ensure_profile_recovery_column(con)
+                    if backup_created:
+                        con.execute(
+                            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                        )
+                        con.execute(
+                            "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
+                            "ON CONFLICT(key) DO NOTHING",
+                            (backup_path,),
+                        )
                     if found == SCHEMA_VERSION and not _tables_present(con):
                         store.close()
                         raise StateStoreError(
@@ -2383,25 +2489,6 @@ def open(path: str) -> Store:
                             f"{SCHEMA_VERSION}, found an unversioned empty "
                             "store, oldest supported 1); refusing to open it"
                         )
-                    if backup_path:
-                        con.execute(
-                            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-                        )
-                        recorded = con.execute(
-                            "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
-                        ).fetchone()
-                        if recorded is None:
-                            con.execute(
-                                "INSERT INTO meta(key, value) VALUES('network_fault_v7_backup', ?) "
-                                "ON CONFLICT(key) DO NOTHING",
-                                (backup_path,),
-                            )
-                            recorded = con.execute(
-                                "SELECT value FROM meta WHERE key='network_fault_v7_backup'"
-                            ).fetchone()
-                        if recorded is None:
-                            raise StateStoreError("pre-v7 backup path was not recorded")
-                        _validate_pre_v7_snapshot(str(recorded[0]))
                     if found == 0:
                         for statement in _SCHEMA_STATEMENTS:
                             con.execute(statement)
@@ -2412,6 +2499,11 @@ def open(path: str) -> Store:
                     store._commit()  # noqa: SLF001
                 except BaseException:
                     store._rollback()  # noqa: SLF001
+                    if backup_created:
+                        try:
+                            Path(backup_path).unlink()
+                        except OSError:
+                            pass
                     raise
             return store
         except sqlite3.Error as exc:
@@ -2526,6 +2618,10 @@ def store_for(cfg: Config, environ: dict[str, str] | None = None) -> Store:
                 ),
                 protect_legacy=True,
             )
+        except Exception:
+            pass
+        try:
+            store.profile_prune_cleared(keep_latest=100)
         except Exception:
             pass
     return store

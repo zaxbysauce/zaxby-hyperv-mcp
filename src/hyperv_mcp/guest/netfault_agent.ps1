@@ -79,9 +79,9 @@ function Test-Template($TemplateId, $FixtureId = '') {
     if ($FixtureId -and [string]$template.fixture_id -ne [string]$FixtureId) { throw 'Fixture identity does not match the signed manifest' }
     return $template
 }
-function Invoke-Fixture($Template, $Action) {
+function Invoke-Fixture($Template, $Action, $RecordedHash = '') {
     $filterPath = [string]$Template.filter_path
-    $fixtureHash = [string]$Template.fixture_sha256
+    $fixtureHash = if ($RecordedHash) { [string]$RecordedHash } else { [string]$Template.fixture_sha256 }
     if (-not $filterPath -or -not $fixtureHash -or -not (Test-Path -LiteralPath $filterPath)) { throw 'Signed fixture script is unavailable' }
     $actualHash = (Get-Sha256Hex $filterPath)
     if ($actualHash -ne $fixtureHash.ToLowerInvariant()) { throw 'Signed fixture script hash does not match the manifest' }
@@ -91,8 +91,22 @@ function Invoke-Fixture($Template, $Action) {
     if ($result -isnot [System.Collections.IDictionary]) { throw 'Signed fixture returned invalid readback' }
     return $result
 }
-function Set-PassThrough($Template) {
-    $null = Invoke-Fixture $Template 'Clear'
+function Set-PassThrough($Template, $RecordedHash = '') {
+    $null = Invoke-Fixture $Template 'Clear' $RecordedHash
+}
+function Remove-Watchdog {
+    Unregister-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+}
+function Get-RecordedFixture {
+    if (-not $State.template_id) { throw 'Recorded template identity is unavailable' }
+    if ($State.fixture_path -and $State.fixture_sha256 -and $State.fixture_id) {
+        return @{
+            filter_path=[string]$State.fixture_path
+            fixture_sha256=[string]$State.fixture_sha256
+            fixture_id=[string]$State.fixture_id
+        }
+    }
+    return Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
 }
 $InputObject = $Payload | ConvertFrom-Json -AsHashtable
 $State = Read-State
@@ -121,7 +135,7 @@ switch ($Method) {
         $watchdogAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File `"$PSCommandPath`" -Method watchdog"
         $watchdogTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
         Register-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' -Action $watchdogAction -Trigger $watchdogTrigger -RunLevel Highest -User 'SYSTEM' -Force | Out-Null
-        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; pending_apply=$true; pending_since=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); attestation=$InputObject.attestation; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
+        $State = @{ template_id=$template; generation=$generation; fixture_id=[string]$approved.fixture_id; fixture_path=[string]$approved.filter_path; fixture_sha256=[string]$approved.fixture_sha256; pending_apply=$true; pending_since=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); attestation=$InputObject.attestation; installed=$false; pass_through=$true; lease_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds(); ttl_expires=[DateTimeOffset]::UtcNow.AddSeconds($ttl).ToUnixTimeSeconds() }
         Save-State $State
         $installed = Invoke-Fixture $approved 'Apply'
         $actual = Invoke-Fixture $approved 'Read'
@@ -145,46 +159,52 @@ switch ($Method) {
         @{ installed=[bool]$actual.installed; generation=$(if ($actual.installed) { [int]$actual.generation } else { $null }); pass_through=[bool]$actual.pass_through } | ConvertTo-Json -Compress
     }
     'clear_filter' {
-        $approved = Test-Template ([string]$InputObject.template_id) ([string]$State.fixture_id)
         if ([string]$InputObject.template_id -ne [string]$State.template_id -or [int]$InputObject.generation -ne [int]$State.generation) { throw 'Stale generation' }
-        $actual = Invoke-Fixture $approved 'Read'
+        $recordedFixture = Get-RecordedFixture
+        $actual = Invoke-Fixture $recordedFixture 'Read' $State.fixture_sha256
         if ($actual.installed -and [int]$actual.generation -ne [int]$InputObject.generation) { throw 'Fixture generation does not match the requested generation' }
-        if ($actual.installed) { $actual = Invoke-Fixture $approved 'Clear' }
+        if ($actual.installed) { $actual = Invoke-Fixture $recordedFixture 'Clear' $State.fixture_sha256 }
         $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through; Save-State $State
+        if (-not $State.installed -and $State.pass_through) { Remove-Watchdog }
         @{ cleared=[bool]$actual.cleared; generation=[int]$State.generation } | ConvertTo-Json -Compress
     }
     'pass_through' {
-        if ($State.template_id) { $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id); $null = Set-PassThrough $approved }
+        if ($State.template_id) { $recordedFixture = Get-RecordedFixture; $null = Set-PassThrough $recordedFixture $State.fixture_sha256 }
         $State.installed=$false; $State.pass_through=$true; Save-State $State
+        Remove-Watchdog
         @{ pass_through=$true } | ConvertTo-Json -Compress
     }
     'watchdog' {
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         if ($State.template_id) {
-            $approved = Test-Template ([string]$State.template_id) ([string]$State.fixture_id)
-            $actual = Invoke-Fixture $approved 'Read'
+            $recordedFixture = Get-RecordedFixture
+            $actual = Invoke-Fixture $recordedFixture 'Read' $State.fixture_sha256
             $foreignGeneration = [bool]$actual.installed -and [int]$actual.generation -ne [int]$State.generation
             if ($State.pending_apply) {
                 if (-not $foreignGeneration) {
                     $pendingSince = [int]$State.pending_since
                     if (($now - $pendingSince) -gt $PENDING_GRACE_S) {
                         if ($actual.installed) {
-                            $null = Set-PassThrough $approved
-                            $actual = Invoke-Fixture $approved 'Read'
+                            $null = Set-PassThrough $recordedFixture $State.fixture_sha256
+                            $actual = Invoke-Fixture $recordedFixture 'Read' $State.fixture_sha256
                         }
                         $State.pending_apply=$false
                         $State.installed=[bool]$actual.installed
                         $State.pass_through=[bool]$actual.pass_through
                         Save-State $State
+                        if (-not $State.installed -and $State.pass_through) { Remove-Watchdog }
                     }
                 }
             }
             if (-not $foreignGeneration -and ($now -ge [int]$State.lease_expires -or $now -ge [int]$State.ttl_expires) -and $actual.installed) {
-                $null = Set-PassThrough $approved
-                $actual = Invoke-Fixture $approved 'Read'
+                $null = Set-PassThrough $recordedFixture $State.fixture_sha256
+                $actual = Invoke-Fixture $recordedFixture 'Read' $State.fixture_sha256
                 $State.installed=[bool]$actual.installed; $State.pass_through=[bool]$actual.pass_through
                 Save-State $State
+                if (-not $State.installed -and $State.pass_through) { Remove-Watchdog }
             }
+        } else {
+            Remove-Watchdog
         }
         @{ installed=[bool]$State.installed; pass_through=[bool]$State.pass_through } | ConvertTo-Json -Compress
     }

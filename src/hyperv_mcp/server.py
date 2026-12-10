@@ -5584,22 +5584,49 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             confirm: Required explicit confirmation for this destructive change.
             acknowledge: Acknowledge takeover of an occupied shared path.
             ttl_s: Optional profile lifetime in seconds; zero uses the configured default.
-            lease_id: Optional lease citation for compatible clients.
-            fencing_token: Optional fencing token paired with lease_id.
+            lease_id: Optional lease citation; a supplied citation is authorized in the body.
+            fencing_token: Fencing token paired with a supplied lease_id.
             detach: Request detached execution when supported by the controller.
             idempotency_key: Optional detached-operation retry key.
         """
-        del lease_id, fencing_token, detach, idempotency_key
+        del detach, idempotency_key
         cfg = _cfg()
+        policy.require_destructive(
+            cfg, networkfault.CATEGORY, confirm, "apply network fault profile")
+        service = _NETWORK_FAULT_SERVICE
+        backends = getattr(service, "backends", None)
+        backend = backends.get(backend_id) if backends is not None else None
+        path_kind = getattr(backend, "path_kind", "vm") if backend is not None else "vm"
+        if backend is not None and path_kind == "vm" and bool(vm_name) == bool(vm_id):
+            raise networkfault.NetworkFaultInvalid(
+                "exactly one of vm_name or vm_id is required for a VM-scoped backend",
+                reason="invalid_target",
+            )
         ref = vmident.resolve(cfg, vm_name=vm_name, vm_id=vm_id) if vm_id or vm_name else vmident.VMRef(id="", name="")
         if ref.id:
             policy.vm_allowed(cfg, ref.name)
+        owner = auditlog.current_agent_id() or ""
+        if lease_id:
+            lease_vm = ref.id
+            if path_kind == "guest":
+                template = getattr(backend, "templates", {}).get(desired.get("template_id"), {})
+                lease_vm = str(getattr(template, "guest_id", "") or "")
+            leases.authorize(
+                cfg, lease_id, int(fencing_token), auditlog.current_agent_id(), "network_fault",
+                vm_hint=lease_vm, vm_name_hint=ref.name if lease_vm else "",
+            )
         request = networkfault.FaultRequest(
-            backend_id=backend_id, vm_key=ref.id, owner=auditlog.current_agent_id() or "",
+            backend_id=backend_id, vm_key=ref.id, owner=owner,
             desired=desired, confirm=confirm, acknowledge=acknowledge, ttl_s=ttl_s or None,
         )
-        profile = _NETWORK_FAULT_SERVICE.apply(request)
-        return {"ok": True, **dataclasses.asdict(profile)}
+        with _audit("hyperv_network_fault_apply", ref.name, "network_fault",
+                    lease_ref=lease_id[:16] if lease_id else None) as op:
+            profile = service.apply(request)
+            op.result = {
+                "backend_id": profile.backend_id, "path_key": profile.path_key,
+                "generation": profile.generation, "state": profile.state,
+            }
+            return {"ok": True, **dataclasses.asdict(profile)}
 
     @mcp.tool()
     def hyperv_network_fault_status(backend_id: str = "", vm_name: str = "", vm_id: str = "") -> dict:
@@ -5617,6 +5644,22 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             policy.vm_allowed(cfg, ref.name)
             vm_key = ref.id
         profiles = _NETWORK_FAULT_SERVICE.status(backend_id=backend_id, vm_key=vm_key)
+        if not vm_key and not cfg.unrestricted:
+            # Unfiltered enumeration drops guest/path-keyed rows with no VM key;
+            # they cannot be safely attributed to a policy-visible VM.
+            visible_profiles = []
+            for profile in profiles:
+                if not profile.vm_key:
+                    continue
+                try:
+                    ref = vmident.resolve(cfg, vm_id=profile.vm_key)
+                    policy.vm_allowed(cfg, ref.name)
+                except Exception:
+                    # Stored keys are often GUIDs, while policy is name-based.
+                    # Resolution failure must not expose a restricted row.
+                    continue
+                visible_profiles.append(profile)
+            profiles = visible_profiles
         return {"ok": True, "profiles": [dataclasses.asdict(p) for p in profiles]}
 
     @mcp.tool()
@@ -5632,17 +5675,47 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             path_key: Durable operator-derived path identifier returned by apply.
             generation: Profile generation returned by apply; stale generations are refused.
             confirm: Required explicit confirmation for removal of the fault profile.
-            lease_id: Optional lease citation for compatible clients.
-            fencing_token: Optional fencing token paired with lease_id.
+            lease_id: Optional lease citation; a supplied citation is authorized in the body.
+            fencing_token: Fencing token paired with a supplied lease_id.
             detach: Request detached execution when supported by the controller.
             idempotency_key: Optional detached-operation retry key.
         """
-        del lease_id, fencing_token, detach, idempotency_key
-        profile = _NETWORK_FAULT_SERVICE.clear(
-            backend_id=backend_id, path_key=path_key,
-            owner=auditlog.current_agent_id() or "", generation=generation, confirm=confirm,
-        )
-        return {"ok": True, **dataclasses.asdict(profile)}
+        del detach, idempotency_key
+        cfg = _cfg()
+        owner = auditlog.current_agent_id() or ""
+        if lease_id:
+            profile = next((
+                item for item in _NETWORK_FAULT_SERVICE.status(backend_id=backend_id)
+                if item.path_key == path_key
+            ), None)
+            target_vm = profile.vm_key if profile is not None else ""
+            if not target_vm and ":guest:" in path_key:
+                target_vm = path_key.split(":guest:", 1)[1].split(":", 1)[0]
+            if not target_vm:
+                target_vm = path_key.split(":vm:", 1)[1].split(":", 1)[0] if ":vm:" in path_key else ""
+            if not target_vm:
+                lease_rows = leases.owned_rows(cfg, lease_id, auditlog.current_agent_id())
+                target_vm = lease_rows[0].vm_key if lease_rows else ""
+            leases.authorize(
+                cfg, lease_id, int(fencing_token), auditlog.current_agent_id(), "network_fault",
+                vm_hint=target_vm,
+            )
+        with _audit("hyperv_network_fault_clear", "", "network_fault",
+                    lease_ref=lease_id[:16] if lease_id else None) as op:
+            # The service repeats this gate for direct API callers. Keeping the
+            # tool boundary explicit makes refusal happen inside the audit
+            # context, before profile lookup or lease acquisition.
+            policy.require_destructive(
+                cfg, networkfault.CATEGORY, confirm, "clear network fault profile")
+            profile = _NETWORK_FAULT_SERVICE.clear(
+                backend_id=backend_id, path_key=path_key,
+                owner=owner, generation=generation, confirm=confirm,
+            )
+            op.result = {
+                "backend_id": profile.backend_id, "path_key": profile.path_key,
+                "generation": profile.generation, "state": profile.state,
+            }
+            return {"ok": True, **dataclasses.asdict(profile)}
 
     def _owned_lease_or_invalid(lease_id: str) -> list:
         """The caller's own live lease rows, or raise ValueError -> "invalid".
@@ -6076,9 +6149,12 @@ def _uia_prevalidate_result(tool: str, arguments: dict) -> Any:
 
 
 def _row_vm_allowed(cfg: Config, row) -> bool:
-    """Whether a stored lease row's VM passes the caller's vm policy."""
+    """Whether a stored row's VM passes the caller's VM policy."""
     try:
-        policy.vm_allowed(cfg, row.vm_name or row.vm_id)
+        policy.vm_allowed(
+            cfg, getattr(row, "vm_name", "") or getattr(row, "vm_id", "")
+            or getattr(row, "vm_key", ""),
+        )
         return True
     except policy.PolicyDenied:
         return False
@@ -6101,8 +6177,9 @@ def _lease_gate(name: str, arguments: dict) -> tuple[dict | None, object | None]
     """The pre-body lease check for a mutating tool (issue #23).
 
     Returns an ok:false envelope when the call is refused, else None. It reads
-    the RAW arguments -- the two parameters exist on the signatures so the SDK
-    validates them and the schema advertises them; the bodies never read them.
+    the RAW arguments -- the parameters exist on the signatures so the SDK
+    validates them and the schema advertises them; self-gated bodies authorize
+    explicit citations or use their internal path lease.
 
     Order matters: a presented lease is authorized first (unknown / not-owned /
     expired / fenced / wrong scope / wrong VM); then the required-without-lease
@@ -6113,9 +6190,9 @@ def _lease_gate(name: str, arguments: dict) -> tuple[dict | None, object | None]
     if scope is None:
         return None, None
     if name in _SELF_GATED_TOOLS:
-        # self-gated: the body/coordinator runs the full lease decision
-        # (authorize / required / assert_unleased) per plan; here we
-        # bypass only the single-hint logic, NOT the scope entry above.
+        # These network-fault bodies authorize any explicitly presented lease;
+        # omitted citations use the internal path lease, satisfying required mode.
+        # Bypass only the generic single-hint logic, NOT the scope entry above.
         return None, None
     cfg = _cfg()
     agent = auditlog.current_agent_id()

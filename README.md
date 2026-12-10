@@ -1178,14 +1178,26 @@ authorizes an operation policy denies.
 
 ### Network fault profiles
 
-The three `hyperv_network_fault_*` tools provide a deny-by-default, manifest-driven `network_fault` capability. Enable `destructive.network_fault` and configure only the backend manifests and authenticated control endpoints that the operator owns. `apply` accepts a closed backend profile, `status` is read-only, and `clear` is fenced by owner and profile generation. The service records a durable baseline, desired profile, effective readback, expiry, and generation in schema v7. The profile generation advances only for applies; clear/recovery does not consume a generation. Apply and clear require `confirm=true`.
+The three `hyperv_network_fault_*` tools provide a deny-by-default, manifest-driven `network_fault` capability. Enable both `destructive.network_fault` and `destructive.elevated_exec`: the WinDivert backend runs guest scripts elevated, so the network-fault switch alone is insufficient. Configure only the backend manifests and authenticated control endpoints that the operator owns. `apply` accepts a closed backend profile, `status` is read-only, and `clear` is fenced by owner and profile generation. The service records a durable baseline, desired profile, effective readback, expiry, and generation in schema v7. The profile generation advances only for applies; clear/recovery does not consume a generation. Apply and clear require `confirm=true`.
+
+When `leases.required` is enabled, network-fault `apply` and `clear` are satisfied by the service's internal path-keyed lease, fenced by owner and generation; a presented lease citation is also authorized when supplied. Removing a configured template, service, or topology while its profile is live strands that profile in `UNKNOWN` with quarantine (`template_removed`) until the configuration entry is restored or the operator clears the profile manually.
+
+#### WinDivert guest provisioning
+
+- `%ProgramData%\HyperV-Mcp\netfault_agent.ps1` must be the agent shipped at `src/hyperv_mcp/guest/netfault_agent.ps1` (version 2.2.0).
+- `%ProgramData%\HyperV-Mcp\network-fault-manifest.json` is operator-authored. Each template must carry `approved`, `bounded`, `fixture_id`, `filter_path`, `fixture_sha256`, and `guest_id`, as in the configured template.
+- `HYPERV_MCP_NETFAULT_AGENT_SHA256` must be readable by the elevated session driven by the host.
+- For apply, `HYPERV_MCP_NETFAULT_MANIFEST_SHA256` must also be readable by that elevated session.
+- After apply, expiry restoration verifies the fixture against the hash recorded at apply time; manifest-pin availability is required at apply, not expiry.
+- ACL the directory to SYSTEM and Administrators. The sibling UIA helper sets this ACL; this repository does not.
+- No installer or deployment script ships. Without these files, hashes, and permissions, the capability fails closed.
 
 - **Native Hyper-V bandwidth:** a finite adapter cap, 1,000 through 100,000,000,000 bits/s; no latency, packet loss, reorder, DNS, UDP, QUIC, raw-packet, or whole-VM claim.
 - **Netem:** isolated-router control on the management network; delay 0–1,000,000 ms, loss/reorder 0–100 percent, rate 1–100,000,000,000 bits/s. Operator-owned router agent credentials and installation are not supplied by the server.
 - **Toxiproxy:** only registered TCP services and latency (0–600,000 ms), timeout (0–600,000 ms), or bandwidth (1–1,000,000 KB/s) toxics through the authenticated gateway. This is TCP or TLS passthrough, not HTTP inspection. Caller-supplied upstream, listener, proxy ID, or UDP/QUIC is refused.
-- **WinDivert:** only approved, bounded guest templates associated with a synthetic fixture and a verified, elevated, version-pinned managed guest agent. Callers cannot supply a filter expression.
+- **WinDivert:** only approved, bounded guest templates associated with a synthetic fixture and a self-attested, elevated, version-pinned managed guest agent. The agent checks its own hash against the operator-provisioned pin; the host compares digests reported by the guest. Applying a profile registers a SYSTEM scheduled task in the guest to enforce expiry; clearing the profile removes that task. Callers cannot supply a filter expression.
 
-The conflict matrix is path-oriented. `network_fault` profile mutations serialize on the derived path lease; two isolated paths can proceed independently. On VM-scoped paths, a live lifecycle lease blocks fault work, and a live VM-scoped fault lease blocks lifecycle work. `lifecycle` remains exclusive against VM-keyed scopes. **Shared path:** a second agent's profile mutation on an occupied path is refused with reason `conflict` unless it acknowledges the active profile, and an acknowledged apply takes the path over as ONE row with an advanced generation and the acknowledgement recorded. **Shared VM:** on a VM the operator declared shared, an apply onto a DIFFERENT adapter is refused regardless of acknowledgement, before any host write. The shared-path decision is made inside the durable claim's own transaction rather than on the lease, because the lease's conflict probe excludes the caller's own leases and so cannot see two concurrent operations from one owner. **Known scope gap:** listener-scoped Toxiproxy and guest-scoped WinDivert paths carry no VM identity; therefore lifecycle exclusion does not fire for such paths, including a VM behind an active shared listener. Removing the VM recorded as the requesting VM still consults the default cleanup provider and refuses while unresolved profiles remain; other VMs sharing that listener are not inferred by the lifecycle layer.
+The conflict matrix is path-oriented. `network_fault` profile mutations serialize on the derived path lease; two isolated paths can proceed independently. On VM-scoped paths, a live lifecycle lease blocks fault work, and a live VM-scoped fault lease blocks lifecycle work. `lifecycle` remains exclusive against VM-keyed scopes. Only an IN-FLIGHT fault call holding its path lease blocks lifecycle work; an applied profile alone does not. **Shared path:** a second agent's profile mutation on an occupied path is refused with reason `conflict` unless it acknowledges the active profile, and an acknowledged apply takes the path over as ONE row with an advanced generation and the acknowledgement recorded. **Shared VM:** on a VM the operator declared shared, an apply onto a DIFFERENT adapter is refused regardless of acknowledgement, before any host write. The shared-path decision is made inside the durable claim's own transaction rather than on the lease, because the lease's conflict probe excludes the caller's own leases and so cannot see two concurrent operations from one owner. **Known scope gap:** listener-scoped Toxiproxy and guest-scoped WinDivert paths have path keys that lack the `:vm:` marker used for VM-scoped lifecycle exclusion. WinDivert's `windivert:guest:<guest_id>` key DOES carry a VM identity because `guest_id` is passed as `vm_id` to guest execution, but its path-key format means lifecycle exclusion does not fire for it; listener-scoped Toxiproxy paths likewise do not trigger lifecycle exclusion, including for a VM behind an active shared listener. Follow-up #178 can key the guest path on the guest GUID. Removing the VM recorded as the requesting VM still consults the default cleanup provider and refuses while unresolved profiles remain; other VMs sharing that listener are not inferred by the lifecycle layer.
 
 The watchdog runs as the separately supervised `hyperv-mcp-network-watchdog` process and retries expiry/reconciliation. The MCP process exposes recovery but does not schedule a timer. Install it under a Windows service or another restartable supervisor, using the same config and state database. No real-host efficacy is asserted; no UDP, QUIC, DNS, raw-packet, whole-VM, HTTP inspection, caller-supplied upstream/filter/proxy, or automatic application rerouting is claimed.
 
@@ -1193,7 +1205,9 @@ Upgrade notes: enabling `leases.required` on a shared controller is a breaking
 change for clients that have not adopted leases — they will start receiving
 `lease_required`. That is the intended design for a multi-agent host. An OLDER
 binary cannot load a config file that contains the `leases` key at all
-(unknown config key at startup) — remove the key before downgrading.
+(unknown config key at startup) — remove the key before downgrading. A 0.26
+config with a `network_fault` block also fails on 0.25 because that older
+binary rejects the unknown top-level key.
 Anonymous leases (`--allow-anonymous`, or stdio where every caller is
 unattributed) are a supported posture: they provide mutual exclusion between
 processes but NO identity — any unattributed process that learns the lease id
@@ -1249,18 +1263,32 @@ Lifecycle after a restart:
   credential error rather than silently substituting whatever credentials the
   environment now holds.
 
-The schema is versioned with `PRAGMA user_version` (this release sets 6; a
+The schema is versioned with `PRAGMA user_version` (this release sets 7; a
 v1 database written by 0.4.x gains the lease tables automatically on first
 open, a v2 database written by 0.5.x gains the `ops`/`events`/`meta`
 tables, a v3 database gains the credential-metadata columns, a v4 database
 gains the relay-kind column, and a v5 database gains the operation
-generation/send-state columns plus the `vm_epochs` table — every migration
-is additive and transactional) and
-migrations only go forward. Rolling the BINARY back does not roll the
-DATABASE back: a v5 binary refuses a database this release has migrated to
-v6. A database written by a newer build is refused rather than silently
-corrupted; conversely, an OLDER binary refuses any config file that contains
-the `leases` key OR any `destructive` key it does not know (e.g. the #112 `vm_remove`/`offline_harvest` switches) (unknown config key) — remove the key or upgrade the binary.
+generation/send-state columns plus the `vm_epochs` table. The v6→v7 additive
+migration adds `network_fault_profiles` (including prior-desired persistence
+for interrupted-takeover recovery, added idempotently to existing v7
+databases). The migration is transactional and migrations only go forward.
+Before migrating a pre-v7
+database, the store retains a full `.pre-v7 .bak` copy. To roll back, stop any
+running binary, then from the project environment run:
+
+```powershell
+python -c "from hyperv_mcp.statestore import restore_pre_v7_backup; print(restore_pre_v7_backup(r'C:\path\to\state.db'))"
+```
+
+Copy the printed backup file over that store path, delete stale `-wal` and
+`-shm` sidecar files if present, then start the older binary.
+Rolling the BINARY back does not roll the DATABASE back: a v6 binary refuses a
+database migrated to v7. A database
+written by a newer build is refused rather than silently corrupted;
+conversely, an OLDER binary refuses any config file that contains the
+`leases` key OR any `destructive` key it does not know (e.g. the #112
+`vm_remove`/`offline_harvest` switches) (unknown config key) — remove the key
+or upgrade the binary.
 
 ## Durable operation handles: detach, idempotency, and the event cursor (issue #24)
 
@@ -1382,7 +1410,7 @@ Configuration file (JSON), selected with `HYPERV_MCP_CONFIG`:
                                        // %ProgramData%\hyperv-mcp\ps-slots (shared per host); a shared
                                        // temp dir when ProgramData is unset (per-account on Windows).
                                        // All servers on a host must use the same value and cap
-  "agent_isolation": { "cleanup_provider": "none" },  // optional per-agent cleanup seam (issue #31 supplement): a named registered provider is consulted before hyperv_vm_remove deletes (CLEAN proceeds; PENDING/UNKNOWN/FAILED refuse); "none" = default = no consult
+  "agent_isolation": { "cleanup_provider": "none" },  // optional per-agent cleanup seam (issue #31 supplement): with network-fault backends configured, "none" uses that service as the default provider and hyperv_vm_remove consults it (CLEAN proceeds; PENDING/UNKNOWN/FAILED refuse); a named registered provider replaces the default (chain it to retain network-fault cleanup)
   "psdirect_session_reuse": true,      // reuse PowerShell Direct sessions across calls (issue #21).
                                        // See "PowerShell Direct session reuse" below
  "state_db_path": null,                // durable state store location (issue #22); null = the
@@ -1783,7 +1811,7 @@ These tools refuse to run unless their category is enabled **and** (when
 | `hyperv_vm_media_attach` / `media_detach` / `network_set` | `media` (reversible, no confirm) |
 | `hyperv_vm_create` / `disk_add` / `firmware_set_boot_order` / `tpm_set` / `secureboot_set` | `vm_provision` + `confirm` |
 | `hyperv_vm_clone` | `vm_provision` + `confirm` (creates a VM on a differencing disk over a read-only golden image) |
-| `hyperv_vm_remove` | `vm_remove` + `confirm` (removes the stopped VM's registration; `delete_disks=true` additionally deletes only its own disk files). Issue #31 supplement: consults the configured `agent_isolation.cleanup_provider` before deletion (CLEAN proceeds; PENDING/UNKNOWN/FAILED refuse; `none` = default = no consult) |
+| `hyperv_vm_remove` | `vm_remove` + `confirm` (removes the stopped VM's registration; `delete_disks=true` additionally deletes only its own disk files). Issue #31 supplement: before deletion, `none` selects the default network-fault service when backends are configured; a named provider replaces that default (CLEAN proceeds; PENDING/UNKNOWN/FAILED refuse; chain a named provider if network-fault cleanup is also required) |
 | `hyperv_harvest_offline_logs` | `offline_harvest` (read-only, no confirm — mounts the guest disk read-only and copies the fixed log set) |
 | `hyperv_vm_set_resolution` | `display` (reversible, no confirm; applies at next start) — its `restart=true` stop/start additionally needs `stop` + `confirm` |
 | `hyperv_ui_invoke` / `hyperv_ui_set_value` / `hyperv_ui_focus` | `ui_input` (no confirm — element-level interactive input; the lease gate runs first) |
@@ -3083,7 +3111,7 @@ absolute pixels.
 |------|-----------|---------|
 | `hyperv_vm_create` | `name`, `vhd_path`, `memory_mb=2048`, `cpu_count=1` (applied to the new VM via `Set-VMProcessor`), `generation=2`, `vhd_size_gb=64`, `switch_name?`, `confirm` | `{ok, id, name, state, generation}` |
 | `hyperv_vm_clone` | `name`, `parent_vhd_path`, `vhd_path`, `memory_mb=2048`, `cpu_count=1` (applied), `generation=2`, `switch_name?`, `confirm` | `{ok, id, name, state, generation, vhd_path, parent_vhd_path, parent_made_read_only}` |
-| `hyperv_vm_remove` | `vm_name` or `vm_id`, `delete_disks=false`, `confirm` | `{ok, status, vm_name, deleted[], kept[{path, reason}]}` — refuses non-Off (use `hyperv_stop_vm`); with `delete_disks=true` deletes only the VM's own disks (never differencing ancestors, never outside `host_write_roots`), waiting out the post-removal checkpoint merge (bounded). `deleted[]` is present only with `delete_disks=true`; `kept` reasons: `not_owned_ancestor` (a differencing ancestor — never deleted), `in_use_by_other_vm`, `outside_host_write_roots`, `merge_pending` (retry the removal later), `already_gone` (the merge consumed it), `cleanup_leg_failed: …`, `delete_failed: …`. Issue #31 supplement: when `agent_isolation.cleanup_provider` names a registered provider, the removal consults it BEFORE any deletion work (CLEAN proceeds; PENDING/UNKNOWN/FAILED or a raising provider refuse fail-closed; only the literal `none` — the default — skips the consult) |
+| `hyperv_vm_remove` | `vm_name` or `vm_id`, `delete_disks=false`, `confirm` | `{ok, status, vm_name, deleted[], kept[{path, reason}]}` — refuses non-Off (use `hyperv_stop_vm`); with `delete_disks=true` deletes only the VM's own disks (never differencing ancestors, never outside `host_write_roots`), waiting out the post-removal checkpoint merge (bounded). `deleted[]` is present only with `delete_disks=true`; `kept` reasons: `not_owned_ancestor` (a differencing ancestor — never deleted), `in_use_by_other_vm`, `outside_host_write_roots`, `merge_pending` (retry the removal later), `already_gone` (the merge consumed it), `cleanup_leg_failed: …`, `delete_failed: …`. Issue #31 supplement: before deletion, `none` selects the default network-fault service when backends are configured; a named registered provider replaces that default (CLEAN proceeds; PENDING/UNKNOWN/FAILED or a raising provider refuse fail-closed; chain a named provider if network-fault cleanup is also required) |
 | `hyperv_deployment_status` | `vm_name` or `vm_id` | `{ok, phase, phase_basis, vm_id, state, uptime_s, heartbeat{enabled, primary_status, application_status}, guest{os_name, os_build, fqdn, ipv4[], ipv6[]}, kvp{available, items}, checked_at, vm_name}` — credential-free readiness from the Heartbeat integration service + KVP (issue #32 AC4/AC5 richer contract); phases: `off` / `suspended` / `heartbeat_disabled` / `no_guest_signal` / `os_ready` / `os_unresponsive` / `degraded` (a Running+OK-heartbeat+no-KVP row retained from the reviewed PR #112 table; `guest.*` and `kvp.*` always read the heartbeat-gated view so stale pairs never surface as the guest's identity); `phase_basis` names the producing signals; `checked_at` is UTC ISO-8601 |
 | `hyperv_harvest_offline_logs` | `vm_name` or `vm_id`, `dest_dir` | `{ok, vm_id, vm_name, dest_dir, files[{volume, source, dest, size, sha256, last_write_utc}], missing[], skipped[{volume, reason}], truncated}` — requires state Off + SeBackupPrivilege (elevated); mounts the disk read-only and copies the fixed documented log set (Panther/MDT/SMSTS); `offline_harvest` category (issue #33 AC7 evidence manifest: sha256 recomputed in Python over the copied host files, not trusted from PowerShell). `missing[]` lists fixed log entries absent from the volume; `skipped` reasons (volume-shaped): `volume_locked` (partition not mountable, e.g. BitLocker), `cap_exceeded: <source>` (per-file/total byte budget — screened before copy AND rechecked in Python; `truncated` reports any engaged cap), `copy_failed: …` (robocopy failed), `unreadable_copy: <source>` (a copy that could not be re-read) |
 | `hyperv_vm_disk_add` | `vm_name` or `vm_id`, `path`, `size_gb`, `controller_type=SCSI`, `confirm` | `{ok, vhd_path, disk_count}` (`disk_count` is `null` if the post-add read failed) |

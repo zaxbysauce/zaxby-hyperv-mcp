@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -37,6 +38,10 @@ function New-ScheduledTaskTrigger {
 function Register-ScheduledTask {
     param([string]$TaskName, $Action, $Trigger, [string]$RunLevel, [string]$User, [switch]$Force)
     Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('register:' + $TaskName)
+}
+function Unregister-ScheduledTask {
+    param([string]$TaskName, [switch]$Confirm, [string]$ErrorAction)
+    Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('unregister:' + $TaskName)
 }
 try {
     & $AgentPath -Method $Method -Payload $Payload
@@ -73,7 +78,10 @@ $agentStatePath = Join-Path $env:ProgramData 'HyperV-Mcp\\network-fault-state.js
 $agentState = Get-Content -Raw -LiteralPath $agentStatePath | ConvertFrom-Json
 Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('fixture:' + $Action + ':pending=' + [string]$agentState.pending_apply + ':generation=' + [string]$agentState.generation)
 $actual = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
-if ($Action -eq 'Clear') {
+if ($Action -eq 'Apply') {
+    $actual = [ordered]@{ installed=$true; generation=[int]$agentState.generation; pass_through=$false }
+    [System.IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $actual -Compress))
+} elseif ($Action -eq 'Clear') {
     $actual = [ordered]@{ installed=$false; generation=$null; pass_through=$true; cleared=$true }
     [System.IO.File]::WriteAllText($statePath, (ConvertTo-Json -InputObject $actual -Compress))
 } else {
@@ -89,6 +97,8 @@ $actual | ConvertTo-Json -Compress
         "approved": True, "bounded": True, "fixture_id": "fixture-safe", "guest_id": VM,
         "filter_path": str(fixture_script), "fixture_sha256": digest,
     }}), encoding="utf-8")
+    state.setdefault("fixture_path", str(fixture_script))
+    state.setdefault("fixture_sha256", digest)
     state_path = app / "network-fault-state.json"
     state_path.write_text(json.dumps(state), encoding="utf-8")
     (tmp_path / "run-agent.ps1").write_text(_PS_COMPAT, encoding="utf-8")
@@ -97,7 +107,7 @@ $actual | ConvertTo-Json -Compress
 
 def _invoke_guest(
     powershell: str, tmp_path: Path, data: Path, method: str,
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None, *, manifest_hash: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     manifest = data / "HyperV-Mcp" / "network-fault-manifest.json"
     env = os.environ.copy()
@@ -112,7 +122,10 @@ def _invoke_guest(
             env[key] = str(data)
             break
     env["HYPERV_MCP_PROBE_ORDER_LOG"] = str(tmp_path / "order.log")
-    env["HYPERV_MCP_NETFAULT_MANIFEST_SHA256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    env["HYPERV_MCP_NETFAULT_MANIFEST_SHA256"] = (
+        manifest_hash if manifest_hash is not None
+        else hashlib.sha256(manifest.read_bytes()).hexdigest()
+    )
     return subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
          "-File", str(tmp_path / "run-agent.ps1"), "-AgentPath", str(AGENT),
@@ -172,6 +185,79 @@ def test_apply_registers_the_watchdog_before_it_mutates_the_fixture(
     assert registration in order, order
     assert apply in order, order
     assert order.index(registration) < order.index(apply), order
+    assert not any(line.startswith("unregister:") for line in order), order
+
+
+def test_apply_refuses_manifest_hash_mismatch(powershell: str, tmp_path: Path) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(installed=False, pending_apply=False),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": 600}, manifest_hash="bad-manifest-hash",
+    )
+
+    assert result.returncode != 0
+    assert "Network-fault manifest signature hash is not verified" in result.stderr
+    assert not (tmp_path / "order.log").exists()
+
+
+def test_apply_refuses_fixture_hash_mismatch(powershell: str, tmp_path: Path) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(installed=False, pending_apply=False),
+    )
+    fixture_script = data / "HyperV-Mcp" / "fixture.ps1"
+    fixture_script.write_text(fixture_script.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": 600},
+    )
+
+    assert result.returncode != 0
+    assert "Signed fixture script hash does not match the manifest" in result.stderr
+    assert not any(line.startswith("fixture:") for line in (
+        (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+        if (tmp_path / "order.log").exists() else []
+    ))
+
+
+@pytest.mark.parametrize("ttl", [0, 3601])
+def test_apply_refuses_ttl_outside_bounded_interval(
+    powershell: str, tmp_path: Path, ttl: int,
+) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(installed=False, pending_apply=False),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": ttl},
+    )
+
+    assert result.returncode != 0
+    assert "Profile TTL is outside the bounded lease interval" in result.stderr
+    assert not (tmp_path / "order.log").exists()
+
+
+def test_apply_refuses_stale_generation(powershell: str, tmp_path: Path) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        _state(generation=8, installed=False, pending_apply=False),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "apply_filter",
+        {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 8,
+         "ttl_s": 600},
+    )
+
+    assert result.returncode != 0
+    assert "Stale generation" in result.stderr
+    assert not (tmp_path / "order.log").exists()
 
 
 def test_apply_persists_the_pending_state_before_it_mutates_the_fixture(
@@ -238,6 +324,82 @@ def test_expiry_preserves_installed_foreign_generation(powershell: str, tmp_path
     assert _read_json(data / "HyperV-Mcp" / "fixture.json") == fixture
 
 
+def test_expiry_restores_owned_fixture_after_manifest_deletion(
+    powershell: str, tmp_path: Path,
+) -> None:
+    data, state_path = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 7, "pass_through": False},
+        _state(lease_expires=0, ttl_expires=0),
+    )
+    (data / "HyperV-Mcp" / "network-fault-manifest.json").unlink()
+
+    result = _invoke_guest(powershell, tmp_path, data, "watchdog", manifest_hash="unused")
+
+    assert result.returncode == 0, result.stderr
+    fixture = _read_json(data / "HyperV-Mcp" / "fixture.json")
+    assert fixture["installed"] is False
+    assert fixture["pass_through"] is True
+    assert fixture["cleared"] is True
+    state = _read_json(state_path)
+    assert state["installed"] is False and state["pass_through"] is True
+    order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+    assert "unregister:HyperV-Mcp-NetworkFault-Watchdog" in order, order
+
+
+@pytest.mark.parametrize("method", ["watchdog", "clear_filter"])
+def test_legacy_guest_state_recovers_through_the_signed_manifest(
+    powershell: str, tmp_path: Path, method: str,
+) -> None:
+    data, state_path = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 7, "pass_through": False},
+        _state(lease_expires=0, ttl_expires=0),
+    )
+    state = _read_json(state_path)
+    state.pop("fixture_path")
+    state.pop("fixture_sha256")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    payload = {"template_id": "safe", "generation": 7} if method == "clear_filter" else {}
+
+    result = _invoke_guest(powershell, tmp_path, data, method, payload)
+
+    assert result.returncode == 0, result.stderr
+    fixture = _read_json(data / "HyperV-Mcp" / "fixture.json")
+    assert fixture["installed"] is False
+    assert fixture["pass_through"] is True
+    assert fixture["cleared"] is True
+
+
+def test_clear_filter_verifies_recorded_fixture_and_unregisters_watchdog(
+    powershell: str, tmp_path: Path,
+) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": True, "generation": 7, "pass_through": False}, _state(),
+    )
+    result = _invoke_guest(
+        powershell, tmp_path, data, "clear_filter",
+        {"template_id": "safe", "generation": 7},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _read_json(data / "HyperV-Mcp" / "fixture.json")["pass_through"] is True
+    order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+    assert "unregister:HyperV-Mcp-NetworkFault-Watchdog" in order, order
+
+
+def test_watchdog_without_template_unregisters_existing_task(
+    powershell: str, tmp_path: Path,
+) -> None:
+    data, _ = _guest_fixture(
+        tmp_path, {"installed": False, "generation": None, "pass_through": True},
+        {"template_id": "", "generation": 0, "installed": False, "pass_through": True},
+    )
+    result = _invoke_guest(powershell, tmp_path, data, "watchdog")
+
+    assert result.returncode == 0, result.stderr
+    assert "unregister:HyperV-Mcp-NetworkFault-Watchdog" in (
+        tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
+
+
 def test_read_filter_reports_fixture_generation(powershell: str, tmp_path: Path) -> None:
     data, _ = _guest_fixture(
         tmp_path, {"installed": True, "generation": 8, "pass_through": False}, _state(generation=7),
@@ -256,6 +418,7 @@ def test_clear_filter_refuses_fixture_generation_mismatch(powershell: str, tmp_p
     )
 
     assert result.returncode != 0
+    assert "Fixture generation does not match the requested generation" in result.stderr
     assert _read_json(data / "HyperV-Mcp" / "fixture.json") == fixture
 
 
@@ -325,6 +488,47 @@ def _apply_request() -> networkfault.FaultRequest:
         backend_id="windivert", vm_key=VM, owner=OWNER, desired={"template_id": "safe"},
         confirm=True, ttl_s=60,
     )
+
+
+def test_windivert_apply_sends_host_default_ttl_when_request_omits_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _cfg(tmp_path)
+    store = _store(monkeypatch, cfg)
+    cfg.leases.default_ttl_s = 173
+    clock = store._clock
+    assert isinstance(clock, _Clock)
+    clock.now = 1_700_000_000.0
+    apply_time = clock.now
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class Transport:
+        def call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append((method, payload))
+            if method == "attestation":
+                return {"verified": True, "admin": True, "version": "2.2.0", "guest_id": VM}
+            if method == "read_filter":
+                return {"installed": True, "generation": payload["generation"], "pass_through": False}
+            return {}
+
+    agent = networkfault.WinDivertAgentClient(Transport())
+    backend = networkfault.WinDivertBackend(
+        agent=agent, templates={"safe": networkfault.WinDivertTemplate("safe", VM, "fixture-safe")},
+    )
+    service = networkfault.NetworkFaultService(cfg, backends={"windivert": backend})
+    applied = service.apply(networkfault.FaultRequest(
+        backend_id="windivert", vm_key=VM, owner=OWNER,
+        desired={"template_id": "safe"}, confirm=True,
+    ))
+
+    apply_payload = next(payload for method, payload in calls if method == "apply_filter")
+    assert apply_payload["ttl_s"] == cfg.leases.default_ttl_s
+    profile = store.profile_by_path(applied.backend_id, applied.path_key)
+    assert profile is not None
+    assert profile["ttl_s"] == cfg.leases.default_ttl_s
+    assert profile["expires_at"] == apply_time + cfg.leases.default_ttl_s
+    assert apply_payload["ttl_s"] == profile["ttl_s"]
+    assert apply_payload["ttl_s"] == profile["expires_at"] - apply_time
 
 
 def test_fresh_windivert_backend_attests_on_cache_miss_to_recover_profile(
@@ -436,6 +640,104 @@ def test_fixture_generation_mismatch_is_unknown_and_host_does_not_clear(
     assert fixture == {"installed": True, "generation": profile.generation + 1}
     row = store.profile_by_path("windivert", profile.path_key)
     assert row is not None and row["state"] == networkfault.STATE_UNKNOWN and row["quarantine"] == 1
+
+
+def test_watchdog_logs_finalized_and_quarantined_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _cfg(tmp_path)
+    cleared = networkfault.NetworkFaultProfile(
+        "expired", "fake", VM, "fake:vm:expired", OWNER, 1, 60, 0,
+        {}, {}, {"state": networkfault.STATE_CLEARED}, networkfault.STATE_CLEARED,
+    )
+    applied = networkfault.NetworkFaultProfile(
+        "active", "fake", VM, "fake:vm:active", OWNER, 2, 60, 0,
+        {}, {}, {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED,
+    )
+    reconcile_finalized = networkfault.NetworkFaultProfile(
+        "reconciled", "fake", VM, "fake:vm:reconciled", OWNER, 3, 60, 0,
+        {}, {}, {"state": networkfault.STATE_UNKNOWN}, networkfault.STATE_UNKNOWN,
+    )
+
+    class StubService:
+        def expire(self):
+            return [cleared]
+
+        def status(self):
+            return [applied]
+
+        def reconcile_profile(self, *, backend_id: str, path_key: str):
+            return reconcile_finalized
+
+    monkeypatch.setattr(Config, "load", staticmethod(lambda: cfg))
+    monkeypatch.setattr(networkfault.credentials, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault.pswindows, "init", lambda *_args: None)
+    monkeypatch.setattr(auditlog, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault, "build_service", lambda _cfg: StubService())
+
+    class StopLoop(Exception):
+        pass
+
+    monkeypatch.setattr(
+        networkfault.time, "sleep", lambda _interval: (_ for _ in ()).throw(StopLoop()),
+    )
+    prior_logger_level = networkfault._LOGGER.level
+    prior_root_level = logging.getLogger().level
+    caplog.set_level(logging.NOTSET, logger=networkfault.__name__)
+
+    try:
+        with pytest.raises(StopLoop):
+            networkfault.watchdog_main()
+        assert networkfault._LOGGER.level == logging.INFO
+    finally:
+        networkfault._LOGGER.setLevel(prior_logger_level)
+        logging.getLogger().setLevel(prior_root_level)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("expire finalized" in message and "state=cleared" in message for message in messages)
+    assert any("reconcile finalized" in message and "state=unknown" in message for message in messages)
+    assert any("quarantine set" in message for message in messages)
+
+
+def test_watchdog_logs_caught_failures_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _cfg(tmp_path)
+    profile = networkfault.NetworkFaultProfile(
+        "failed", "fake", VM, "fake:vm:failed", OWNER, 1, 60, 0,
+        {}, {}, {"state": networkfault.STATE_APPLIED}, networkfault.STATE_APPLIED,
+    )
+
+    class StubService:
+        def expire(self):
+            raise networkfault.NetworkFaultUnknown("expiry unavailable", reason="unreachable")
+
+        def status(self):
+            return [profile]
+
+        def reconcile_profile(self, *, backend_id: str, path_key: str):
+            raise statestore.StateStoreError("reconcile unavailable")
+
+    monkeypatch.setattr(Config, "load", staticmethod(lambda: cfg))
+    monkeypatch.setattr(networkfault.credentials, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault.pswindows, "init", lambda *_args: None)
+    monkeypatch.setattr(auditlog, "init", lambda _cfg: None)
+    monkeypatch.setattr(networkfault, "build_service", lambda _cfg: StubService())
+
+    class StopLoop(Exception):
+        pass
+
+    monkeypatch.setattr(
+        networkfault.time, "sleep", lambda _interval: (_ for _ in ()).throw(StopLoop()),
+    )
+    caplog.set_level("WARNING", logger=networkfault.__name__)
+
+    with pytest.raises(StopLoop):
+        networkfault.watchdog_main()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("expiry sweep failed" in message for message in messages)
+    assert any("reconcile failed" in message for message in messages)
 
 
 def test_watchdog_skips_cleared_profile_and_preserves_cleared_state(
