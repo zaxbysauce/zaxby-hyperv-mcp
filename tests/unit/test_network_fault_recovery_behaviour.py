@@ -39,9 +39,6 @@ function Register-ScheduledTask {
     Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('register:' + $TaskName)
 }
 try {
-    $manifestPath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-manifest.json'
-    $diag = '[diag] PSVersion=' + $PSVersionTable.PSVersion.ToString() + ' ProgramData=' + $env:ProgramData + ' manifest-exists=' + (Test-Path -LiteralPath $manifestPath) + ' agent=' + $AgentPath
-    [Console]::Error.WriteLine($diag)
     & $AgentPath -Method $Method -Payload $Payload
     if (-not $?) { exit 1 }
     exit 0
@@ -104,7 +101,16 @@ def _invoke_guest(
 ) -> subprocess.CompletedProcess[str]:
     manifest = data / "HyperV-Mcp" / "network-fault-manifest.json"
     env = os.environ.copy()
-    env["ProgramData"] = str(data)
+    # os.environ on Windows stores the key as PROGRAMDATA (uppercase); an
+    # override assigned as "ProgramData" creates a SECOND case-variant key,
+    # and the resulting duplicate lines in the child's environment block make
+    # PowerShell 5.1's case-insensitive lookup return the machine value (or a
+    # misaligned neighbour) on Python 3.10, which broke every guest-agent test
+    # on the 3.10 CI leg. Override under the key's existing case instead.
+    for key in list(env):
+        if key.upper() == "PROGRAMDATA":
+            env[key] = str(data)
+            break
     env["HYPERV_MCP_PROBE_ORDER_LOG"] = str(tmp_path / "order.log")
     env["HYPERV_MCP_NETFAULT_MANIFEST_SHA256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
     return subprocess.run(
