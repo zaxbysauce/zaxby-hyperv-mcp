@@ -39,6 +39,11 @@ function Register-ScheduledTask {
     Add-Content -LiteralPath $env:HYPERV_MCP_PROBE_ORDER_LOG -Value ('register:' + $TaskName)
 }
 try {
+    $manifestPath = Join-Path $env:ProgramData 'HyperV-Mcp\network-fault-manifest.json'
+    [Console]::Error.WriteLine('[diag] PSVersion=' + $PSVersionTable.PSVersion.ToString()
+        + ' ProgramData=' + $env:ProgramData
+        + ' manifest-exists=' + (Test-Path -LiteralPath $manifestPath)
+        + ' agent=' + $AgentPath)
     & $AgentPath -Method $Method -Payload $Payload
     if (-not $?) { exit 1 }
     exit 0
