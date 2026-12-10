@@ -264,9 +264,9 @@ def test_concurrent_first_open_of_v3_store_migrates_cleanly(tmp_path):
     assert not errors, f"concurrent open failed: {errors}"
     version = sqlite3.connect(str(db)).execute(
         "PRAGMA user_version").fetchone()[0]
-    # issue #157: SCHEMA_VERSION moved to 6 (ops generation/send_state
-    # + vm_epochs); the concurrent-open migration chain is 3 -> ... -> 6.
-    assert version == ss.SCHEMA_VERSION == 6, version
+    # issue #157 moved the schema to 6 (ops generation/send_state + vm_epochs);
+    # network_fault_profiles adds v7, so the concurrent chain is 3 -> ... -> 7.
+    assert version == ss.SCHEMA_VERSION == 7, version
     statestore.clear_store_cache_for_tests()
 
 

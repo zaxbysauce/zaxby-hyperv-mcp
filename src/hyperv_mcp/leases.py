@@ -40,7 +40,7 @@ from .config import Config
 
 # What a lease protects. `lifecycle` is exclusive against every other scope: a
 # restore, stop or reset invalidates all other activity on the VM.
-SCOPES = ("lifecycle", "guest_exec", "transfer", "console")
+SCOPES = ("lifecycle", "guest_exec", "transfer", "console", "network_fault")
 LIFECYCLE = "lifecycle"
 
 # The internal scope carried by call rows of tools that are NOT lease-gated
@@ -327,8 +327,34 @@ def acquire(
             for v in store.lease_candidates_by_vm(vm_key, now, agent)
             if v[_IDX["kind"]] == statestore.LEASE_KIND_EXPLICIT
         ]
-        # Probe BEFORE bumping so a refusal never consumes a token.
+        # Path keys use <backend>:<kind>:<owner_key>:<resource>. VM-scoped
+        # network-fault paths embed their owner VM; listener/guest paths do not.
+        def _path_vm(value: str) -> str:
+            marker = ":vm:"
+            if marker not in value:
+                return ""
+            return value.split(marker, 1)[1].split(":", 1)[0]
+
+        # Probe BEFORE bumping so a refusal never consumes a token. The
+        # path-keyed scope cannot share vm_key with the lifecycle row, so the
+        # reverse lookup is explicitly scoped to the embedded VM.
         for scope in wanted:
+            if scope == "network_fault":
+                target_vm = _path_vm(vm_key)
+                if target_vm:
+                    lifecycle_rows = [
+                        _row(v) for v in store.lease_candidates_by_vm(target_vm, now, agent)
+                        if str(v[_IDX["scope"]]) == LIFECYCLE
+                    ]
+                    if lifecycle_rows:
+                        raise _conflict_from(lifecycle_rows, now)
+            if scope == LIFECYCLE:
+                fault_rows = [
+                    _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
+                    if _path_vm(str(v[_IDX["vm_key"]])) == vm_key
+                ]
+                if fault_rows:
+                    raise _conflict_from(fault_rows, now)
             mine = _Row(
                 row_key="", lease_id=lease_id, vm_key=vm_key, vm_name=vm_name,
                 scope=scope, holder_agent=agent, fencing_token=0,
@@ -636,6 +662,21 @@ def begin_call_row(
             if v[_IDX["lease_id"]] != shared
         ]
         _raise_call_conflict(_blocking(live, mine), vm_key, now)
+        if scope == "network_fault":
+            target_vm = vm_key.split(":vm:", 1)[1].split(":", 1)[0] if ":vm:" in vm_key else ""
+            if target_vm:
+                blocked = [
+                    _row(v) for v in store.lease_candidates_by_vm(target_vm, now, agent)
+                    if str(v[_IDX["scope"]]) == LIFECYCLE
+                ]
+                _raise_call_conflict(blocked, target_vm, now)
+        elif scope == LIFECYCLE:
+            blocked = [
+                _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
+                if ":vm:" in str(v[_IDX["vm_key"]])
+                and str(v[_IDX["vm_key"]]).split(":vm:", 1)[1].split(":", 1)[0] == vm_key
+            ]
+            _raise_call_conflict(blocked, vm_key, now)
         token = store.fence_bump(vm_key, scope)
         store.lease_insert(
             (row_key, shared, vm_key, vm_name, scope, agent, token, now, ttl,

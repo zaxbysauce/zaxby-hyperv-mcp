@@ -252,6 +252,23 @@ class DestructivePolicy:
     # and guest_read_roots, so offline log harvest must be opted into
     # explicitly (read-only like media: no confirm leg).
     offline_harvest: bool = False
+    network_fault: bool = False
+
+
+@dataclass
+class NetworkFaultPolicy:
+    """Operator-owned, closed manifests for bounded network fault paths."""
+
+    native_vms: tuple[str, ...] = ()
+    routers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    toxiproxy_services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    windivert_templates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    router_control_url: str = ""
+    router_auth_env: str = ""
+    toxiproxy_control_url: str = ""
+    toxiproxy_auth_env: str = ""
+    guest_agent_timeout_s: int = 30
+    watchdog_interval_s: int = 30
 
 
 @dataclass
@@ -475,6 +492,7 @@ class Config:
     # backend is DISABLED and the grounding tools are not registered at all.
     # Appended last for the same positional-compat reason as the groups above.
     grounder: GrounderConfig | None = None
+    network_fault: NetworkFaultPolicy = field(default_factory=NetworkFaultPolicy)
 
     # -- loading ---------------------------------------------------------
 
@@ -1107,6 +1125,45 @@ class Config:
             )
         object.__setattr__(self, "grounder", grounder)
 
+    def _set_network_fault(self, value: Any) -> None:
+        if not isinstance(value, dict):
+            raise ConfigError("network_fault must be an object")
+        allowed = set(NetworkFaultPolicy.__dataclass_fields__)
+        unknown = set(value) - allowed
+        if unknown:
+            raise ConfigError(f"unknown network_fault key(s): {sorted(unknown)}")
+        block = NetworkFaultPolicy()
+        for key in ("native_vms",):
+            if key in value:
+                items = value[key]
+                if not isinstance(items, list) or not all(
+                    isinstance(item, str) and item.strip() for item in items
+                ):
+                    raise ConfigError(f"network_fault.{key} must be a list of non-empty strings")
+                setattr(block, key, tuple(item.strip() for item in items))
+        for key in ("routers", "toxiproxy_services", "windivert_templates"):
+            if key in value:
+                items = value[key]
+                if not isinstance(items, dict) or not all(
+                    isinstance(name, str) and name and isinstance(spec, dict)
+                    for name, spec in items.items()
+                ):
+                    raise ConfigError(f"network_fault.{key} must be an object of named objects")
+                setattr(block, key, {str(name): dict(spec) for name, spec in items.items()})
+        for key in ("router_control_url", "router_auth_env", "toxiproxy_control_url", "toxiproxy_auth_env"):
+            if key in value:
+                item = value[key]
+                if not isinstance(item, str):
+                    raise ConfigError(f"network_fault.{key} must be a string")
+                setattr(block, key, item.strip())
+        for key, low, high in (("guest_agent_timeout_s", 1, 300), ("watchdog_interval_s", 1, 3600)):
+            if key in value:
+                item = value[key]
+                if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
+                    raise ConfigError(f"network_fault.{key} must be an integer in {low}..{high}")
+                setattr(block, key, item)
+        object.__setattr__(self, "network_fault", block)
+
     def _set_admission(self, value: Any) -> None:
         """Validate the optional admission section (issue #68 supplement).
 
@@ -1309,4 +1366,5 @@ Config._FIELD_MAP = {  # type: ignore[attr-defined]
     "agent_isolation": lambda c, v: c._set_agent_isolation(v),
     "admission": lambda c, v: c._set_admission(v),
     "grounder": lambda c, v: c._set_grounder(v),
+    "network_fault": lambda c, v: c._set_network_fault(v),
 }

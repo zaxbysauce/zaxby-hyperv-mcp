@@ -1,0 +1,7 @@
+{
+  "status": "not_executed",
+  "criterion": "issue #105 AC6",
+  "reason": "Host-only evidence requires an approved disposable Windows guest with the signed WinDivert package, an approved named template and a guest attestation; no such lab was available during implementation.",
+  "evidence_document": "docs/validation/h04-windivert-host-proof.md",
+  "claims": []
+}

@@ -98,8 +98,8 @@ file IS the spec the fix implements against):
   negated guidance injected into the REAL prompt must FAIL).
 
   THE INVENTORY (AC4, preserving): the DEFAULT registration publishes
-  exactly 89 tools -- the 84 frozen below plus
-  ``hyperv_guest_start_interactive`` (#128) -- and every PRE-EXISTING tool
+  exactly 96 tools -- the 88 frozen below plus eight named new tools --
+  and every PRE-EXISTING tool
   keeps its FULL ``inputSchema`` object DEEP-EQUAL to the frozen literal
   below (types, defaults, descriptions, titles, required lists,
   additionalProperties -- not just the property-name set), in BOTH
@@ -148,11 +148,12 @@ REQUIRED_SECTION_MARKERS = (
 #: #128's tool and #127's four CDP tools join the inventory; every other name
 #: is pre-existing and frozen. The four #131/#132/#133 tools are ALSO frozen
 #: (deep-equality pins in the maps below, review F-009), so the frozen maps
-#: carry 88 entries and expected_names = 88 + these 5 = 93.
+#: carry 88 entries and expected_names = 88 + these 8 = 96.
 NEW_TOOL_NAMES = {
     "hyperv_guest_start_interactive",
     "hyperv_cdp_targets", "hyperv_cdp_eval",
     "hyperv_cdp_input", "hyperv_cdp_snapshot",
+    "hyperv_network_fault_apply", "hyperv_network_fault_status", "hyperv_network_fault_clear",
 }
 
 #: The console-input tools whose PUBLISHED descriptions must positively
@@ -964,12 +965,12 @@ def test_console_click_points_to_uia(fresh_server, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# AC4 (preserving): every existing name and full schema unchanged; 85 total
+# AC4 (preserving): every existing name and full schema unchanged; 96 total
 # ---------------------------------------------------------------------------
 
 def test_tool_schemas_unchanged(fresh_server, tmp_path):
-    """AC4 (preserving): the DEFAULT registration publishes exactly 85
-    tools -- the 84 frozen below plus hyperv_guest_start_interactive --
+    """AC4 (preserving): the DEFAULT registration publishes exactly 96
+    tools -- the 88 frozen below plus eight named new tools --
     and every PRE-EXISTING tool keeps its FULL inputSchema object
     DEEP-EQUAL to the frozen literal (a changed default, description,
     title, type, required list or additionalProperties flag fails on the
@@ -977,24 +978,23 @@ def test_tool_schemas_unchanged(fresh_server, tmp_path):
     tool's schema is pinned by property set: cwd/lease_id/fencing_token/
     confirm carried, username/password ONLY in the inline variant, and
     neither detach nor idempotency_key.
-    RED at base only through the missing 85th tool (the 84 deep freezes
-    were generated from base); the discriminating power lives in the
-    deep-equality comparisons below."""
+    The existing 88 schema freezes were generated from base; the eight
+    registered additions are listed in NEW_TOOL_NAMES. Deep-equality checks
+    below continue to protect every legacy schema."""
     mod = fresh_server({})
     tools = asyncio.run(mod.get_mcp().list_tools())
     schemas = {t.name: json.loads(json.dumps(_schema_of(t), sort_keys=True))
                for t in tools}
 
     expected_names = set(FROZEN_SCHEMAS_DEFAULT_JSON) | NEW_TOOL_NAMES
-    assert len(expected_names) == 93
+    assert len(expected_names) == 96
     actual_names = set(schemas)
     assert actual_names == expected_names, (
         f"tool inventory drifted: missing={sorted(expected_names - actual_names)} "
         f"unexpected={sorted(actual_names - expected_names)}")
-    assert len(schemas) == 93, (
-        f"exactly 89 tools must be registered (84 at base + #128's "
-        f"hyperv_guest_start_interactive + #127's four hyperv_cdp_* "
-        f"tools), got {len(schemas)}")
+    assert len(schemas) == 96, (
+        f"exactly 96 tools must be registered (88 frozen + eight new "
+        f"tools including the three network-fault tools), got {len(schemas)}")
 
     drift = _schema_drift(schemas, FROZEN_SCHEMAS_DEFAULT_JSON)
     assert drift == [], (
@@ -1016,7 +1016,7 @@ def test_tool_schemas_unchanged(fresh_server, tmp_path):
         for t in asyncio.run(inline.list_tools())
     }
     assert set(inline_schemas) == expected_names, (
-        f"the inline-credentials variant registers the same 89 tools: "
+        f"the inline-credentials variant registers the same 96 tools: "
         f"missing={sorted(expected_names - set(inline_schemas))} "
         f"unexpected={sorted(set(inline_schemas) - expected_names)}")
     drift_inline = _schema_drift(inline_schemas, FROZEN_SCHEMAS_INLINE_JSON)

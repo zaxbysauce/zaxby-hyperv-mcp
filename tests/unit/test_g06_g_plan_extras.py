@@ -852,7 +852,7 @@ def test_harvest_error_classification():
 
 
 def test_destructive_policy_field_order_frozen():
-    """M22 (completed): the two new fields sit AFTER every pre-existing
+    """M22 (completed): the added fields sit AFTER every pre-existing
     field, so pre-#112 positional constructions keep their bindings
     (require_confirm was still shifted by the first reorder attempt)."""
     import dataclasses
@@ -865,7 +865,9 @@ def test_destructive_policy_field_order_frozen():
         "media", "vm_provision", "display", "guest_repair", "relay",
         "ui_input", "ui_provision", "require_confirm",
     ], f"pre-#112 positional bindings moved: {names}"
-    assert names[16:] == ["vm_remove", "offline_harvest"]
+    assert names[16:] == ["vm_remove", "offline_harvest", "network_fault"], (
+        f"the new destructive-policy field must be appended last: {names[16:]}"
+    )
 
 
 def test_vm_create_detached_gate_names_the_vm():

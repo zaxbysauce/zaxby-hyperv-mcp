@@ -1,0 +1,7 @@
+{
+  "status": "not_executed",
+  "criterion": "issue #103 AC6",
+  "reason": "Host-only evidence requires an approved isolated-router lab with synthetic Windows traffic and a surviving management channel; no such lab was available during implementation.",
+  "evidence_document": "docs/validation/h02-netem-router-host-proof.md",
+  "claims": []
+}

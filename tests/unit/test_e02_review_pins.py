@@ -339,6 +339,8 @@ def test_tool_scopes_map_is_pinned():
         "hyperv_ui_focus": "console",
         "hyperv_ui_act": "console",  # issue #137: lease-gated, no confirm
         "hyperv_ui_helper_provision": "console",
+        "hyperv_network_fault_apply": "network_fault",
+        "hyperv_network_fault_clear": "network_fault",
     }
     assert TOOL_SCOPES == expected, (
         "TOOL_SCOPES drifted from the pinned scope map; a wrong scope changes "

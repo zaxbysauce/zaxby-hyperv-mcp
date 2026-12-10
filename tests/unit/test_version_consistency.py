@@ -1,20 +1,15 @@
 """Version-consistency regression checks (issue #108; trace
 55-108-31-32-33-collated, arm's-length acceptance-check authoring, tier L).
 
-``src/hyperv_mcp/server.py`` derives ``VERSION`` from the package
-metadata (issue #108), so the CLI banner/``--version``/``--check-env``
-strings AND the MCP initialize ``serverInfo.version`` come from
-``importlib.metadata``; the remaining independent literals are
-``src/hyperv_mcp/__init__.py`` ``__version__`` and ``pyproject.toml``
-``version`` — a release bump that misses either desyncs the user-visible
-strings from the installed package (the trace's original base carried three
-unpinned literals, ``VERSION = "0.4.0"`` among them). These checks are
-import-level and deterministic (no CLI subprocess, no network): they pin
-every user-visible version source to the installed distribution metadata
-``importlib.metadata.version("hyperv-mcp")``.
+``src/hyperv_mcp/server.py`` derives ``VERSION`` from the package version
+(issue #108), so the CLI banner/``--version``/``--check-env`` strings and
+MCP initialize ``serverInfo.version`` agree with ``src/hyperv_mcp/__init__.py``
+``__version__`` and ``pyproject.toml`` ``version``. The project metadata is the
+source-tree release authority; installed distribution metadata may refer to a
+separately installed copy when validating a worktree. These deterministic
+checks compare all version surfaces to the current repository project version.
 """
 
-import importlib.metadata
 from pathlib import Path
 
 import hyperv_mcp
@@ -23,9 +18,9 @@ import hyperv_mcp.server as server_module
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _metadata_version() -> str:
-    """The installed distribution's version (the single source of truth)."""
-    return importlib.metadata.version("hyperv-mcp")
+def _source_project_version() -> str:
+    """Read the source-tree [project] version from pyproject.toml."""
+    return _pyproject_version()
 
 
 def _pyproject_version() -> str:
@@ -46,13 +41,12 @@ def _pyproject_version() -> str:
 
 def test_version_consistency_cli():
     """AC1 (#108): the CLI ``--version`` / banner / ``--check-env`` version
-    source (``server.VERSION``) must equal the installed distribution
-    metadata version."""
-    meta = _metadata_version()
-    assert server_module.VERSION == meta, (
+    source (``server.VERSION``) must equal the source-tree project version."""
+    project_version = _source_project_version()
+    assert server_module.VERSION == project_version, (
         f"CLI version source desync: server.VERSION={server_module.VERSION!r} "
-        f"while importlib.metadata.version('hyperv-mcp')={meta!r} — the CLI "
-        "banner/--version/--check-env strings drift from the installed package"
+        f"while pyproject.toml project.version={project_version!r} — the CLI "
+        "banner/--version/--check-env strings drift from the source tree"
     )
 
 
@@ -60,10 +54,10 @@ def test_version_consistency_handshake(monkeypatch):
     """AC2 (#108): the MCP ``initialize`` ``serverInfo.version`` is the
     value bound at MCPServer construction (``bootstrap()`` builds
     ``MCPServer(..., version=VERSION)``); the construction-bound value must
-    equal the installed distribution metadata version."""
+    equal the source-tree project version."""
     import importlib
 
-    meta = _metadata_version()
+    project_version = _source_project_version()
     monkeypatch.delenv("HYPERV_MCP_CONFIG", raising=False)
     monkeypatch.delenv("HYPERV_MCP_HTTP_TOKEN", raising=False)
     mod = importlib.reload(server_module)
@@ -76,10 +70,10 @@ def test_version_consistency_handshake(monkeypatch):
             lowlevel = getattr(mcp, "_lowlevel_server", None)
             bound = getattr(lowlevel, "server_info", None)
             bound = getattr(bound, "version", None)
-        assert bound == meta, (
+        assert bound == project_version, (
             f"handshake serverInfo version desync: the constructed server "
-            f"reports {bound!r} while importlib.metadata.version("
-            f"'hyperv-mcp')={meta!r}"
+            f"reports {bound!r} while pyproject.toml "
+            f"project.version={project_version!r}"
         )
     finally:
         importlib.reload(server_module)

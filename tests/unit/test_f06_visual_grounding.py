@@ -240,7 +240,7 @@ def test_grounding_tools_are_absent_from_the_schema_without_a_grounder_block(fre
     """AC2: with no grounder block the grounding tools are NOT published."""
     schemas = _schemas(fresh_server({}))
     assert not {"hyperv_console_locate", "hyperv_console_click_target"} & set(schemas), "no grounding tool may be published"
-    assert len(schemas) == 93, "the default schema is UNCHANGED"
+    assert len(schemas) == 96, "the default schema is UNCHANGED"
 
 def test_grounding_tools_are_published_with_their_lease_detach_and_confirm_parameters(tmp_path, fresh_server):
     """AC2: a configured grounder block publishes both grounding tools."""

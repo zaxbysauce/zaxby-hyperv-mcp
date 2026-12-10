@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hyperv-mcp"
-version = "0.25.0"
+version = "0.26.0"
 description = "MCP server for Hyper-V VM management, checkpoints, kernel debug setup, guest execution, guest access diagnostics/repair, managed guest jobs, HTTP relay, and console evidence capture over PowerShell Direct."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -49,6 +49,7 @@ Issues = "https://github.com/zaxbysauce/zaxby-hyperv-mcp/issues"
 [project.scripts]
 hyperv-mcp = "hyperv_mcp.server:main"
 hyperv-mcp-http = "hyperv_mcp.http_entry:main"
+hyperv-mcp-network-watchdog = "hyperv_mcp.networkfault:watchdog_main"
 
 [project.optional-dependencies]
 wmi = [

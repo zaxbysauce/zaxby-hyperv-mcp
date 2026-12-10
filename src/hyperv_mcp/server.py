@@ -1,7 +1,7 @@
 """
 hyperv_mcp.server -- MCP server for Hyper-V VM management (hardened fork).
 
-Exposes 93 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
+Exposes 96 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
 guest execution and file transfer via PowerShell Direct, guest access
 diagnostics/repair and managed guest jobs, reboot recovery verification,
 host-to-guest HTTP relay, console observation and input (WMI), evidence
@@ -64,6 +64,7 @@ from . import (
     lifecycle,
     logemit,
     media,
+    networkfault,
     operations,
     policy,
     psdsessions,
@@ -89,6 +90,7 @@ __all__ = ["mcp", "main", "bootstrap", "configure_http_auth"]  # noqa: F822 (mcp
 # (CLI banner, --version, --check-env, initialize serverInfo) derives from it
 # here. test_version_consistency.py pins the three sites together.
 VERSION = _pkg_version
+_NETWORK_FAULT_SERVICE: Any = None
 
 #: Issue #24: the detached-op runner admission bound, sized once per
 #: bootstrap (operations.runner_bound, defaulting to max_host_powershell).
@@ -113,6 +115,10 @@ def _runner_slots() -> threading.BoundedSemaphore:
 # (e.g. confirm: "banana", which pydantic-coercion would refuse on the sync
 # path) never reaches the detached body as truthy.
 _OPERATIONS_DESTRUCTIVE_GATES: dict[str, Callable[[Config, dict], None]] = {
+    "hyperv_network_fault_apply": lambda cfg, a: policy.require_destructive(
+        cfg, "network_fault", bool(a.get("confirm")), "apply network fault profile"),
+    "hyperv_network_fault_clear": lambda cfg, a: policy.require_destructive(
+        cfg, "network_fault", bool(a.get("confirm")), "clear network fault profile"),
     "hyperv_stop_vm": lambda cfg, a: policy.require_destructive(
         cfg, "stop", bool(a.get("confirm")),
         f"stop VM '{a.get('vm_name') or a.get('vm_id')}'"),
@@ -326,13 +332,14 @@ def bootstrap(
     adjusted copy was dead: bootstrap re-loaded from the environment and the
     controller silently ran with required-mode off.
     """
-    global CFG, _mcp, _bootstrapped
+    global CFG, _mcp, _bootstrapped, _NETWORK_FAULT_SERVICE
     if _bootstrapped:
         return CFG  # type: ignore[return-value]
     cfg = config if config is not None else Config.load(environ)
     credentials.init(cfg)
     pswindows.init(cfg, credentials.redact)
     auditlog.init(cfg)
+    _NETWORK_FAULT_SERVICE = networkfault.build_service(cfg)
     vmlocks.set_default_wait_s(cfg.vm_lock_wait_s)  # issue #14 bounded lock wait
     # issue #23: wire the cross-process lease row into vm_lock, plus the
     # scope/agent resolvers the row needs. http_entry turns leases.required
@@ -5560,6 +5567,156 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
                 "leases": [g.as_dict(reveal=True) for g in granted],
             }
 
+    @mcp.tool()
+    def hyperv_network_fault_apply(
+        backend_id: str, desired: dict, vm_name: str = "", vm_id: str = "",
+        confirm: bool = False, acknowledge: bool = False, ttl_s: int = 0,
+        lease_id: str = "", fencing_token: int = 0, detach: bool = False,
+        idempotency_key: str = "",
+    ) -> dict:
+        """Apply one operator-manifest network fault profile.
+
+        Args:
+            backend_id: Registered bounded backend identifier.
+            desired: Closed backend profile object; endpoints and filters are operator-owned.
+            vm_name: Name of the VM, when the backend path is VM-scoped.
+            vm_id: Optional VM GUID; exactly one of vm_name/vm_id must be given.
+            confirm: Required explicit confirmation for this destructive change.
+            acknowledge: Acknowledge takeover of an occupied shared path.
+            ttl_s: Optional profile lifetime in seconds; zero uses the configured default.
+            lease_id: Optional lease citation; a supplied citation is authorized in the body.
+            fencing_token: Fencing token paired with a supplied lease_id.
+            detach: Request detached execution when supported by the controller.
+            idempotency_key: Optional detached-operation retry key.
+        """
+        del detach, idempotency_key
+        cfg = _cfg()
+        policy.require_destructive(
+            cfg, networkfault.CATEGORY, confirm, "apply network fault profile")
+        service = _NETWORK_FAULT_SERVICE
+        backends = getattr(service, "backends", None)
+        backend = backends.get(backend_id) if backends is not None else None
+        path_kind = getattr(backend, "path_kind", "vm") if backend is not None else "vm"
+        if backend is not None and path_kind == "vm" and bool(vm_name) == bool(vm_id):
+            raise networkfault.NetworkFaultInvalid(
+                "exactly one of vm_name or vm_id is required for a VM-scoped backend",
+                reason="invalid_target",
+            )
+        ref = vmident.resolve(cfg, vm_name=vm_name, vm_id=vm_id) if vm_id or vm_name else vmident.VMRef(id="", name="")
+        if ref.id:
+            policy.vm_allowed(cfg, ref.name)
+        owner = auditlog.current_agent_id() or ""
+        if lease_id:
+            lease_vm = ref.id
+            if path_kind == "guest":
+                template = getattr(backend, "templates", {}).get(desired.get("template_id"), {})
+                lease_vm = str(getattr(template, "guest_id", "") or "")
+            leases.authorize(
+                cfg, lease_id, int(fencing_token), auditlog.current_agent_id(), "network_fault",
+                vm_hint=lease_vm, vm_name_hint=ref.name if lease_vm else "",
+            )
+        request = networkfault.FaultRequest(
+            backend_id=backend_id, vm_key=ref.id, owner=owner,
+            desired=desired, confirm=confirm, acknowledge=acknowledge, ttl_s=ttl_s or None,
+        )
+        with _audit("hyperv_network_fault_apply", ref.name, "network_fault",
+                    lease_ref=lease_id[:16] if lease_id else None) as op:
+            profile = service.apply(request)
+            op.result = {
+                "backend_id": profile.backend_id, "path_key": profile.path_key,
+                "generation": profile.generation, "state": profile.state,
+            }
+            return {"ok": True, **dataclasses.asdict(profile)}
+
+    @mcp.tool()
+    def hyperv_network_fault_status(backend_id: str = "", vm_name: str = "", vm_id: str = "") -> dict:
+        """Read durable network-fault profile status without a mutation gate.
+
+        Args:
+            backend_id: Optional backend identifier filter.
+            vm_name: Optional VM name filter.
+            vm_id: Optional VM GUID filter.
+        """
+        cfg = _cfg()
+        vm_key = ""
+        if vm_id or vm_name:
+            ref = vmident.resolve(cfg, vm_name=vm_name, vm_id=vm_id)
+            policy.vm_allowed(cfg, ref.name)
+            vm_key = ref.id
+        profiles = _NETWORK_FAULT_SERVICE.status(backend_id=backend_id, vm_key=vm_key)
+        if not vm_key and not cfg.unrestricted:
+            # Unfiltered enumeration drops guest/path-keyed rows with no VM key;
+            # they cannot be safely attributed to a policy-visible VM.
+            visible_profiles = []
+            for profile in profiles:
+                if not profile.vm_key:
+                    continue
+                try:
+                    ref = vmident.resolve(cfg, vm_id=profile.vm_key)
+                    policy.vm_allowed(cfg, ref.name)
+                except Exception:
+                    # Stored keys are often GUIDs, while policy is name-based.
+                    # Resolution failure must not expose a restricted row.
+                    continue
+                visible_profiles.append(profile)
+            profiles = visible_profiles
+        return {"ok": True, "profiles": [dataclasses.asdict(p) for p in profiles]}
+
+    @mcp.tool()
+    def hyperv_network_fault_clear(
+        backend_id: str, path_key: str, generation: int, confirm: bool = False,
+        lease_id: str = "", fencing_token: int = 0, detach: bool = False,
+        idempotency_key: str = "",
+    ) -> dict:
+        """Clear the caller-owned network-fault generation on one path.
+
+        Args:
+            backend_id: Backend that owns the profile path.
+            path_key: Durable operator-derived path identifier returned by apply.
+            generation: Profile generation returned by apply; stale generations are refused.
+            confirm: Required explicit confirmation for removal of the fault profile.
+            lease_id: Optional lease citation; a supplied citation is authorized in the body.
+            fencing_token: Fencing token paired with a supplied lease_id.
+            detach: Request detached execution when supported by the controller.
+            idempotency_key: Optional detached-operation retry key.
+        """
+        del detach, idempotency_key
+        cfg = _cfg()
+        owner = auditlog.current_agent_id() or ""
+        if lease_id:
+            profile = next((
+                item for item in _NETWORK_FAULT_SERVICE.status(backend_id=backend_id)
+                if item.path_key == path_key
+            ), None)
+            target_vm = profile.vm_key if profile is not None else ""
+            if not target_vm and ":guest:" in path_key:
+                target_vm = path_key.split(":guest:", 1)[1].split(":", 1)[0]
+            if not target_vm:
+                target_vm = path_key.split(":vm:", 1)[1].split(":", 1)[0] if ":vm:" in path_key else ""
+            if not target_vm:
+                lease_rows = leases.owned_rows(cfg, lease_id, auditlog.current_agent_id())
+                target_vm = lease_rows[0].vm_key if lease_rows else ""
+            leases.authorize(
+                cfg, lease_id, int(fencing_token), auditlog.current_agent_id(), "network_fault",
+                vm_hint=target_vm,
+            )
+        with _audit("hyperv_network_fault_clear", "", "network_fault",
+                    lease_ref=lease_id[:16] if lease_id else None) as op:
+            # The service repeats this gate for direct API callers. Keeping the
+            # tool boundary explicit makes refusal happen inside the audit
+            # context, before profile lookup or lease acquisition.
+            policy.require_destructive(
+                cfg, networkfault.CATEGORY, confirm, "clear network fault profile")
+            profile = _NETWORK_FAULT_SERVICE.clear(
+                backend_id=backend_id, path_key=path_key,
+                owner=owner, generation=generation, confirm=confirm,
+            )
+            op.result = {
+                "backend_id": profile.backend_id, "path_key": profile.path_key,
+                "generation": profile.generation, "state": profile.state,
+            }
+            return {"ok": True, **dataclasses.asdict(profile)}
+
     def _owned_lease_or_invalid(lease_id: str) -> list:
         """The caller's own live lease rows, or raise ValueError -> "invalid".
 
@@ -5872,6 +6029,8 @@ TOOL_SCOPES: dict[str, str] = {
     "hyperv_ui_focus": "console",
     "hyperv_ui_act": "console",
     "hyperv_ui_helper_provision": "console",
+    "hyperv_network_fault_apply": "network_fault",
+    "hyperv_network_fault_clear": "network_fault",
 }
 
 # Issue #46: the scopes of the tools that exist only when the operator
@@ -5990,9 +6149,12 @@ def _uia_prevalidate_result(tool: str, arguments: dict) -> Any:
 
 
 def _row_vm_allowed(cfg: Config, row) -> bool:
-    """Whether a stored lease row's VM passes the caller's vm policy."""
+    """Whether a stored row's VM passes the caller's VM policy."""
     try:
-        policy.vm_allowed(cfg, row.vm_name or row.vm_id)
+        policy.vm_allowed(
+            cfg, getattr(row, "vm_name", "") or getattr(row, "vm_id", "")
+            or getattr(row, "vm_key", ""),
+        )
         return True
     except policy.PolicyDenied:
         return False
@@ -6006,6 +6168,8 @@ def _row_vm_allowed(cfg: Config, row) -> bool:
 _SELF_GATED_TOOLS = frozenset({
     "hyperv_console_sequence_multi",
     "hyperv_console_heartbeat",
+    "hyperv_network_fault_apply",
+    "hyperv_network_fault_clear",
 })
 
 
@@ -6013,8 +6177,9 @@ def _lease_gate(name: str, arguments: dict) -> tuple[dict | None, object | None]
     """The pre-body lease check for a mutating tool (issue #23).
 
     Returns an ok:false envelope when the call is refused, else None. It reads
-    the RAW arguments -- the two parameters exist on the signatures so the SDK
-    validates them and the schema advertises them; the bodies never read them.
+    the RAW arguments -- the parameters exist on the signatures so the SDK
+    validates them and the schema advertises them; self-gated bodies authorize
+    explicit citations or use their internal path lease.
 
     Order matters: a presented lease is authorized first (unknown / not-owned /
     expired / fenced / wrong scope / wrong VM); then the required-without-lease
@@ -6025,9 +6190,9 @@ def _lease_gate(name: str, arguments: dict) -> tuple[dict | None, object | None]
     if scope is None:
         return None, None
     if name in _SELF_GATED_TOOLS:
-        # self-gated: the body/coordinator runs the full lease decision
-        # (authorize / required / assert_unleased) per plan; here we
-        # bypass only the single-hint logic, NOT the scope entry above.
+        # These network-fault bodies authorize any explicitly presented lease;
+        # omitted citations use the internal path lease, satisfying required mode.
+        # Bypass only the generic single-hint logic, NOT the scope entry above.
         return None, None
     cfg = _cfg()
     agent = auditlog.current_agent_id()
