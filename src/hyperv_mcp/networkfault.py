@@ -614,6 +614,21 @@ class NetworkFaultService:
             raise NetworkFaultInvalid("windivert ttl_s must not exceed 3600 seconds", reason="invalid_bounds")
         request = replace(request, ttl_s=ttl_s)
         validated = backend.validate(dict(request.desired), request=request)
+        if path_kind != "vm":
+            # A guest-scoped apply gets the same early lifecycle gate a
+            # VM-scoped apply gets: resolve the VM from the validated path
+            # key (the ":guest:" segment names the VM; listener keys resolve
+            # to "" and stay unfenced by design) and refuse while a lifecycle
+            # lease is held on that VM — before any lease attempt or durable
+            # write.
+            gate_vm = ""
+            for marker in (":vm:", ":guest:"):
+                if marker in validated.path_key:
+                    gate_vm = validated.path_key.split(marker, 1)[1].split(":", 1)[0]
+                    break
+            if gate_vm and self._lifecycle_held(gate_vm, request.owner):
+                raise NetworkFaultConflict(
+                    "lifecycle lease blocks network fault work", reason="conflict")
         native_shared = (
             request.backend_id == NativeBandwidthBackend.backend_id and validated.shared)
         lease_key = f"native_hyperv_bandwidth:vm:{request.vm_key}" if native_shared else ""

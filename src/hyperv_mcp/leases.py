@@ -328,12 +328,15 @@ def acquire(
             if v[_IDX["kind"]] == statestore.LEASE_KIND_EXPLICIT
         ]
         # Path keys use <backend>:<kind>:<owner_key>:<resource>. VM-scoped
-        # network-fault paths embed their owner VM; listener/guest paths do not.
+        # network-fault paths embed their owner VM after ":vm:"; guest-scoped
+        # paths (windivert:guest:<guest-id>) embed the VM the guest_id names
+        # after ":guest:". Listener paths carry no VM identity and resolve to
+        # "" (a documented, unfenced sibling).
         def _path_vm(value: str) -> str:
-            marker = ":vm:"
-            if marker not in value:
-                return ""
-            return value.split(marker, 1)[1].split(":", 1)[0]
+            for marker in (":vm:", ":guest:"):
+                if marker in value:
+                    return value.split(marker, 1)[1].split(":", 1)[0]
+            return ""
 
         # Probe BEFORE bumping so a refusal never consumes a token. The
         # path-keyed scope cannot share vm_key with the lifecycle row, so the
@@ -663,7 +666,11 @@ def begin_call_row(
         ]
         _raise_call_conflict(_blocking(live, mine), vm_key, now)
         if scope == "network_fault":
-            target_vm = vm_key.split(":vm:", 1)[1].split(":", 1)[0] if ":vm:" in vm_key else ""
+            target_vm = ""
+            for marker in (":vm:", ":guest:"):
+                if marker in vm_key:
+                    target_vm = vm_key.split(marker, 1)[1].split(":", 1)[0]
+                    break
             if target_vm:
                 blocked = [
                     _row(v) for v in store.lease_candidates_by_vm(target_vm, now, agent)
@@ -671,10 +678,14 @@ def begin_call_row(
                 ]
                 _raise_call_conflict(blocked, target_vm, now)
         elif scope == LIFECYCLE:
+            def _row_vm(key: str) -> str:
+                for marker in (":vm:", ":guest:"):
+                    if marker in key:
+                        return key.split(marker, 1)[1].split(":", 1)[0]
+                return ""
             blocked = [
                 _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
-                if ":vm:" in str(v[_IDX["vm_key"]])
-                and str(v[_IDX["vm_key"]]).split(":vm:", 1)[1].split(":", 1)[0] == vm_key
+                if _row_vm(str(v[_IDX["vm_key"]])) == vm_key
             ]
             _raise_call_conflict(blocked, vm_key, now)
         token = store.fence_bump(vm_key, scope)
