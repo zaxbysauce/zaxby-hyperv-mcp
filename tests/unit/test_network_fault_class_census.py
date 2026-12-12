@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "hyperv_mcp"
 _EXPECTED_COUNTS = {
-    "P1": 3, "P2": 0, "P3": 17, "P4": 2, "P5": 0,
+    "P1": 3, "P2": 0, "P3": 17, "P4": 3, "P5": 0,
     "P6": 0, "P7": 0, "P8": 0, "P9": 0, "P10": 0,
 }
 
@@ -309,10 +309,11 @@ def test_census_counts_and_reviewed_broad_matches():
         ("src/hyperv_mcp/uia.py", "_ps_guest_text"),
         ("src/hyperv_mcp/vmident.py", "_run"),
     }
-    # The two P4 write sites remain the previously reviewed dispositions.
+    # The three P4 write sites remain the previously reviewed dispositions.
     # Pin by symbol so unrelated line movement does not change the verdict.
     assert {row["symbol"] for row in hits["P4"]} == {
         "profile_claim_path", "op_transition",
+        "profile_quarantine_expired_reservation",
     }
     store_source = (SRC / "statestore.py").read_text(encoding="utf-8")
     claim_start = store_source.index("def profile_claim_path(")
@@ -321,6 +322,230 @@ def test_census_counts_and_reviewed_broad_matches():
     assert "with self.transaction():" in claim_body and '"WHERE backend_id = ? AND path_key = ?"' in claim_body, (
         "profile_claim_path's non-generation state write must stay inside the "
         "serialized read/check/write transaction"
+    )
+    # profile_quarantine_expired_reservation (added by the PR #179 feedback fix for
+    # persisting quarantine after an outer apply rollback) is a reviewed-benign P4
+    # disposition: its expiry-window predicate is the concurrency token (any
+    # legitimate transition defeats it -- re-claim writes a future reservation,
+    # finalize/release reset mutation_expires_at to 0 -- and concurrent duplicate
+    # writes are idempotent). Pin the guards through the AST so that text retained
+    # in comments cannot satisfy the pin. The pin is whole-statement equality --
+    # no SQL text parsing -- so no alternative SQL spelling can dodge it:
+    #   - every execute-family call (an attribute call named execute, executemany
+    #     or executescript) in the method must pass a literal SQL constant,
+    #   - every such literal must equal the reviewed canonical quarantine
+    #     statement below exactly, modulo collapsed whitespace runs; comments,
+    #     disjunctions, negations, SQLite conflict clauses (UPDATE OR REPLACE),
+    #     stacked statements, altered predicates or altered data values all
+    #     change the statement and fail closed until a human reviews and updates
+    #     this pin,
+    #   - every such call must be collected through the body of a
+    #     `with self.transaction():` whose context expression is exactly the
+    #     zero-argument call on `self` (zero args, zero keywords), and must
+    #     be reached as part of that body's own execution. Membership is
+    #     collected per qualifying With by a whole-method walk: for each
+    #     With whose context is exactly that call, every body statement is
+    #     traversed by the prune rule below and its calls become
+    #     transactional. THE PRUNE RULE IS SCOPED TO ONE BODY'S TRAVERSAL
+    #     (round-17 R17) -- it is not a global whole-definition exclusion:
+    #     a qualifying `with self.transaction():` nested inside any pruned
+    #     construct (a nested class body, a method of one, a nested helper
+    #     def) is found by the whole-method walk and supplies membership to
+    #     its own body's calls. WHAT THIS PIN ENFORCES IS LEXICAL: every
+    #     execute-family call in the method is a literal equal to the
+    #     canonical statement and is collected through a qualifying
+    #     with self.transaction(): body (or the nesting assert fires). It
+    #     does NOT enforce a runtime transaction property: the execute
+    #     family includes executescript, which implicitly COMMITs a pending
+    #     transaction (documented at src/hyperv_mcp/statestore.py:109-111),
+    #     so a future edit adding executescript BEFORE another write in a
+    #     qualifying body would pass all three pins while splitting the
+    #     writes into two transaction units (round-16 R18). The pinned
+    #     production method contains exactly one execute-family call (a
+    #     single execute with the canonical literal), so the limitation
+    #     does not apply to it; a future edit adding a second write to
+    #     this body must be reviewed against this note -- the ratchet does
+    #     not catch an executescript-then-write split on its own.
+    #     Within one traversed body: calls inside a nested function or
+    #     lambda definition do NOT count as part of that body's own
+    #     execution, because those bodies execute only when the definition
+    #     is invoked, not as part of the body itself (round-11 R13: a
+    #     helper defined inside the body and called afterwards would
+    #     otherwise pass static membership while running outside the
+    #     transaction). A nested class definition is excluded from the
+    #     traversed body by a separate CONSERVATIVE rule, not by
+    #     invocation-deferral (round-14 R16): a class suite runs EAGERLY
+    #     when the class statement is evaluated -- unlike a function/lambda
+    #     body -- while the methods defined inside it are deferred to
+    #     instantiation/call; the walk cannot separate the eager suite
+    #     portion from the deferred method bodies within one ClassDef node.
+    #     A generator expression is likewise
+    #     excluded AS A WHOLE, as a conservative fail-closed rule (round-12
+    #     R14): its element expression is deferred to iteration -- a
+    #     generator built inside the body and iterated afterwards would
+    #     otherwise pass static membership while running outside the
+    #     transaction -- but its OUTERMOST ITERABLE is evaluated eagerly at
+    #     generator creation, so a call there (e.g. `(x for x in
+    #     self._connect().execute(SQL))`) runs even before any iteration;
+    #     the static walk cannot distinguish an eagerly-consumed generator
+    #     from a deferred one, so the whole expression is excluded from the
+    #     traversed body and fails closed until reviewed (round-13 R15: the
+    #     exclusion is deliberate conservatism, NOT a claim that every call
+    #     inside a genexp waits for iteration; a comprehension is an
+    #     expression, so no `with` can hide inside one and no nested
+    #     transaction can supply membership around it). Eager
+    #     comprehensions (list/set/dict) and try/except and if branches DO
+    #     run as part of the enclosing statement's execution when the
+    #     statement executes, so their calls count; a decorator on a
+    #     nested definition is excluded from the traversed body with the
+    #     whole definition -- also conservative, since decorators execute
+    #     at definition time (a decorator is an expression, so the same
+    #     no-nested-with note applies).
+    quarantine_fn = next(
+        (node for node in ast.walk(ast.parse(store_source))
+         if isinstance(node, ast.FunctionDef)
+         and node.name == "profile_quarantine_expired_reservation"),
+        None,
+    )
+    assert quarantine_fn is not None, (
+        "profile_quarantine_expired_reservation must exist as a store method"
+    )
+
+    def _is_execute_family(node: ast.AST) -> bool:
+        # Single source of truth for the family definition: the equality pin
+        # and the nesting pin must agree on what counts as an execute-family
+        # call, or a call could fall into one pin and not the other.
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("execute", "executemany", "executescript")
+        )
+
+    def _execute_family_calls(scope: ast.AST) -> list[ast.Call]:
+        found = []
+        for node in ast.walk(scope):
+            if _is_execute_family(node):
+                found.append(node)
+        return found
+
+    def _runs_as_part_of(stmt: ast.stmt) -> list[ast.Call]:
+        """Execute-family calls that run as part of THIS STATEMENT's own
+        execution. The pruning is scoped to one With body's traversal, not
+        a global exclusion (round-17 R17): the collection walk finds every
+        qualifying `with self.transaction():` in the whole method, so one
+        nested inside a pruned construct supplies membership to its own
+        body's calls. Pruned within a traversal: nested function/lambda
+        bodies (their calls execute only when the definition is invoked --
+        round-11 R13: a helper defined inside the With body and called
+        afterwards must not count as transaction-nested even though it is
+        statically contained in the body); nested class definitions,
+        conservatively (round-14 R16) -- a class suite runs eagerly at the
+        class statement, unlike a function/lambda body, while its methods
+        are deferred, so the walk cannot separate the eager suite from the
+        deferred method bodies and excludes the whole ClassDef from THIS
+        traversal; and generator expressions, as a WHOLE, conservatively
+        (round-12 R14): a genexp's element is deferred to iteration -- a
+        generator built inside the body and iterated afterwards must not
+        count as transaction-nested -- but its outermost iterable is
+        evaluated eagerly at creation, so the walk cannot tell a deferred
+        genexp from an eagerly-consumed one; excluding the whole expression
+        fails closed until reviewed (round-13 R15: the pruning is deliberate
+        conservatism, not a claim that every call inside a genexp waits for
+        iteration). Eager comprehensions and try/except and if branches run
+        with the enclosing statement and are NOT pruned."""
+        found = []
+        stack = [stmt]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
+                continue
+            if _is_execute_family(node):
+                found.append(node)
+            stack.extend(ast.iter_child_nodes(node))
+        return found
+
+    def _literal_sql(call: ast.Call) -> str | None:
+        if (
+            call.args
+            and isinstance(call.args[0], ast.Constant)
+            and isinstance(call.args[0].value, str)
+        ):
+            return call.args[0].value
+        return None
+
+    # The reviewed canonical statement: the exact literal SQL of the quarantine
+    # write as the parser folds the production adjacent string constants, with
+    # whitespace runs collapsed to single spaces. Whitespace-only normalization
+    # (no case folding): SQLite data values such as state 'unknown' are
+    # case-sensitive, so any case change also fails closed until reviewed.
+    canonical_statement = " ".join((
+        "UPDATE network_fault_profiles SET quarantine = 1, state = 'unknown', "
+        "effective_json = '{\"state\":\"unknown\"}', updated_at = ? "
+        "WHERE backend_id = ? AND path_key = ? AND mutation_expires_at > 0 "
+        "AND mutation_expires_at <= ?"
+    ).split())
+
+    calls = _execute_family_calls(quarantine_fn)
+    assert calls, (
+        "profile_quarantine_expired_reservation must execute the reviewed "
+        "quarantine write"
+    )
+    for call in calls:
+        literal = _literal_sql(call)
+        assert literal is not None, (
+            "profile_quarantine_expired_reservation must execute only literal SQL "
+            "constants; a non-literal shape (variable/f-string) would bypass the "
+            "statement and nesting pins, so it fails closed"
+        )
+        assert " ".join(literal.split()) == canonical_statement, (
+            "every execute-family call in profile_quarantine_expired_reservation "
+            "must be exactly the reviewed canonical quarantine statement "
+            f"(whitespace-insensitive): {canonical_statement!r} -- comments, "
+            "disjunctions, negations, SQLite conflict clauses, stacked "
+            "statements, altered predicates or data values change the statement's "
+            "semantics and fail closed until a reviewed pin update; got: "
+            f"{literal!r}"
+        )
+
+    transactional_ids = set()
+    for node in ast.walk(quarantine_fn):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            ctx = item.context_expr
+            if not (
+                isinstance(ctx, ast.Call)
+                and isinstance(ctx.func, ast.Attribute)
+                and ctx.func.attr == "transaction"
+                and isinstance(ctx.func.value, ast.Name)
+                and ctx.func.value.id == "self"
+                and not ctx.args
+                and not ctx.keywords
+            ):
+                continue
+            for stmt in node.body:
+                transactional_ids.update(
+                    id(call) for call in _runs_as_part_of(stmt)
+                )
+    assert all(id(call) in transactional_ids for call in calls), (
+        "profile_quarantine_expired_reservation's non-generation state write must "
+        "be lexically contained in the serialized transaction (every "
+        "execute-family call must be collected through a qualifying with "
+        "self.transaction(): body's own execution -- the pin enforces this "
+        "static property; its runtime limits, including executescript's "
+        "implicit COMMIT (src/hyperv_mcp/statestore.py:109-111), are "
+        "documented at the pin comment). This call is not collected through "
+        "any qualifying body -- either outside every such body, inside a nested "
+        "function/lambda body (runs only when invoked), inside a nested class "
+        "definition (excluded from the traversed body, conservatively: its "
+        "suite runs eagerly but its methods are deferred -- see the pin "
+        "comment; a qualifying with nested INSIDE the class would supply its "
+        "own membership), or inside a generator expression (excluded from "
+        "the traversed body, conservatively: its element is deferred to "
+        "iteration but its outermost iterable runs eagerly at creation, so "
+        "the static walk cannot tell a deferred genexp from an "
+        "eagerly-consumed one -- see the pin comment above)"
     )
 
 

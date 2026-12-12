@@ -439,11 +439,17 @@ class WinDivertBackend:
         self._attestations: dict[str, dict[str, Any]] = {}
 
     def _attest(self, template: WinDivertTemplate) -> dict[str, Any]:
+        from . import vmlocks
+
         try:
             if isinstance(self.agent, WinDivertAgentClient):
                 attestation = self.agent.attestation(template_id=template.template_id)
             else:
                 attestation = self.agent.attestation()
+        except (leases.LeaseConflict, vmlocks.VMBusy) as exc:
+            raise NetworkFaultConflict(
+                "guest fault call is blocked by concurrent lease activity",
+                reason="conflict") from exc
         except Exception as exc:
             raise NetworkFaultDenied("managed guest capability is unavailable", reason="unsupported_capability") from exc
         attested_guest = attestation.get("guest_id") if isinstance(attestation, dict) else None
@@ -583,6 +589,32 @@ class NetworkFaultService:
         rows = store.lease_candidates_by_vm(vm_key, now, owner)
         return any(str(r[4]) == "lifecycle" for r in rows)
 
+    @staticmethod
+    def _resolve_guest_profile_key(
+        store: statestore.Store, backend_id: str, path_key: str,
+    ) -> str:
+        marker = ":guest:"
+        if backend_id != WinDivertBackend.backend_id or marker not in path_key:
+            return path_key
+        prefix, request_guest = path_key.split(marker, 1)
+        guest_id = request_guest.split(":", 1)[0]
+        matches = []
+        for row in store.profile_list(backend_id=backend_id):
+            stored_key = str(row["path_key"])
+            if marker not in stored_key:
+                continue
+            stored_prefix, stored_guest_path = stored_key.split(marker, 1)
+            stored_guest = stored_guest_path.split(":", 1)[0]
+            if stored_prefix == prefix and stored_guest.lower() == guest_id.lower():
+                matches.append(row)
+        if len(matches) > 1:
+            live_matches = [row for row in matches if str(row["state"]) != STATE_CLEARED]
+            if len(live_matches) == 1:
+                return str(live_matches[0]["path_key"])
+            raise NetworkFaultConflict(
+                "guest network-fault profile identity is ambiguous", reason="conflict")
+        return str(matches[0]["path_key"]) if matches else path_key
+
     def _path_lease(self, path_key: str, owner: str, ttl_s: int, *, lease_key: str = "") -> str:
         try:
             return leases.acquire(
@@ -614,28 +646,47 @@ class NetworkFaultService:
             raise NetworkFaultInvalid("windivert ttl_s must not exceed 3600 seconds", reason="invalid_bounds")
         request = replace(request, ttl_s=ttl_s)
         validated = backend.validate(dict(request.desired), request=request)
+        if path_kind != "vm":
+            # A guest-scoped apply gets the same early lifecycle gate a
+            # VM-scoped apply gets: resolve the VM from the validated path
+            # key (the ":guest:" segment names the VM; listener keys resolve
+            # to "" and stay unfenced by design) and refuse while a lifecycle
+            # lease is held on that VM — before any lease attempt or durable
+            # write.
+            gate_vm = leases.path_vm_identity(validated.path_key)
+            if gate_vm and self._lifecycle_held(gate_vm, request.owner):
+                raise NetworkFaultConflict(
+                    "lifecycle lease blocks network fault work", reason="conflict")
         native_shared = (
             request.backend_id == NativeBandwidthBackend.backend_id and validated.shared)
         lease_key = f"native_hyperv_bandwidth:vm:{request.vm_key}" if native_shared else ""
-        lease_id = self._path_lease(
-            validated.path_key, request.owner, ttl_s, lease_key=lease_key)
+        lease_id = ""
         try:
-            existing = self._store().profile_by_path(request.backend_id, validated.path_key)
-            if existing and existing["state"] != STATE_CLEARED and existing["owner"] != request.owner and not request.acknowledge:
-                raise NetworkFaultConflict("shared network-fault path is occupied", reason="conflict")
-            if existing and existing["quarantine"]:
-                raise NetworkFaultConflict("network-fault path is quarantined", reason="conflict")
-            # The shared-VM exclusivity is decided INSIDE the claim's own store
-            # transaction, so the check and the claim are one serialized
-            # read/write pair whoever the owner is.  It cannot ride on the
-            # lease: the lease's conflict probe deliberately excludes the
-            # caller's OWN leases, so two concurrent operations from the same
-            # owner never see one another.
-            claim = self._store().profile_claim_path(
-                request.backend_id, validated.path_key, owner=request.owner,
-                acknowledge=request.acknowledge, expected_generation=None, purpose="apply",
-                vm_key=request.vm_key, ttl_s=ttl_s, exclusive_vm=native_shared,
-            )
+            store = self._store()
+            with store.transaction():
+                validated = replace(
+                    validated,
+                    path_key=self._resolve_guest_profile_key(
+                        store, request.backend_id, validated.path_key),
+                )
+                lease_id = self._path_lease(
+                    validated.path_key, request.owner, ttl_s, lease_key=lease_key)
+                existing = store.profile_by_path(request.backend_id, validated.path_key)
+                if existing and existing["state"] != STATE_CLEARED and existing["owner"] != request.owner and not request.acknowledge:
+                    raise NetworkFaultConflict("shared network-fault path is occupied", reason="conflict")
+                if existing and existing["quarantine"]:
+                    raise NetworkFaultConflict("network-fault path is quarantined", reason="conflict")
+                # The shared-VM exclusivity is decided INSIDE the claim's own store
+                # transaction, so the check and the claim are one serialized
+                # read/write pair whoever the owner is.  It cannot ride on the
+                # lease: the lease's conflict probe deliberately excludes the
+                # caller's OWN leases, so two concurrent operations from the same
+                # owner never see one another.
+                claim = store.profile_claim_path(
+                    request.backend_id, validated.path_key, owner=request.owner,
+                    acknowledge=request.acknowledge, expected_generation=None, purpose="apply",
+                    vm_key=request.vm_key, ttl_s=ttl_s, exclusive_vm=native_shared,
+                )
             profile_id = str(claim["profile_id"])
             generation = int(claim["generation"])
             baseline = json.loads(claim.get("baseline_json") or "{}")
@@ -695,6 +746,12 @@ class NetworkFaultService:
         except (leases.LeaseConflict, statestore.StateStoreError) as exc:
             if isinstance(exc, NetworkFaultError):
                 raise
+            if isinstance(exc, statestore.ExpiredProfileReservation):
+                # The failed apply transaction also rolls back the lease. Persist
+                # only the quarantine now, outside that transaction, so refusal
+                # leaves no live path lease behind.
+                store.profile_quarantine_expired_reservation(
+                    request.backend_id, validated.path_key)
             raise NetworkFaultConflict("network-fault path claim conflicted", reason="conflict") from exc
         finally:
             self._release_lease(lease_id, request.owner)
@@ -703,7 +760,10 @@ class NetworkFaultService:
                          confirm: bool, purpose: str) -> NetworkFaultProfile:
         if purpose == "clear":
             policy.require_destructive(self.cfg, CATEGORY, confirm, "clear network fault profile")
-        row = self._store().profile_by_path(backend_id, path_key)
+        store = self._store()
+        with store.transaction():
+            path_key = self._resolve_guest_profile_key(store, backend_id, path_key)
+            row = store.profile_by_path(backend_id, path_key)
         if row is None:
             raise NetworkFaultConflict("network-fault profile is not owned", reason="not_owner")
         if row["owner"] != owner:
@@ -957,7 +1017,10 @@ class NetworkFaultService:
                                      confirm=confirm, purpose="clear")
 
     def reconcile_profile(self, *, backend_id: str, path_key: str) -> NetworkFaultProfile | None:
-        row = self._store().profile_by_path(backend_id, path_key)
+        store = self._store()
+        with store.transaction():
+            path_key = self._resolve_guest_profile_key(store, backend_id, path_key)
+            row = store.profile_by_path(backend_id, path_key)
         if row is None:
             return None
         return self._mutate_recovery(backend_id, path_key, owner=str(row["owner"]),

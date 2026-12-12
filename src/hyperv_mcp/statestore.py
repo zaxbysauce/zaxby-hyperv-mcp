@@ -709,6 +709,10 @@ class ProfileConflict(StateStoreError):
     """
 
 
+class ExpiredProfileReservation(StateStoreError):
+    """An expired profile reservation was quarantined and the claim refused."""
+
+
 @dataclass(frozen=True)
 class JobRow:
     """The persisted projection of a guest job. Never carries a secret."""
@@ -1117,6 +1121,25 @@ class Store:
             (key, str(int(generation))),
         )
 
+    def profile_quarantine_expired_reservation(self, backend_id: str, path_key: str) -> bool:
+        """Persist quarantine after an enclosing apply transaction rolls back.
+
+        ``profile_claim_path`` normally commits its own expired-reservation
+        quarantine, but its nested transaction cannot commit independently of
+        an outer apply transaction. This standalone write runs after that
+        outer rollback and only updates a reservation that is still expired.
+        """
+        now = self.now()
+        with self.transaction():
+            cur = self._connect().execute(
+                "UPDATE network_fault_profiles SET quarantine = 1, state = 'unknown', "
+                "effective_json = '{\"state\":\"unknown\"}', updated_at = ? "
+                "WHERE backend_id = ? AND path_key = ? AND mutation_expires_at > 0 "
+                "AND mutation_expires_at <= ?",
+                (now, backend_id, path_key, now),
+            )
+        return bool(cur.rowcount)
+
     def profile_vm_conflict(
         self, backend_id: str, vm_key: str, path_key: str,
     ) -> dict[str, Any] | None:
@@ -1252,7 +1275,7 @@ class Store:
             result["claim_id"] = claim_id
             result["prior_desired"] = prior_desired
         if expired_reservation:
-            raise StateStoreError("expired network-fault reservation quarantined")
+            raise ExpiredProfileReservation("expired network-fault reservation quarantined")
         return result
 
     def profile_update_intent(
