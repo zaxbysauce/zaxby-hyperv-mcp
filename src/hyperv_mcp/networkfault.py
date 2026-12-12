@@ -757,7 +757,10 @@ class NetworkFaultService:
                          confirm: bool, purpose: str) -> NetworkFaultProfile:
         if purpose == "clear":
             policy.require_destructive(self.cfg, CATEGORY, confirm, "clear network fault profile")
-        row = self._store().profile_by_path(backend_id, path_key)
+        store = self._store()
+        with store.transaction():
+            path_key = self._resolve_guest_profile_key(store, backend_id, path_key)
+            row = store.profile_by_path(backend_id, path_key)
         if row is None:
             raise NetworkFaultConflict("network-fault profile is not owned", reason="not_owner")
         if row["owner"] != owner:
@@ -1011,7 +1014,10 @@ class NetworkFaultService:
                                      confirm=confirm, purpose="clear")
 
     def reconcile_profile(self, *, backend_id: str, path_key: str) -> NetworkFaultProfile | None:
-        row = self._store().profile_by_path(backend_id, path_key)
+        store = self._store()
+        with store.transaction():
+            path_key = self._resolve_guest_profile_key(store, backend_id, path_key)
+            row = store.profile_by_path(backend_id, path_key)
         if row is None:
             return None
         return self._mutate_recovery(backend_id, path_key, owner=str(row["owner"]),
