@@ -64,7 +64,6 @@ it adds no self-referential hash surface to the inventory document.
 - 163-156-followup-pair | active | f5b8e39b03ec503feca71154b537a45a8f2e6799 | -
 - 157-158-durable-identity-repair-outcomes | active | 60f98c9b019f2a4f20256ddfadd221f70b63cf54 | -
 - 167-pr166-followup-hygiene | active | 316c0d404bd09e253c1928d196d3df101212fba7 | -
-- 102-103-104-105-network-fault-capability | active | 307102864f5c1ccb949a55c01e165056f87a612c | -
 - 169-fail-open-generation-writes-and-uia-positive-control | active | 307102864f5c1ccb949a55c01e165056f87a612c | -
 - 156-178-followup-ledger-guest-fencing | active | 11980f76bde789b7470decfe267085ccb041ad43 | -
 <!-- ledger-rows-end -->
