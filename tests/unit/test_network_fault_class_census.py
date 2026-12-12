@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "hyperv_mcp"
 _EXPECTED_COUNTS = {
-    "P1": 3, "P2": 0, "P3": 17, "P4": 2, "P5": 0,
+    "P1": 3, "P2": 0, "P3": 17, "P4": 3, "P5": 0,
     "P6": 0, "P7": 0, "P8": 0, "P9": 0, "P10": 0,
 }
 
@@ -309,10 +309,11 @@ def test_census_counts_and_reviewed_broad_matches():
         ("src/hyperv_mcp/uia.py", "_ps_guest_text"),
         ("src/hyperv_mcp/vmident.py", "_run"),
     }
-    # The two P4 write sites remain the previously reviewed dispositions.
+    # The three P4 write sites remain the previously reviewed dispositions.
     # Pin by symbol so unrelated line movement does not change the verdict.
     assert {row["symbol"] for row in hits["P4"]} == {
         "profile_claim_path", "op_transition",
+        "profile_quarantine_expired_reservation",
     }
     store_source = (SRC / "statestore.py").read_text(encoding="utf-8")
     claim_start = store_source.index("def profile_claim_path(")
@@ -321,6 +322,26 @@ def test_census_counts_and_reviewed_broad_matches():
     assert "with self.transaction():" in claim_body and '"WHERE backend_id = ? AND path_key = ?"' in claim_body, (
         "profile_claim_path's non-generation state write must stay inside the "
         "serialized read/check/write transaction"
+    )
+    # profile_quarantine_expired_reservation (added by the PR #179 feedback fix for
+    # persisting quarantine after an outer apply rollback) is a reviewed-benign P4
+    # disposition: its expiry-window predicate is the concurrency token (any
+    # legitimate transition defeats it -- re-claim writes a future reservation,
+    # finalize/release reset mutation_expires_at to 0 -- and concurrent duplicate
+    # writes are idempotent). Pin the guards structurally so removing any of them
+    # fails this census closed.
+    quarantine_start = store_source.index("def profile_quarantine_expired_reservation(")
+    quarantine_end = store_source.index("def profile_vm_conflict(", quarantine_start)
+    quarantine_body = store_source[quarantine_start:quarantine_end]
+    assert (
+        "with self.transaction():" in quarantine_body
+        and '"WHERE backend_id = ? AND path_key = ?' in quarantine_body
+        and "mutation_expires_at > 0" in quarantine_body
+        and "mutation_expires_at <= ?" in quarantine_body
+    ), (
+        "profile_quarantine_expired_reservation's non-generation state write must stay "
+        "inside a serialized transaction and keep the identity + expiry-window "
+        "predicates that limit it to still-expired reservations"
     )
 
 
