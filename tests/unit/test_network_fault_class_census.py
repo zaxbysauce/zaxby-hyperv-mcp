@@ -328,21 +328,76 @@ def test_census_counts_and_reviewed_broad_matches():
     # disposition: its expiry-window predicate is the concurrency token (any
     # legitimate transition defeats it -- re-claim writes a future reservation,
     # finalize/release reset mutation_expires_at to 0 -- and concurrent duplicate
-    # writes are idempotent). Pin the guards structurally so removing any of them
-    # fails this census closed.
-    quarantine_start = store_source.index("def profile_quarantine_expired_reservation(")
-    quarantine_end = store_source.index("def profile_vm_conflict(", quarantine_start)
-    quarantine_body = store_source[quarantine_start:quarantine_end]
-    assert (
-        "with self.transaction():" in quarantine_body
-        and '"WHERE backend_id = ? AND path_key = ?' in quarantine_body
-        and "mutation_expires_at > 0" in quarantine_body
-        and "mutation_expires_at <= ?" in quarantine_body
-    ), (
-        "profile_quarantine_expired_reservation's non-generation state write must stay "
-        "inside a serialized transaction and keep the identity + expiry-window "
-        "predicates that limit it to still-expired reservations"
+    # writes are idempotent). Pin the guards through the AST so that text retained
+    # in comments cannot satisfy the pin: every UPDATE against the profile table
+    # must execute inside the real `with self.transaction():` body, and the
+    # executed SQL constant must keep the identity + expiry-window predicates in
+    # conjunctive (AND) form. An unrecognized shape fails closed (the UPDATE
+    # assertion below), never silently skips.
+    quarantine_fn = next(
+        (node for node in ast.walk(ast.parse(store_source))
+         if isinstance(node, ast.FunctionDef)
+         and node.name == "profile_quarantine_expired_reservation"),
+        None,
     )
+    assert quarantine_fn is not None, (
+        "profile_quarantine_expired_reservation must exist as a store method"
+    )
+
+    def _literal_execute_sql(scope: ast.AST) -> list[ast.Call]:
+        found = []
+        for node in ast.walk(scope):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "execute"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                found.append(node)
+        return found
+
+    transactional_ids = set()
+    for node in ast.walk(quarantine_fn):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            ctx = item.context_expr
+            if (
+                isinstance(ctx, ast.Call)
+                and isinstance(ctx.func, ast.Attribute)
+                and ctx.func.attr == "transaction"
+            ):
+                for stmt in node.body:
+                    transactional_ids.update(
+                        id(call) for call in _literal_execute_sql(stmt)
+                    )
+    updates = [
+        call for call in _literal_execute_sql(quarantine_fn)
+        if "UPDATE network_fault_profiles" in call.args[0].value
+    ]
+    assert updates, (
+        "profile_quarantine_expired_reservation must execute an UPDATE against "
+        "network_fault_profiles"
+    )
+    assert all(id(call) in transactional_ids for call in updates), (
+        "profile_quarantine_expired_reservation's non-generation state write must "
+        "stay inside the serialized transaction (an UPDATE executes outside the "
+        "with self.transaction(): body)"
+    )
+    for call in updates:
+        sql = call.args[0].value
+        for conjunct in (
+            "WHERE backend_id = ? AND path_key = ?",
+            "AND mutation_expires_at > 0",
+            "AND mutation_expires_at <= ?",
+        ):
+            assert conjunct in sql, (
+                "profile_quarantine_expired_reservation's executed SQL must keep "
+                f"the conjunctive identity + expiry-window predicate {conjunct!r}; "
+                f"got: {sql!r}"
+            )
 
 
 def test_mutators_have_scope_policy_and_owner_gates():
