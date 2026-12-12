@@ -339,9 +339,15 @@ def test_census_counts_and_reviewed_broad_matches():
     #     stacked statements, altered predicates or altered data values all
     #     change the statement and fail closed until a human reviews and updates
     #     this pin,
-    #   - every such call must execute inside a `with self.transaction():` body
-    #     -- the context expression must be exactly the zero-argument call on
-    #     `self` (zero args, zero keywords).
+    #   - every such call must be contained in a `with self.transaction():`
+    #     body and run as part of that body's own execution -- the context
+    #     expression must be exactly the zero-argument call on `self` (zero
+    #     args, zero keywords); calls inside a nested function/class/lambda
+    #     definition do NOT count as contained, because they execute only
+    #     when the nested definition is invoked, not as part of the body
+    #     (round-11 R13: a helper defined inside the body and called
+    #     afterwards would otherwise pass static membership while running
+    #     outside the transaction).
     quarantine_fn = next(
         (node for node in ast.walk(ast.parse(store_source))
          if isinstance(node, ast.FunctionDef)
@@ -352,15 +358,40 @@ def test_census_counts_and_reviewed_broad_matches():
         "profile_quarantine_expired_reservation must exist as a store method"
     )
 
+    def _is_execute_family(node: ast.AST) -> bool:
+        # Single source of truth for the family definition: the equality pin
+        # and the nesting pin must agree on what counts as an execute-family
+        # call, or a call could fall into one pin and not the other.
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("execute", "executemany", "executescript")
+        )
+
     def _execute_family_calls(scope: ast.AST) -> list[ast.Call]:
         found = []
         for node in ast.walk(scope):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("execute", "executemany", "executescript")
-            ):
+            if _is_execute_family(node):
                 found.append(node)
+        return found
+
+    def _runs_as_part_of(stmt: ast.stmt) -> list[ast.Call]:
+        """Execute-family calls that run as part of this statement's own
+        execution. Nested function/class/lambda bodies are pruned: their
+        calls execute only when the nested definition is invoked, not as
+        part of this statement (round-11 R13: a helper defined inside the
+        With body and called afterwards must not count as transaction-nested
+        even though it is statically contained in the body)."""
+        found = []
+        stack = [stmt]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                continue
+            if _is_execute_family(node):
+                found.append(node)
+            stack.extend(ast.iter_child_nodes(node))
         return found
 
     def _literal_sql(call: ast.Call) -> str | None:
@@ -424,12 +455,14 @@ def test_census_counts_and_reviewed_broad_matches():
                 continue
             for stmt in node.body:
                 transactional_ids.update(
-                    id(call) for call in _execute_family_calls(stmt)
+                    id(call) for call in _runs_as_part_of(stmt)
                 )
     assert all(id(call) in transactional_ids for call in calls), (
         "profile_quarantine_expired_reservation's non-generation state write must "
-        "stay inside the serialized transaction (an execute-family call runs "
-        "outside the with self.transaction(): body)"
+        "stay inside the serialized transaction (an execute-family call is not "
+        "contained in the with self.transaction(): body's own execution -- "
+        "either outside it, or inside a nested definition that runs only when "
+        "the definition is invoked)"
     )
 
 
