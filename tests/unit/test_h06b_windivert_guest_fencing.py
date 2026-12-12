@@ -402,3 +402,112 @@ def test_guest_fault_apply_fails_closed_on_ambiguous_case_variants(tmp_path, mon
         "AC10: the ambiguous apply must fail closed before it advances any "
         f"generation, got the highest generation "
         f"{max(int(row['generation']) for row in rows)}")
+
+
+# -- AC10: the RECOVERY paths resolve a caller-provided guest alias ----------
+
+def _seed_applied_profile(store: statestore.Store, path_key: str, *, owner: str = FAULT_OWNER) -> None:
+    """An ACTUAL stored guest profile row in the APPLIED state (the store's own
+    claim API).  Two such rows whose guest segments differ only in case are the
+    ambiguous identity the recovery paths must refuse: the APPLY path resolves
+    an alias to the stored key, so the ambiguous pair has to be planted in the
+    store (it is the pre-existing-data shape the guard is for)."""
+    claim = store.profile_claim_path(
+        "windivert", path_key, owner=owner, acknowledge=False,
+        expected_generation=None, purpose="apply", vm_key="", ttl_s=60)
+    store.profile_finalize(
+        claim["profile_id"], claim["claim_id"], claim["generation"], "applied",
+        desired={"template_id": TEMPLATE_ID}, baseline={},
+        effective={"state": "applied"}, expires_at=store.now() + 60, quarantine=False)
+
+
+def test_recovery_clear_resolves_guest_alias(tmp_path, monkeypatch):
+    """AC10 (clear-alias) — a clear addressed to a DIFFERENT-CASE guest alias
+    must resolve to the STORED guest profile and clear it: the recovery path
+    must not refuse the stored profile as unowned.
+    RED at 5edf8d1, GREEN after the fix (cad0d92)."""
+    _assert_tree_under_test()
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _guest_service(cfg, {TEMPLATE_ID: VM_UPPER})
+    profile = service.apply(_guest_fault_request())
+    assert profile.path_key == GUEST_PATH_UPPER, (
+        "AC10 (clear-alias): the seeded guest profile must be stored under its own "
+        f"key, got path_key {profile.path_key!r}")
+    try:
+        cleared = service.clear(
+            backend_id="windivert", path_key=GUEST_PATH_LOWER, owner=FAULT_OWNER,
+            generation=profile.generation, confirm=True)
+    except networkfault.NetworkFaultError as exc:
+        raise AssertionError(
+            "AC10 (clear-alias): a clear addressed to a different-case guest alias "
+            f"must reach the stored profile, got reason={exc.reason!r}") from exc
+    assert cleared.path_key == GUEST_PATH_UPPER, (
+        "AC10 (clear-alias): the clear must retain the stored guest key, got "
+        f"path_key {cleared.path_key!r}")
+    row = store.profile_by_path("windivert", GUEST_PATH_UPPER)
+    state = "" if row is None else str(row["state"])
+    assert state == "cleared", (
+        f"AC10 (clear-alias): the stored guest profile must end up cleared, got state {state!r}")
+    assert len(store.profile_list(backend_id="windivert")) == 1, (
+        "AC10 (clear-alias): the aliased clear must not create a second profile")
+
+
+def test_recovery_reconcile_resolves_guest_alias(tmp_path, monkeypatch):
+    """AC10 (reconcile-alias) — a reconcile addressed to a DIFFERENT-CASE guest
+    alias must find and return the STORED guest profile, retaining the stored
+    key through the recovery mutation.
+    RED at 5edf8d1, GREEN after the fix (cad0d92)."""
+    _assert_tree_under_test()
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _guest_service(cfg, {TEMPLATE_ID: VM_UPPER})
+    service.apply(_guest_fault_request())
+    reconciled = service.reconcile_profile(
+        backend_id="windivert", path_key=GUEST_PATH_LOWER)
+    assert reconciled is not None, (
+        "AC10 (reconcile-alias): a reconcile addressed to a different-case guest "
+        "alias must find the stored profile, got None")
+    assert reconciled.path_key == GUEST_PATH_UPPER, (
+        "AC10 (reconcile-alias): the reconcile must retain the stored guest key, got "
+        f"path_key {reconciled.path_key!r}")
+    assert store.profile_by_path("windivert", GUEST_PATH_UPPER) is not None, (
+        "AC10 (reconcile-alias): the stored guest profile must still be there after "
+        "the aliased reconcile")
+    assert len(store.profile_list(backend_id="windivert")) == 1, (
+        "AC10 (reconcile-alias): the aliased reconcile must not create a second "
+        "profile")
+
+
+def test_recovery_ambiguous_case_variants_fail_closed(tmp_path, monkeypatch):
+    """AC10 (recovery-ambiguous) — two stored guest profiles whose guest ids
+    differ only in case are an AMBIGUOUS identity: a recovery call addressed to
+    an alias that matches both must fail closed BEFORE any mutation, never
+    pick one of them.
+    RED at 5edf8d1, GREEN after the fix (cad0d92)."""
+    _assert_tree_under_test()
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _guest_service(cfg, {TEMPLATE_ID: VM_UPPER})
+    _seed_applied_profile(store, GUEST_PATH_UPPER)
+    _seed_applied_profile(store, GUEST_PATH_LOWER)
+    try:
+        service.clear(
+            backend_id="windivert", path_key=GUEST_PATH_LOWER, owner=FAULT_OWNER,
+            generation=1, confirm=True)
+    except networkfault.NetworkFaultConflict as exc:
+        assert exc.reason == "conflict", (
+            "AC10 (recovery-ambiguous): an ambiguous guest identity must fail closed "
+            f"with reason=conflict, got reason={exc.reason!r}")
+    else:
+        raise AssertionError(
+            "AC10 (recovery-ambiguous): an ambiguous guest identity must fail closed "
+            "with reason=conflict, but the recovery call succeeded")
+    rows = store.profile_list(backend_id="windivert")
+    assert len(rows) == 2, (
+        "AC10 (recovery-ambiguous): the refused recovery must not write a third "
+        f"profile, got {len(rows)} stored profiles")
+    assert all(str(row["state"]) == "applied" and int(row["generation"]) == 1
+               for row in rows), (
+        "AC10 (recovery-ambiguous): the refused recovery must not mutate any stored "
+        "guest profile")
