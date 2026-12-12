@@ -343,11 +343,17 @@ def test_census_counts_and_reviewed_broad_matches():
     #     body and run as part of that body's own execution -- the context
     #     expression must be exactly the zero-argument call on `self` (zero
     #     args, zero keywords); calls inside a nested function/class/lambda
-    #     definition do NOT count as contained, because they execute only
-    #     when the nested definition is invoked, not as part of the body
-    #     (round-11 R13: a helper defined inside the body and called
-    #     afterwards would otherwise pass static membership while running
-    #     outside the transaction).
+    #     definition or a generator expression do NOT count as contained,
+    #     because they execute only when the nested definition is invoked or
+    #     the generator is iterated, not as part of the body itself (round-11
+    #     R13: a helper defined inside the body and called afterwards;
+    #     round-12 R14: a generator built inside the body and iterated
+    #     afterwards -- either would otherwise pass static membership while
+    #     running outside the transaction). Eager comprehensions (list/set/
+    #     dict) and try/except and if branches DO run as part of the enclosing
+    #     statement's execution when the statement executes, so their calls
+    #     count; a decorator on a nested definition is excluded with the whole
+    #     definition (conservative fail-closed).
     quarantine_fn = next(
         (node for node in ast.walk(ast.parse(store_source))
          if isinstance(node, ast.FunctionDef)
@@ -377,17 +383,21 @@ def test_census_counts_and_reviewed_broad_matches():
 
     def _runs_as_part_of(stmt: ast.stmt) -> list[ast.Call]:
         """Execute-family calls that run as part of this statement's own
-        execution. Nested function/class/lambda bodies are pruned: their
-        calls execute only when the nested definition is invoked, not as
-        part of this statement (round-11 R13: a helper defined inside the
+        execution. Two deferral classes are pruned: nested
+        function/class/lambda bodies (their calls execute only when the
+        definition is invoked -- round-11 R13: a helper defined inside the
         With body and called afterwards must not count as transaction-nested
-        even though it is statically contained in the body)."""
+        even though it is statically contained in the body) and generator
+        expressions (their element executes only when the generator is
+        iterated -- round-12 R14: a generator built inside the body and
+        iterated afterwards likewise). Eager comprehensions and try/except
+        and if branches run with the enclosing statement and are NOT pruned."""
         found = []
         stack = [stmt]
         while stack:
             node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                 ast.ClassDef, ast.Lambda)):
+                                 ast.ClassDef, ast.Lambda, ast.GeneratorExp)):
                 continue
             if _is_execute_family(node):
                 found.append(node)
@@ -461,8 +471,9 @@ def test_census_counts_and_reviewed_broad_matches():
         "profile_quarantine_expired_reservation's non-generation state write must "
         "stay inside the serialized transaction (an execute-family call is not "
         "contained in the with self.transaction(): body's own execution -- "
-        "either outside it, or inside a nested definition that runs only when "
-        "the definition is invoked)"
+        "either outside it, inside a nested definition that runs only when "
+        "the definition is invoked, or inside a generator that runs only when "
+        "iterated)"
     )
 
 
