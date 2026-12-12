@@ -342,12 +342,20 @@ def test_census_counts_and_reviewed_broad_matches():
     #   - every such call must be contained in a `with self.transaction():`
     #     body and run as part of that body's own execution -- the context
     #     expression must be exactly the zero-argument call on `self` (zero
-    #     args, zero keywords); calls inside a nested function/class/lambda
-    #     definition do NOT count as contained, because they execute only
-    #     when the nested definition is invoked, not as part of the body
+    #     args, zero keywords); calls inside a nested function or lambda
+    #     definition do NOT count as contained, because those bodies execute
+    #     only when the definition is invoked, not as part of the body
     #     itself (round-11 R13: a helper defined inside the body and called
     #     afterwards would otherwise pass static membership while running
-    #     outside the transaction). A generator expression is likewise
+    #     outside the transaction). A nested class definition is excluded
+    #     with the whole definition by a separate CONSERVATIVE rule, not by
+    #     invocation-deferral (round-14 R16): a class suite runs EAGERLY
+    #     when the class statement is evaluated -- unlike a function/lambda
+    #     body -- while the methods defined inside it are deferred to
+    #     instantiation/call; the walk cannot separate the eager suite
+    #     portion from the deferred method bodies within one ClassDef node,
+    #     so the whole definition fails closed until a human reviews and
+    #     updates this pin. A generator expression is likewise
     #     excluded AS A WHOLE, as a conservative fail-closed rule (round-12
     #     R14): its element expression is deferred to iteration -- a
     #     generator built inside the body and iterated afterwards would
@@ -394,13 +402,17 @@ def test_census_counts_and_reviewed_broad_matches():
 
     def _runs_as_part_of(stmt: ast.stmt) -> list[ast.Call]:
         """Execute-family calls that run as part of this statement's own
-        execution. Two constructs are pruned: nested function/class/lambda
-        bodies (their calls execute only when the definition is invoked --
-        round-11 R13: a helper defined inside the With body and called
-        afterwards must not count as transaction-nested even though it is
-        statically contained in the body) and generator expressions, as a
-        WHOLE, conservatively (round-12 R14): a genexp's element is deferred
-        to iteration -- a generator built inside the body and iterated
+        execution. Pruned constructs: nested function/lambda bodies (their
+        calls execute only when the definition is invoked -- round-11 R13: a
+        helper defined inside the With body and called afterwards must not
+        count as transaction-nested even though it is statically contained
+        in the body); nested class definitions, conservatively (round-14
+        R16) -- a class suite runs eagerly at the class statement, unlike a
+        function/lambda body, while its methods are deferred, so the walk
+        cannot separate the eager suite from the deferred method bodies and
+        excludes the whole ClassDef until reviewed; and generator
+        expressions, as a WHOLE, conservatively (round-12 R14): a genexp's
+        element is deferred to iteration -- a generator built inside the body and iterated
         afterwards must not count as transaction-nested -- but its outermost
         iterable is evaluated eagerly at creation, so the walk cannot tell a
         deferred genexp from an eagerly-consumed one; excluding the whole
@@ -487,12 +499,14 @@ def test_census_counts_and_reviewed_broad_matches():
         "profile_quarantine_expired_reservation's non-generation state write must "
         "stay inside the serialized transaction (an execute-family call is not "
         "contained in the with self.transaction(): body's own execution -- "
-        "either outside it, inside a nested definition that runs only when "
-        "the definition is invoked, or inside a generator expression, which is "
-        "excluded as a whole, conservatively: its element is deferred to "
-        "iteration but its outermost iterable runs eagerly at creation, so the "
-        "static walk cannot tell a deferred genexp from an eagerly-consumed "
-        "one -- see the pin comment above)"
+        "either outside it, inside a nested function/lambda body (runs only "
+        "when invoked), inside a nested class definition (excluded as a "
+        "whole, conservatively: its suite runs eagerly but its methods are "
+        "deferred -- see the pin comment), or inside a generator expression "
+        "(excluded as a whole, conservatively: its element is deferred to "
+        "iteration but its outermost iterable runs eagerly at creation, so "
+        "the static walk cannot tell a deferred genexp from an "
+        "eagerly-consumed one -- see the pin comment above)"
     )
 
 
