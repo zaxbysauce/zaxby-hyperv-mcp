@@ -335,7 +335,8 @@ def acquire(
         def _path_vm(value: str) -> str:
             for marker in (":vm:", ":guest:"):
                 if marker in value:
-                    return value.split(marker, 1)[1].split(":", 1)[0]
+                    target_vm = value.split(marker, 1)[1].split(":", 1)[0]
+                    return target_vm.lower() if marker == ":guest:" else target_vm
             return ""
 
         # Probe BEFORE bumping so a refusal never consumes a token. The
@@ -670,6 +671,8 @@ def begin_call_row(
             for marker in (":vm:", ":guest:"):
                 if marker in vm_key:
                     target_vm = vm_key.split(marker, 1)[1].split(":", 1)[0]
+                    if marker == ":guest:":
+                        target_vm = target_vm.lower()
                     break
             if target_vm:
                 blocked = [
@@ -681,7 +684,8 @@ def begin_call_row(
             def _row_vm(key: str) -> str:
                 for marker in (":vm:", ":guest:"):
                     if marker in key:
-                        return key.split(marker, 1)[1].split(":", 1)[0]
+                        target_vm = key.split(marker, 1)[1].split(":", 1)[0]
+                        return target_vm.lower() if marker == ":guest:" else target_vm
                 return ""
             blocked = [
                 _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
