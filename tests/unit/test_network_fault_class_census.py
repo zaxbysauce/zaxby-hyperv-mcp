@@ -343,17 +343,28 @@ def test_census_counts_and_reviewed_broad_matches():
     #     body and run as part of that body's own execution -- the context
     #     expression must be exactly the zero-argument call on `self` (zero
     #     args, zero keywords); calls inside a nested function/class/lambda
-    #     definition or a generator expression do NOT count as contained,
-    #     because they execute only when the nested definition is invoked or
-    #     the generator is iterated, not as part of the body itself (round-11
-    #     R13: a helper defined inside the body and called afterwards;
-    #     round-12 R14: a generator built inside the body and iterated
-    #     afterwards -- either would otherwise pass static membership while
-    #     running outside the transaction). Eager comprehensions (list/set/
-    #     dict) and try/except and if branches DO run as part of the enclosing
+    #     definition do NOT count as contained, because they execute only
+    #     when the nested definition is invoked, not as part of the body
+    #     itself (round-11 R13: a helper defined inside the body and called
+    #     afterwards would otherwise pass static membership while running
+    #     outside the transaction). A generator expression is likewise
+    #     excluded AS A WHOLE, as a conservative fail-closed rule (round-12
+    #     R14): its element expression is deferred to iteration -- a
+    #     generator built inside the body and iterated afterwards would
+    #     otherwise pass static membership while running outside the
+    #     transaction -- but its OUTERMOST ITERABLE is evaluated eagerly at
+    #     generator creation, so a call there (e.g. `(x for x in
+    #     self._connect().execute(SQL))`) runs even before any iteration;
+    #     the static walk cannot distinguish an eagerly-consumed generator
+    #     from a deferred one, so the whole expression fails closed until a
+    #     human reviews and updates this pin (round-13 R15: the exclusion is
+    #     deliberate conservatism, NOT a claim that every call inside a
+    #     genexp waits for iteration). Eager comprehensions (list/set/dict)
+    #     and try/except and if branches DO run as part of the enclosing
     #     statement's execution when the statement executes, so their calls
-    #     count; a decorator on a nested definition is excluded with the whole
-    #     definition (conservative fail-closed).
+    #     count; a decorator on a nested definition is excluded with the
+    #     whole definition -- also conservative fail-closed, since decorators
+    #     execute at definition time.
     quarantine_fn = next(
         (node for node in ast.walk(ast.parse(store_source))
          if isinstance(node, ast.FunctionDef)
@@ -383,15 +394,20 @@ def test_census_counts_and_reviewed_broad_matches():
 
     def _runs_as_part_of(stmt: ast.stmt) -> list[ast.Call]:
         """Execute-family calls that run as part of this statement's own
-        execution. Two deferral classes are pruned: nested
-        function/class/lambda bodies (their calls execute only when the
-        definition is invoked -- round-11 R13: a helper defined inside the
-        With body and called afterwards must not count as transaction-nested
-        even though it is statically contained in the body) and generator
-        expressions (their element executes only when the generator is
-        iterated -- round-12 R14: a generator built inside the body and
-        iterated afterwards likewise). Eager comprehensions and try/except
-        and if branches run with the enclosing statement and are NOT pruned."""
+        execution. Two constructs are pruned: nested function/class/lambda
+        bodies (their calls execute only when the definition is invoked --
+        round-11 R13: a helper defined inside the With body and called
+        afterwards must not count as transaction-nested even though it is
+        statically contained in the body) and generator expressions, as a
+        WHOLE, conservatively (round-12 R14): a genexp's element is deferred
+        to iteration -- a generator built inside the body and iterated
+        afterwards must not count as transaction-nested -- but its outermost
+        iterable is evaluated eagerly at creation, so the walk cannot tell a
+        deferred genexp from an eagerly-consumed one; excluding the whole
+        expression fails closed until reviewed (round-13 R15: the pruning is
+        deliberate conservatism, not a claim that every call inside a genexp
+        waits for iteration). Eager comprehensions and try/except and if
+        branches run with the enclosing statement and are NOT pruned."""
         found = []
         stack = [stmt]
         while stack:
@@ -472,8 +488,11 @@ def test_census_counts_and_reviewed_broad_matches():
         "stay inside the serialized transaction (an execute-family call is not "
         "contained in the with self.transaction(): body's own execution -- "
         "either outside it, inside a nested definition that runs only when "
-        "the definition is invoked, or inside a generator that runs only when "
-        "iterated)"
+        "the definition is invoked, or inside a generator expression, which is "
+        "excluded as a whole, conservatively: its element is deferred to "
+        "iteration but its outermost iterable runs eagerly at creation, so the "
+        "static walk cannot tell a deferred genexp from an eagerly-consumed "
+        "one -- see the pin comment above)"
     )
 
 
