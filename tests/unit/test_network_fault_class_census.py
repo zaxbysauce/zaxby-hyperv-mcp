@@ -329,11 +329,14 @@ def test_census_counts_and_reviewed_broad_matches():
     # legitimate transition defeats it -- re-claim writes a future reservation,
     # finalize/release reset mutation_expires_at to 0 -- and concurrent duplicate
     # writes are idempotent). Pin the guards through the AST so that text retained
-    # in comments cannot satisfy the pin: every UPDATE against the profile table
-    # must execute inside the real `with self.transaction():` body, and the
-    # executed SQL constant must keep the identity + expiry-window predicates in
-    # conjunctive (AND) form. An unrecognized shape fails closed (the UPDATE
-    # assertion below), never silently skips.
+    # in comments cannot satisfy the pin:
+    #   - every execute-family call in the method must pass a literal SQL constant
+    #     (a non-literal shape fails closed instead of dodging the pin),
+    #   - every UPDATE against the profile table must execute inside a
+    #     `with self.transaction():` body -- the context expression must be
+    #     exactly the zero-argument call on `self`,
+    #   - the UPDATE's WHERE clause must carry all identity + expiry-window
+    #     predicates and join them purely conjunctively (no OR, >= 3 ANDs).
     quarantine_fn = next(
         (node for node in ast.walk(ast.parse(store_source))
          if isinstance(node, ast.FunctionDef)
@@ -344,19 +347,32 @@ def test_census_counts_and_reviewed_broad_matches():
         "profile_quarantine_expired_reservation must exist as a store method"
     )
 
-    def _literal_execute_sql(scope: ast.AST) -> list[ast.Call]:
+    def _execute_family_calls(scope: ast.AST) -> list[ast.Call]:
         found = []
         for node in ast.walk(scope):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "execute"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
+                and node.func.attr in ("execute", "executemany", "executescript")
             ):
                 found.append(node)
         return found
+
+    def _literal_sql(call: ast.Call) -> str | None:
+        if (
+            call.args
+            and isinstance(call.args[0], ast.Constant)
+            and isinstance(call.args[0].value, str)
+        ):
+            return call.args[0].value
+        return None
+
+    for call in _execute_family_calls(quarantine_fn):
+        assert _literal_sql(call) is not None, (
+            "profile_quarantine_expired_reservation must execute only literal SQL "
+            "constants; a non-literal shape (variable/f-string) would bypass the "
+            "transaction and predicate pins, so it fails closed"
+        )
 
     transactional_ids = set()
     for node in ast.walk(quarantine_fn):
@@ -364,18 +380,23 @@ def test_census_counts_and_reviewed_broad_matches():
             continue
         for item in node.items:
             ctx = item.context_expr
-            if (
+            if not (
                 isinstance(ctx, ast.Call)
                 and isinstance(ctx.func, ast.Attribute)
                 and ctx.func.attr == "transaction"
+                and isinstance(ctx.func.value, ast.Name)
+                and ctx.func.value.id == "self"
+                and not ctx.args
+                and not ctx.keywords
             ):
-                for stmt in node.body:
-                    transactional_ids.update(
-                        id(call) for call in _literal_execute_sql(stmt)
-                    )
+                continue
+            for stmt in node.body:
+                transactional_ids.update(
+                    id(call) for call in _execute_family_calls(stmt)
+                )
     updates = [
-        call for call in _literal_execute_sql(quarantine_fn)
-        if "UPDATE network_fault_profiles" in call.args[0].value
+        call for call in _execute_family_calls(quarantine_fn)
+        if "UPDATE network_fault_profiles" in (_literal_sql(call) or "")
     ]
     assert updates, (
         "profile_quarantine_expired_reservation must execute an UPDATE against "
@@ -387,17 +408,33 @@ def test_census_counts_and_reviewed_broad_matches():
         "with self.transaction(): body)"
     )
     for call in updates:
-        sql = call.args[0].value
-        for conjunct in (
-            "WHERE backend_id = ? AND path_key = ?",
-            "AND mutation_expires_at > 0",
-            "AND mutation_expires_at <= ?",
+        sql = _literal_sql(call)
+        where = re.search(r"\bWHERE\b", sql, re.IGNORECASE)
+        assert where is not None, (
+            "profile_quarantine_expired_reservation's UPDATE must carry a WHERE "
+            f"clause; got: {sql!r}"
+        )
+        where_clause = sql[where.end():]
+        assert not re.search(r"\bOR\b", where_clause, re.IGNORECASE), (
+            "profile_quarantine_expired_reservation's WHERE must stay purely "
+            "conjunctive -- a disjunction would let a row match without satisfying "
+            f"every guard predicate; got: {where_clause!r}"
+        )
+        normalized = " ".join(where_clause.lower().split())
+        for predicate in (
+            "backend_id = ?",
+            "path_key = ?",
+            "mutation_expires_at > 0",
+            "mutation_expires_at <= ?",
         ):
-            assert conjunct in sql, (
-                "profile_quarantine_expired_reservation's executed SQL must keep "
-                f"the conjunctive identity + expiry-window predicate {conjunct!r}; "
-                f"got: {sql!r}"
+            assert predicate in normalized, (
+                "profile_quarantine_expired_reservation's WHERE must keep the "
+                f"guard predicate {predicate!r}; got: {where_clause!r}"
             )
+        assert normalized.count(" and ") >= 3, (
+            "profile_quarantine_expired_reservation's WHERE must join the guard "
+            f"predicates conjunctively (>= 3 ANDs); got: {where_clause!r}"
+        )
 
 
 def test_mutators_have_scope_policy_and_owner_gates():
