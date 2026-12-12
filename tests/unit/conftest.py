@@ -64,6 +64,24 @@ def _uia_caches_isolated(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _call_scope_isolated():
+    """Reset the lease module's call-scope ContextVar per test (issue #178,
+    PR #179 review FB-003/ti-002): `begin_call_row` ADOPTS a stale
+    `_call_lease_id` when no lease is presented and SETS a fresh one when the
+    scope is empty, while `end_call_row` deletes only the row — a test that
+    opens a call row without `reset_call_scope()` leaks the id into every
+    later test in the process, where the next `begin_call_row` adopts it as
+    its shared call lease id. h06's frozen call-row leg leaves it set (the
+    sibling h06b resets inline); resetting around every test keeps no test
+    inheriting another's call scope."""
+    from hyperv_mcp import leases
+
+    leases.reset_call_scope()
+    yield
+    leases.reset_call_scope()
+
+
+@pytest.fixture(autouse=True)
 def _state_store_in_tmp(monkeypatch, tmp_path):
     """Point the durable state store at a per-test temp directory (issue #22).
 

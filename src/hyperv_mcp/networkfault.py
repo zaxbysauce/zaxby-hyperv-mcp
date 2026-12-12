@@ -606,11 +606,14 @@ class NetworkFaultService:
             stored_prefix, stored_guest_path = stored_key.split(marker, 1)
             stored_guest = stored_guest_path.split(":", 1)[0]
             if stored_prefix == prefix and stored_guest.lower() == guest_id.lower():
-                matches.append(stored_key)
+                matches.append(row)
         if len(matches) > 1:
+            live_matches = [row for row in matches if str(row["state"]) != STATE_CLEARED]
+            if len(live_matches) == 1:
+                return str(live_matches[0]["path_key"])
             raise NetworkFaultConflict(
                 "guest network-fault profile identity is ambiguous", reason="conflict")
-        return matches[0] if matches else path_key
+        return str(matches[0]["path_key"]) if matches else path_key
 
     def _path_lease(self, path_key: str, owner: str, ttl_s: int, *, lease_key: str = "") -> str:
         try:
@@ -650,13 +653,7 @@ class NetworkFaultService:
             # to "" and stay unfenced by design) and refuse while a lifecycle
             # lease is held on that VM — before any lease attempt or durable
             # write.
-            gate_vm = ""
-            for marker in (":vm:", ":guest:"):
-                if marker in validated.path_key:
-                    gate_vm = validated.path_key.split(marker, 1)[1].split(":", 1)[0]
-                    if marker == ":guest:":
-                        gate_vm = gate_vm.lower()
-                    break
+            gate_vm = leases.path_vm_identity(validated.path_key)
             if gate_vm and self._lifecycle_held(gate_vm, request.owner):
                 raise NetworkFaultConflict(
                     "lifecycle lease blocks network fault work", reason="conflict")
@@ -749,6 +746,12 @@ class NetworkFaultService:
         except (leases.LeaseConflict, statestore.StateStoreError) as exc:
             if isinstance(exc, NetworkFaultError):
                 raise
+            if isinstance(exc, statestore.ExpiredProfileReservation):
+                # The failed apply transaction also rolls back the lease. Persist
+                # only the quarantine now, outside that transaction, so refusal
+                # leaves no live path lease behind.
+                store.profile_quarantine_expired_reservation(
+                    request.backend_id, validated.path_key)
             raise NetworkFaultConflict("network-fault path claim conflicted", reason="conflict") from exc
         finally:
             self._release_lease(lease_id, request.owner)

@@ -616,6 +616,38 @@ def test_expired_reservation_refusal_commits_quarantine(tmp_path: Path) -> None:
     clocked.close()
 
 
+def test_apply_persists_expired_reservation_quarantine_without_live_lease(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _cfg(tmp_path)
+    clock = Clock()
+    store = _store(monkeypatch, cfg, clock)
+    claim = store.profile_claim_path(
+        "fake", "fake:guest:one", owner=OWNER, acknowledge=False,
+        expected_generation=None, purpose="apply", vm_key=VM, ttl_s=30,
+    )
+    store.profile_finalize(
+        claim["profile_id"], claim["claim_id"], claim["generation"], "applied",
+        desired={"template_id": "safe"}, baseline={},
+        effective={"state": "applied"}, expires_at=clock.now + 30, quarantine=False,
+    )
+    with store.transaction():
+        store._connect().execute(
+            "UPDATE network_fault_profiles SET mutation_expires_at=1 WHERE profile_id=?",
+            (claim["profile_id"],),
+        )
+    service = networkfault.NetworkFaultService(cfg, backends={"fake": _Backend()})
+
+    with pytest.raises(networkfault.NetworkFaultConflict) as refused:
+        service.apply(_request())
+
+    assert refused.value.reason == "conflict"
+    row = store.profile_by_path("fake", "fake:guest:one")
+    assert row is not None
+    assert row["quarantine"] == 1 and row["state"] == "unknown"
+    assert row["effective_json"] == '{"state":"unknown"}'
+    assert store.lease_rows_live("fake:guest:one", clock.now, None) == []
+
+
 def test_v6_upgrade_records_a_restorable_pre_migration_backup(tmp_path: Path) -> None:
     db = str(tmp_path / "legacy.db")
     created = statestore.open(db)

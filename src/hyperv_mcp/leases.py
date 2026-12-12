@@ -290,6 +290,26 @@ def _blocking(rows: Iterable[_Row], mine: _Row) -> list[_Row]:
     return [r for r in rows if conflicts(mine, r)]
 
 
+def path_vm_identity(path_key: str) -> str:
+    """Return the VM identity encoded in a VM or guest kind segment.
+
+    Path keys have the shape ``<backend>:<kind>:<owner>[:<resource>]``.
+    Guest identifiers name the same VM as lifecycle paths and retain the
+    existing case-folding behavior; VM identities preserve their case. Other
+    kinds never encode a VM identity, even if their owner contains a marker.
+    """
+    parts = path_key.split(":", 2)
+    if len(parts) != 3:
+        return ""
+    kind, owner_resource = parts[1], parts[2]
+    owner = owner_resource.split(":", 1)[0]
+    if kind == "vm":
+        return owner
+    if kind == "guest":
+        return owner.lower()
+    return ""
+
+
 def acquire(
     cfg: Config,
     vm_key: str,
@@ -327,24 +347,12 @@ def acquire(
             for v in store.lease_candidates_by_vm(vm_key, now, agent)
             if v[_IDX["kind"]] == statestore.LEASE_KIND_EXPLICIT
         ]
-        # Path keys use <backend>:<kind>:<owner_key>:<resource>. VM-scoped
-        # network-fault paths embed their owner VM after ":vm:"; guest-scoped
-        # paths (windivert:guest:<guest-id>) embed the VM the guest_id names
-        # after ":guest:". Listener paths carry no VM identity and resolve to
-        # "" (a documented, unfenced sibling).
-        def _path_vm(value: str) -> str:
-            for marker in (":vm:", ":guest:"):
-                if marker in value:
-                    target_vm = value.split(marker, 1)[1].split(":", 1)[0]
-                    return target_vm.lower() if marker == ":guest:" else target_vm
-            return ""
-
         # Probe BEFORE bumping so a refusal never consumes a token. The
         # path-keyed scope cannot share vm_key with the lifecycle row, so the
         # reverse lookup is explicitly scoped to the embedded VM.
         for scope in wanted:
             if scope == "network_fault":
-                target_vm = _path_vm(vm_key)
+                target_vm = path_vm_identity(vm_key)
                 if target_vm:
                     lifecycle_rows = [
                         _row(v) for v in store.lease_candidates_by_vm(target_vm, now, agent)
@@ -355,7 +363,7 @@ def acquire(
             if scope == LIFECYCLE:
                 fault_rows = [
                     _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
-                    if _path_vm(str(v[_IDX["vm_key"]])) == vm_key
+                    if path_vm_identity(str(v[_IDX["vm_key"]])) == vm_key
                 ]
                 if fault_rows:
                     raise _conflict_from(fault_rows, now)
@@ -667,13 +675,7 @@ def begin_call_row(
         ]
         _raise_call_conflict(_blocking(live, mine), vm_key, now)
         if scope == "network_fault":
-            target_vm = ""
-            for marker in (":vm:", ":guest:"):
-                if marker in vm_key:
-                    target_vm = vm_key.split(marker, 1)[1].split(":", 1)[0]
-                    if marker == ":guest:":
-                        target_vm = target_vm.lower()
-                    break
+            target_vm = path_vm_identity(vm_key)
             if target_vm:
                 blocked = [
                     _row(v) for v in store.lease_candidates_by_vm(target_vm, now, agent)
@@ -681,15 +683,9 @@ def begin_call_row(
                 ]
                 _raise_call_conflict(blocked, target_vm, now)
         elif scope == LIFECYCLE:
-            def _row_vm(key: str) -> str:
-                for marker in (":vm:", ":guest:"):
-                    if marker in key:
-                        target_vm = key.split(marker, 1)[1].split(":", 1)[0]
-                        return target_vm.lower() if marker == ":guest:" else target_vm
-                return ""
             blocked = [
                 _row(v) for v in store.lease_candidates_by_scope("network_fault", now, agent)
-                if _row_vm(str(v[_IDX["vm_key"]])) == vm_key
+                if path_vm_identity(str(v[_IDX["vm_key"]])) == vm_key
             ]
             _raise_call_conflict(blocked, vm_key, now)
         token = store.fence_bump(vm_key, scope)
