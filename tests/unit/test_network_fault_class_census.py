@@ -331,12 +331,17 @@ def test_census_counts_and_reviewed_broad_matches():
     # writes are idempotent). Pin the guards through the AST so that text retained
     # in comments cannot satisfy the pin:
     #   - every execute-family call in the method must pass a literal SQL constant
-    #     (a non-literal shape fails closed instead of dodging the pin),
-    #   - every UPDATE against the profile table must execute inside a
+    #     and exactly one statement (a non-literal or stacked shape fails closed
+    #     instead of dodging the pin),
+    #   - every execute-family call whose literal SQL updates the profile table
+    #     (matched case/whitespace/quote-insensitively) must execute inside a
     #     `with self.transaction():` body -- the context expression must be
     #     exactly the zero-argument call on `self`,
-    #   - the UPDATE's WHERE clause must carry all identity + expiry-window
-    #     predicates and join them purely conjunctively (no OR, >= 3 ANDs).
+    #   - the UPDATE's WHERE clause must be exactly the reviewed canonical
+    #     conjunction (case/whitespace-insensitive): backend_id = ? AND
+    #     path_key = ? AND mutation_expires_at > 0 AND mutation_expires_at <= ?
+    #     -- any disjunction, negation, added or removed predicate changes the
+    #     statement's matching semantics and requires a reviewed pin update.
     quarantine_fn = next(
         (node for node in ast.walk(ast.parse(store_source))
          if isinstance(node, ast.FunctionDef)
@@ -368,10 +373,16 @@ def test_census_counts_and_reviewed_broad_matches():
         return None
 
     for call in _execute_family_calls(quarantine_fn):
-        assert _literal_sql(call) is not None, (
+        literal = _literal_sql(call)
+        assert literal is not None, (
             "profile_quarantine_expired_reservation must execute only literal SQL "
             "constants; a non-literal shape (variable/f-string) would bypass the "
             "transaction and predicate pins, so it fails closed"
+        )
+        assert ";" not in literal, (
+            "profile_quarantine_expired_reservation must execute exactly one "
+            "statement per call; a stacked second statement would ride past the "
+            "WHERE pin (which reads only the first WHERE), so it fails closed"
         )
 
     transactional_ids = set()
@@ -394,9 +405,16 @@ def test_census_counts_and_reviewed_broad_matches():
                 transactional_ids.update(
                     id(call) for call in _execute_family_calls(stmt)
                 )
+    # Case/whitespace/quote-insensitive so an equivalent spelling (lowercase
+    # `update`, extra whitespace, a quoted identifier) cannot dodge selection;
+    # any statement that IS selected must be transaction-nested and canonical.
+    _update_pattern = re.compile(
+        r"\bupdate\s+[\"'\[]?network_fault_profiles[\"'\]]?\b",
+        re.IGNORECASE,
+    )
     updates = [
         call for call in _execute_family_calls(quarantine_fn)
-        if "UPDATE network_fault_profiles" in (_literal_sql(call) or "")
+        if _update_pattern.search(_literal_sql(call) or "")
     ]
     assert updates, (
         "profile_quarantine_expired_reservation must execute an UPDATE against "
@@ -407,6 +425,15 @@ def test_census_counts_and_reviewed_broad_matches():
         "stay inside the serialized transaction (an UPDATE executes outside the "
         "with self.transaction(): body)"
     )
+    # The reviewed canonical conjunction, whitespace-normalized and lowercased.
+    # Exact equality (not substring containment) is the guarantee: a disjunction,
+    # a negation such as `WHERE NOT (A AND B AND C AND D)`, an added or removed
+    # predicate, or a stacked statement all change which rows the write matches
+    # and therefore fail closed until a human reviews and updates this pin.
+    canonical_where = (
+        "backend_id = ? and path_key = ? and mutation_expires_at > 0 "
+        "and mutation_expires_at <= ?"
+    )
     for call in updates:
         sql = _literal_sql(call)
         where = re.search(r"\bWHERE\b", sql, re.IGNORECASE)
@@ -414,26 +441,13 @@ def test_census_counts_and_reviewed_broad_matches():
             "profile_quarantine_expired_reservation's UPDATE must carry a WHERE "
             f"clause; got: {sql!r}"
         )
-        where_clause = sql[where.end():]
-        assert not re.search(r"\bOR\b", where_clause, re.IGNORECASE), (
-            "profile_quarantine_expired_reservation's WHERE must stay purely "
-            "conjunctive -- a disjunction would let a row match without satisfying "
-            f"every guard predicate; got: {where_clause!r}"
-        )
-        normalized = " ".join(where_clause.lower().split())
-        for predicate in (
-            "backend_id = ?",
-            "path_key = ?",
-            "mutation_expires_at > 0",
-            "mutation_expires_at <= ?",
-        ):
-            assert predicate in normalized, (
-                "profile_quarantine_expired_reservation's WHERE must keep the "
-                f"guard predicate {predicate!r}; got: {where_clause!r}"
-            )
-        assert normalized.count(" and ") >= 3, (
-            "profile_quarantine_expired_reservation's WHERE must join the guard "
-            f"predicates conjunctively (>= 3 ANDs); got: {where_clause!r}"
+        normalized = " ".join(sql[where.end():].lower().split())
+        assert normalized == canonical_where, (
+            "profile_quarantine_expired_reservation's WHERE must be exactly the "
+            "reviewed canonical conjunction "
+            f"{canonical_where!r} -- any disjunction, negation, added or removed "
+            f"predicate changes the matching semantics and requires a reviewed "
+            f"pin update; got: {normalized!r}"
         )
 
 
