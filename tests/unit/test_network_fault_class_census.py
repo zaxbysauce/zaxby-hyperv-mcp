@@ -351,9 +351,21 @@ def test_census_counts_and_reviewed_broad_matches():
     #     a qualifying `with self.transaction():` nested inside any pruned
     #     construct (a nested class body, a method of one, a nested helper
     #     def) is found by the whole-method walk and supplies membership to
-    #     its own body's calls, and any such call, when it executes,
-    #     executes inside that transaction -- so the runtime guarantee (a
-    #     state write runs only inside a serialized transaction) holds.
+    #     its own body's calls. WHAT THIS PIN ENFORCES IS LEXICAL: every
+    #     execute-family call in the method is a literal equal to the
+    #     canonical statement and is collected through a qualifying
+    #     with self.transaction(): body (or the nesting assert fires). It
+    #     does NOT enforce a runtime transaction property: the execute
+    #     family includes executescript, which implicitly COMMITs a pending
+    #     transaction (documented at src/hyperv_mcp/statestore.py:109-111),
+    #     so a future edit adding executescript BEFORE another write in a
+    #     qualifying body would pass all three pins while splitting the
+    #     writes into two transaction units (round-16 R18). The pinned
+    #     production method contains exactly one execute-family call (a
+    #     single execute with the canonical literal), so the limitation
+    #     does not apply to it; a future edit adding a second write to
+    #     this body must be reviewed against this note -- the ratchet does
+    #     not catch an executescript-then-write split on its own.
     #     Within one traversed body: calls inside a nested function or
     #     lambda definition do NOT count as part of that body's own
     #     execution, because those bodies execute only when the definition
@@ -518,9 +530,13 @@ def test_census_counts_and_reviewed_broad_matches():
                 )
     assert all(id(call) in transactional_ids for call in calls), (
         "profile_quarantine_expired_reservation's non-generation state write must "
-        "stay inside the serialized transaction (an execute-family call is not "
-        "collected through any qualifying with self.transaction(): body's own "
-        "execution -- either outside every such body, inside a nested "
+        "be lexically contained in the serialized transaction (every "
+        "execute-family call must be collected through a qualifying with "
+        "self.transaction(): body's own execution -- the pin enforces this "
+        "static property; its runtime limits, including executescript's "
+        "implicit COMMIT (src/hyperv_mcp/statestore.py:109-111), are "
+        "documented at the pin comment). This call is not collected through "
+        "any qualifying body -- either outside every such body, inside a nested "
         "function/lambda body (runs only when invoked), inside a nested class "
         "definition (excluded from the traversed body, conservatively: its "
         "suite runs eagerly but its methods are deferred -- see the pin "
