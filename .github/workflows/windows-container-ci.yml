@@ -1,0 +1,77 @@
+name: windows-container-ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.10'
+            image: 'python:3.10-windowsservercore-ltsc2022@sha256:1eebfc4da2b46f0d8d25d3cb73127ddd334ec7dd5245e983bd86e0c42b8ab1f3'
+          - python: '3.11'
+            image: 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
+          - python: '3.12'
+            image: 'python:3.12-windowsservercore-ltsc2022@sha256:035418c04b5e8fcb13c6b23f6c801a52c510c43e8bf27e2379d26ad8c40c87a7'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove a cold local Windows container store
+        shell: powershell
+        run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
+      - name: Build the test image
+        shell: powershell
+        run: |
+          docker build --isolation process --no-cache --build-arg PYTHON_IMAGE='${{ matrix.image }}' -t hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} -f scripts/ci/windows-container/Dockerfile .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Runtime identity
+        shell: powershell
+        run: |
+          docker run --rm --isolation process hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} python --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Ruff
+        shell: powershell
+        run: |
+          docker run --rm --isolation process hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} ruff check src tests scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Mypy
+        shell: powershell
+        run: |
+          docker run --rm --isolation process hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} mypy src/hyperv_mcp scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Full unit suite
+        shell: powershell
+        env:
+          HYPERV_MCP_10038_DIAG_DIR: C:/Windows/Temp/socket-10038-diagnosis
+        run: |
+          docker run --rm --isolation process -e HYPERV_MCP_10038_DIAG_DIR hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/unit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  floor:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove a cold local Windows container store
+        shell: powershell
+        run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
+      - name: Build the dependency-floor image
+        shell: powershell
+        run: |
+          docker build --isolation process --no-cache --build-arg PYTHON_IMAGE='python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f' --build-arg PILLOW_VERSION='10.4.0' -t hyperv-mcp-floor:${{ github.run_id }} -f scripts/ci/windows-container/Dockerfile .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Confirm the dependency floor
+        shell: powershell
+        run: |
+          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} python -c "import PIL,sys; print('Pillow',PIL.__version__); sys.exit(0 if PIL.__version__.startswith('10.') else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Version-sensitive floor tests
+        shell: powershell
+        run: |
+          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} python -m pytest tests/unit/test_e01_frame_lazy.py tests/unit/test_e01_capture_diff.py tests/unit/test_d01_ps_encode.py tests/unit/test_d01_screenshot_decode.py -p no:cacheprovider
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
