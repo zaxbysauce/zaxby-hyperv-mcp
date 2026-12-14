@@ -21,12 +21,13 @@ ARG PILLOW_VERSION=""
 ENV PYTHONDONTWRITEBYTECODE=1
 RUN $containerPath = 'C:\venv\Scripts;C:\Tools\MinGit\cmd;C:\Tools\MinGit\bin;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-RUN C:\venv\Scripts\python.exe -m pip install --upgrade pip; \
+RUN C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     C:\venv\Scripts\python.exe -m pip install -e '.[dev]'; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    if ($env:PILLOW_VERSION) { C:\venv\Scripts\python.exe -m pip install \"pillow==$env:PILLOW_VERSION\" }; \
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($env:PILLOW_VERSION) { C:\venv\Scripts\python.exe -m pip install "pillow==$env:PILLOW_VERSION" }; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    icacls C:\venv /grant '*S-1-5-93-2-2:(OI)(CI)RX' /T /C | Out-Null
 
 USER ContainerUser
 CMD ["python", "-c", "import shutil, sys; assert shutil.which('git'); assert shutil.which('hyperv-mcp-http'), 'controller entry point missing'; print(sys.version)"]
