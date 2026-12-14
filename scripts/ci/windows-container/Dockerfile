@@ -12,7 +12,7 @@ RUN Invoke-WebRequest -Uri $env:MINGIT_URL -OutFile C:\Windows\Temp\mingit.zip; 
 
 WORKDIR C:/src
 COPY . .
-RUN icacls C:\src /grant 'ContainerUser:(OI)(CI)M' | Out-Null; \
+RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' | Out-Null; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     python -m venv C:\venv; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -28,6 +28,4 @@ RUN C:\venv\Scripts\python.exe -m pip install --upgrade pip; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 USER ContainerUser
-RUN git --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    python --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    python -c "import shutil; assert shutil.which('hyperv-mcp-http'), 'controller entry point missing'"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+CMD ["python", "-c", "import shutil, sys; assert shutil.which('git'); assert shutil.which('hyperv-mcp-http'), 'controller entry point missing'; print(sys.version)"]
