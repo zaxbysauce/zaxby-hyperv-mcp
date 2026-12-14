@@ -20,9 +20,9 @@ jobs:
           FROM ${PYTHON_IMAGE}
           SHELL ["powershell", "-NoLogo", "-NoProfile", "-Command", "$ErrorActionPreference='Stop';"]
           RUN python -m pip install pillow==10.4.0; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          RUN python -c "import os,sys,site,PIL; print('ADMIN_EXE',sys.executable); print('ADMIN_PREFIX',sys.prefix); print('ADMIN_PIL',PIL.__file__,PIL.__version__); print('ADMIN_SITE',site.getsitepackages()); print('ADMIN_PATH',sys.path)"
+          RUN ["python", "-c", "import os,sys,site,PIL; print('ADMIN_EXE',sys.executable); print('ADMIN_PREFIX',sys.prefix); print('ADMIN_PIL',PIL.__file__,PIL.__version__); print('ADMIN_SITE',site.getsitepackages()); print('ADMIN_PATH',sys.path)"]
           USER ContainerUser
-          RUN python -c "import os,sys,site; print('USER_EXE',sys.executable); print('USER_PREFIX',sys.prefix); print('USER_SITE',site.getsitepackages()); print('USER_PATH',sys.path); import PIL; print('USER_PIL',PIL.__file__,PIL.__version__)"
+          RUN ["python", "-c", "import os,sys,site; print('USER_EXE',sys.executable); print('USER_PREFIX',sys.prefix); print('USER_SITE',site.getsitepackages()); print('USER_PATH',sys.path); import PIL; print('USER_PIL',PIL.__file__,PIL.__version__)"]
           '@ | Set-Content -LiteralPath probe-image/Dockerfile -Encoding ascii
           docker build --isolation process --no-cache --build-arg PYTHON_IMAGE='python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f' -t python-pillow-user-probe:${{ github.run_id }} probe-image
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
