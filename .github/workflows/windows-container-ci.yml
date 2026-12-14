@@ -68,10 +68,10 @@ jobs:
       - name: Confirm the dependency floor
         shell: powershell
         run: |
-          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} python -c "import PIL,sys; print('Pillow',PIL.__version__); sys.exit(0 if PIL.__version__.startswith('10.') else 1)"
+          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} C:\venv\Scripts\python.exe -c "import PIL; print('Pillow', PIL.__version__); assert PIL.__version__ == '10.4.0'"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Version-sensitive floor tests
         shell: powershell
         run: |
-          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} python -m pytest tests/unit/test_e01_frame_lazy.py tests/unit/test_e01_capture_diff.py tests/unit/test_d01_ps_encode.py tests/unit/test_d01_screenshot_decode.py -p no:cacheprovider
+          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} C:\venv\Scripts\python.exe -m pytest tests/unit/test_e01_frame_lazy.py tests/unit/test_e01_capture_diff.py tests/unit/test_d01_ps_encode.py tests/unit/test_d01_screenshot_decode.py -p no:cacheprovider
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
