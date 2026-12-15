@@ -80,6 +80,8 @@ jobs:
       - name: Confirm the dependency floor
         shell: powershell
         run: |
+          docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} C:\venv\Scripts\python.exe C:\probe.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           docker run --rm --isolation process hyperv-mcp-floor:${{ github.run_id }} C:\venv\Scripts\python.exe -c "import PIL; print('Pillow', PIL.__version__); assert PIL.__version__ == '10.4.0'"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Version-sensitive floor tests
