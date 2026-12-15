@@ -57,6 +57,10 @@ jobs:
           if (Test-Path $log) { Get-Content $log }
           if (Test-Path "$log.err") { Get-Content "$log.err" }
           docker cp hyperv-tests-${{ matrix.python }}:C:\src\hyperv-junit.xml $junit
+          if ($code -ne 0) {
+            $tmpdir = Join-Path $env:RUNNER_TEMP "hyperv-pytest-tmp-${{ matrix.python }}"
+            docker cp "hyperv-tests-${{ matrix.python }}:C:\Users\ContainerUser\AppData\Local\Temp\pytest-of-ContainerUser" $tmpdir
+          }
           docker rm hyperv-tests-${{ matrix.python }} | Out-Null
           if ($code -ne 0) { exit $code }
           if (-not (Test-Path $junit)) { throw 'junit receipt missing' }
