@@ -61,7 +61,8 @@ jobs:
           if ($code -ne 0) { exit $code }
           if (-not (Test-Path $junit)) { throw 'junit receipt missing' }
           [xml]$j = Get-Content $junit
-          $tot = [int]$j.testsuites.tests
+          $tot = [int]($j.DocumentElement.GetAttribute('tests'))
+          if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "pytest_total=$tot floor=2660"
           if ($tot -lt 2660) { throw "test count floor violated: $tot < 2660" }
   floor:
