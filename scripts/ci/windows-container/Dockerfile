@@ -28,7 +28,7 @@ RUN C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip; \
     if ($env:PILLOW_VERSION) { C:\venv\Scripts\python.exe -m pip install "pillow==$env:PILLOW_VERSION" }; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     icacls C:\venv /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; \
-    C:\venv\Scripts\python.exe -c 'import sys,sysconfig,os; print("exe",sys.executable); print("prefix",sys.prefix); print("base",sys.base_prefix); print("config",open(os.path.join(sys.prefix,"pyvenv.cfg")).read().strip()); print("platlib",sysconfig.get_paths()["platlib"])'; \
+    C:\venv\Scripts\python.exe -c "import sys,sysconfig,os; print(sys.executable); print(sys.prefix); print(sys.base_prefix); print(sysconfig.get_paths()['platlib'])"; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     C:\venv\Scripts\python.exe -m pip show Pillow; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
