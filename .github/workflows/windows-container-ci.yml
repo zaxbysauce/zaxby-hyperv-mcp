@@ -69,6 +69,14 @@ jobs:
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "pytest_total=$tot floor=2660"
           if ($tot -lt 2660) { throw "test count floor violated: $tot < 2660" }
+      - name: Upload pytest temp tree on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hyperv-pytest-tmp-${{ matrix.python }}
+          path: ${{ runner.temp }}/hyperv-pytest-tmp-${{ matrix.python }}
+          if-no-files-found: ignore
+          retention-days: 7
   floor:
     runs-on: windows-2022
     timeout-minutes: 30
