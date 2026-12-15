@@ -50,8 +50,18 @@ jobs:
         env:
           HYPERV_MCP_10038_DIAG_DIR: C:/Windows/Temp/socket-10038-diagnosis
         run: |
-          docker run --rm --isolation process -e HYPERV_MCP_10038_DIAG_DIR hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} python -m pytest tests/unit
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $log = Join-Path $env:RUNNER_TEMP 'hyperv-suite.log'
+          $junit = Join-Path $env:RUNNER_TEMP 'hyperv-junit.xml'
+          docker run --name hyperv-tests-${{ matrix.python }} --isolation process -e HYPERV_MCP_10038_DIAG_DIR hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} C:\venv\Scripts\python.exe -m pytest tests/unit --junitxml=C:\hyperv-junit.xml -p no:cacheprovider 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          docker cp hyperv-tests-${{ matrix.python }}:C:\hyperv-junit.xml $junit
+          docker rm hyperv-tests-${{ matrix.python }} | Out-Null
+          if ($code -ne 0) { exit $code }
+          if (-not (Test-Path $junit)) { throw 'junit receipt missing' }
+          [xml]$j = Get-Content $junit
+          $tot = [int]$j.testsuites.tests
+          Write-Host "pytest_total=$tot floor=2660"
+          if ($tot -lt 2660) { throw "test count floor violated: $tot < 2660" }
   floor:
     runs-on: windows-2022
     timeout-minutes: 30
