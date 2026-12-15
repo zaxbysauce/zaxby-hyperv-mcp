@@ -10,8 +10,8 @@ import json
 import os
 import socket
 
-from hyperv_mcp.config import Config
 from hyperv_mcp import stdio_proxy
+from hyperv_mcp.config import Config
 
 PORT = 49777
 CFG = r"C:\Windows\Temp\b03probe-cfg.json"
@@ -33,6 +33,6 @@ try:
         print("port listening: True")
 except OSError as e:
     print("port listening: False", e)
-for pat in ("C:\\**\\http-controller-%d.log" % PORT, "hyperv-mcp/http-controller-%d.log" % PORT):
+for pat in (f"C:\\**\\http-controller-{PORT}.log", f"hyperv-mcp/http-controller-{PORT}.log"):
     for lg in glob.glob(pat, recursive=True):
         print("LOG", lg, repr(open(lg, encoding="utf-8", errors="replace").read()[:1500]))
