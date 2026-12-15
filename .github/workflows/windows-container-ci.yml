@@ -50,7 +50,7 @@ jobs:
         run: |
           $probe = "import os, time`nos.environ['HYPERV_MCP_HTTP_TOKEN'] = 'probe-token'`nfrom hyperv_mcp import stdio_proxy as sp`nport = 49777`nfn = None`nfor name in ('_autostart_controller_when_absent','autostart_controller','_maybe_autostart_controller','_ensure_controller_listening'):`n    fn = getattr(sp, name, None)`n    if fn: break`nprint('entry point:', fn)`nif not fn:`n    print('PROBE-ABORT candidates:', [n for n in dir(sp) if 'autostart' in n.lower() or 'start' in n.lower()])`nelse:`n    try:`n        fn('127.0.0.1', port)`n        print('PROBE: autostart returned OK')`n    except Exception as exc:`n        print('PROBE: refused:', type(exc).__name__, str(exc)[:700])`nprint('port listening:', sp.port_listening('127.0.0.1', port))"
           Set-Content -Path $env:RUNNER_TEMP\b03probe.py -Value $probe -Encoding UTF8
-          docker run --rm --isolation process -e HYPERV_MCP_HTTP_TOKEN=probe-token -v "${env:RUNNER_TEMP}\b03probe.py:C:\b03probe.py" hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} C:\venv\Scripts\python.exe C:\b03probe.py 2>&1 | ForEach-Object { "$_" }
+          docker run --rm --isolation process -e HYPERV_MCP_HTTP_TOKEN=probe-token -v "${env:RUNNER_TEMP}:C:\probe-mount" hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }} C:\venv\Scripts\python.exe C:\probe-mount\b03probe.py 2>&1 | ForEach-Object { "$_" }
           Write-Host "probe exit: $LASTEXITCODE (non-fatal)"
       - name: Full unit suite
         shell: powershell
