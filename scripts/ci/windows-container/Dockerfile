@@ -28,20 +28,9 @@ RUN C:\\venv\\Scripts\\python.exe -m pip install --no-cache-dir --upgrade pip; \
     if ($env:PILLOW_VERSION) { C:\\venv\\Scripts\\python.exe -m pip install "pillow==$env:PILLOW_VERSION" }; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     icacls C:\\venv /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; \
-    Set-Content -LiteralPath C:\\probe.py -Encoding ascii -Value @( \
-'import sys, sysconfig, os, subprocess', \
-'print("exe", sys.executable)', \
-'print("prefix", sys.prefix)', \
-'print("base", sys.base_prefix)', \
-'cfg = os.path.join(sys.prefix, "pyvenv.cfg")', \
-'print("pyvenv", open(cfg).read().strip().replace("\n", " | ") if os.path.exists(cfg) else "ABSENT")', \
-'print("platlib", sysconfig.get_paths()["platlib"])', \
-'print("base", sysconfig.get_paths()["stdlib"])', \
-'r = subprocess.run([sys.executable, "-m", "pip", "show", "Pillow"], capture_output=True, text=True)', \
-'print("pip-show-rc", r.returncode)', \
-'print(r.stdout.strip()[:400])' \
-); \
+    $b = 'aW1wb3J0IHN5cywgc3lzY29uZmlnLCBvcywgc3VicHJvY2VzcwpwcmludCgnZXhlJywgc3lzLmV4ZWN1dGFibGUpCnByaW50KCdwcmVmaXgnLCBzeXMucHJlZml4KQpwcmludCgnYmFzZScsIHN5cy5iYXNlX3ByZWZpeCkKY2ZnID0gb3MucGF0aC5qb2luKHN5cy5wcmVmaXgsICdweXZlbnYuY2ZnJykKcHJpbnQoJ3B5dmVudicsIG9wZW4oY2ZnKS5yZWFkKCkuc3RyaXAoKS5yZXBsYWNlKCdcbicsICcgfCAnKSBpZiBvcy5wYXRoLmV4aXN0cyhjZmcpIGVsc2UgJ0FCU0VOVCcpCnByaW50KCdwbGF0bGliJywgc3lzY29uZmlnLmdldF9wYXRocygpWydwbGF0bGliJ10pCnIgPSBzdWJwcm9jZXNzLnJ1bihbc3lzLmV4ZWN1dGFibGUsICctbScsICdwaXAnLCAnc2hvdycsICdQaWxsb3cnXSwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGV4dD1UcnVlKQpwcmludCgncGlwLXNob3ctcmMnLCByLnJldHVybmNvZGUpCnByaW50KHIuc3Rkb3V0LnN0cmlwKClbOjQwMF0pCg=='; [IO.File]::WriteAllText('C:\\probe.py', [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($b))); \
     C:\\venv\\Scripts\\python.exe C:\\probe.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 
 USER ContainerUser
 CMD ["C:\\venv\\Scripts\\python.exe", "C:\\probe.py"]
