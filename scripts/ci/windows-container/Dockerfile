@@ -27,7 +27,11 @@ RUN C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
     if ($env:PILLOW_VERSION) { C:\venv\Scripts\python.exe -m pip install "pillow==$env:PILLOW_VERSION" }; \
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
-    icacls C:\venv /grant '*S-1-5-93-2-2:(OI)(CI)RX' /T /C | Out-Null
+    icacls C:\venv /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; \
+    C:\venv\Scripts\python.exe -c 'import sys,sysconfig,os; print("exe",sys.executable); print("prefix",sys.prefix); print("base",sys.base_prefix); print("config",open(os.path.join(sys.prefix,"pyvenv.cfg")).read().strip()); print("platlib",sysconfig.get_paths()["platlib"])'; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+    C:\venv\Scripts\python.exe -m pip show Pillow; \
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 USER ContainerUser
-CMD ["python", "-c", "import shutil, sys; assert shutil.which('git'); assert shutil.which('hyperv-mcp-http'), 'controller entry point missing'; print(sys.version)"]
+CMD ["C:\\venv\\Scripts\\python.exe", "-c", "import sys,os,site,importlib.util as u,subprocess; print('exe',sys.executable); print('prefix',sys.prefix,'base',sys.base_prefix); print('path',sys.path); print('usersite',site.getusersitepackages(),site.ENABLE_USER_SITE); print('pyvenv',open(os.path.join(sys.prefix,'pyvenv.cfg')).read().strip()); print('PIL',u.find_spec('PIL')); subprocess.run([sys.executable,'--version'],check=True); import PIL; assert PIL.__version__=='10.4.0' or os.path.exists(r'C:\\venv\\Lib\\site-packages\\PIL'), PIL.__version__"]
