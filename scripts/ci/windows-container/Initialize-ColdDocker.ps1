@@ -38,8 +38,20 @@ if ($buildCacheRows.Count -ne 1 -or $buildCacheRows[0] -notmatch '^Build Cache\s
 Write-Host 'cold_before_pull: containers=0 images=0 build_cache=0'
 $savedErrorActionPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-$output = @(docker --context default pull $BaseImage 2>&1)
-$pullExit = $LASTEXITCODE
+# Docker Hub rate-limits anonymous manifest requests intermittently and
+# dockerd surfaces it as 401 "unauthorized: incorrect username or password".
+# Guarantee anonymous auth state, then retry the pull with backoff. The
+# freshness assertions below are unchanged.
+docker logout 2>$null | Out-Null
+$output = @()
+$pullExit = 1
+for ($try = 1; $try -le 4; $try++) {
+    $output = @(docker --context default pull $BaseImage 2>&1)
+    $pullExit = $LASTEXITCODE
+    if ($pullExit -eq 0) { break }
+    Write-Host "Pinned base pull attempt $try failed (exit $pullExit); backing off before retry"
+    Start-Sleep -Seconds (30 * $try)
+}
 $ErrorActionPreference = $savedErrorActionPreference
 $output | ForEach-Object { Write-Host $_ }
 if ($pullExit -ne 0) { throw 'Pinned base pull did not complete' }
