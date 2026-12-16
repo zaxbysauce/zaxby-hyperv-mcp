@@ -67,4 +67,5 @@ it adds no self-referential hash surface to the inventory document.
 - 102-103-104-105-network-fault-capability | retired | 307102864f5c1ccb949a55c01e165056f87a612c | 2026-12-12 trace store deleted on host; row restored as retired instead of dropped (PR #179 review F-001)
 - 169-fail-open-generation-writes-and-uia-positive-control | active | 307102864f5c1ccb949a55c01e165056f87a612c | -
 - 156-178-followup-ledger-guest-fencing | active | 11980f76bde789b7470decfe267085ccb041ad43 | -
+- 156-wave | active | dd6680d44feb6a79eb4ca7f96a876e3793192da3 | -
 <!-- ledger-rows-end -->
