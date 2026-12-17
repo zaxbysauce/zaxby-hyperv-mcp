@@ -2423,6 +2423,18 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
     # transport itself, so replacing the class would break the call.
     monkeypatch.setattr(httpx2.HTTPTransport, "__init__", _init)
 
+    # The handshake's own timeout must sit WELL ABOVE the caller's budget,
+    # or the two 1.0 s clocks race and the handshake can expire first under
+    # load, turning the timeout branch into a fast-fail branch. Forcing a
+    # 5 s client timeout makes the budget the governing clock deterministically.
+    real_client = httpx2.Client
+
+    def _client_wide_timeout(*args, **kwargs):
+        kwargs["timeout"] = httpx2.Timeout(5.0)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "Client", _client_wide_timeout)
+
     before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
@@ -2458,9 +2470,16 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
         assert alive is False, (
             "the abandoned grounding worker was still alive: the release "
             "did not reach the socket the TLS handshake created")
+        # The peer must observe the close WITHIN the window the release owns:
+        # the handshake's own timeout is 5 s, so a close seen before that is
+        # the release's, not the handshake expiring on its own.
+        close_deadline = time.monotonic() + 2.0
+        while not close_seen and time.monotonic() < close_deadline:
+            time.sleep(0.05)
         assert close_seen, (
-            "the peer side never observed the client socket close: the "
-            "release did not reach the socket the handshake created")
+            "the peer side never observed the client socket close within the "
+            "release window: the release did not reach the socket the "
+            "handshake created")
     finally:
         stop.set()
         for sock in (server, relay):
