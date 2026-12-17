@@ -260,29 +260,27 @@ def _committed_ledger_slugs() -> tuple[set[str] | None, str | None]:
                 ["git", "-C", str(REPO)] + args, capture_output=True,
                 text=True, encoding="utf-8", errors="replace", timeout=30)
 
-        # Shallow-clone completeness verification (post-publication review
-        # R1: a shallow repository returns successful TRUNCATED history, so
-        # the union can silently miss pre-boundary ledger versions). When
-        # the repository is shallow, EVERY shallow-boundary commit must be
-        # verified against the visible walk: a boundary that is a
-        # DESCENDANT of any visible ledger commit truncates that commit's
-        # ancestry and FAILS CLOSED; disconnected or older boundaries leave
-        # the ledger's line intact and the witness is verified complete.
+        # Shallow-repository rule (review R1-published, rounds 1-2 of the
+        # post-publication review; owner decision: strict fail-closed +
+        # full re-clone): a shallow repository returns successful TRUNCATED
+        # history, and no local ancestry classification can prove that
+        # hidden history lacked ledger versions (a ledger deleted before a
+        # shallow boundary and recreated after it is invisible to any
+        # boundary-vs-visible-commit test). A shallow clone therefore FAILS
+        # CLOSED with the repair instruction; only a full-history clone (or
+        # a non-git tree — the C12 sandbox contract, which has nothing to
+        # launder) may run the committed-row comparison.
         shallow_probe = _git(["rev-parse", "--is-shallow-repository"])
         if shallow_probe.returncode != 0:
             return None, ("git rev-parse --is-shallow-repository failed: "
                           + (shallow_probe.stderr or "").strip()[:200])
-        common_dir = _git(["rev-parse", "--path-format=absolute",
-                           "--git-common-dir"])
-        boundaries: list[str] = []
-        if (shallow_probe.stdout.strip() == "true"
-                and common_dir.returncode == 0):
-            shallow_file = Path(common_dir.stdout.strip()) / "shallow"
-            if shallow_file.exists():
-                boundaries = [line.strip() for line in
-                              shallow_file.read_text(encoding="utf-8",
-                                                     errors="replace").splitlines()
-                              if line.strip()]
+        if shallow_probe.stdout.strip() == "true":
+            return None, ("the repository history is SHALLOW (a partial "
+                          "clone) — the committed-deletion witness cannot be "
+                          "verified against truncated history; re-clone the "
+                          "repository with full history (or git fetch "
+                          "--unshallow where the boundary's ancestry exists "
+                          "on the origin) before gating")
 
         # The walk unions --all (every named ref) AND HEAD's own ancestry —
         # a detached HEAD can carry commits unreachable from named refs
@@ -336,25 +334,6 @@ def _committed_ledger_slugs() -> tuple[set[str] | None, str | None]:
             slugs |= {r[0] for r in _ledger_rows(proc.stdout)}
         if not slugs:
             return None, None  # committed versions carried no parseable rows
-        # Post-walk shallow verification: every boundary must not truncate
-        # any visible ledger commit's ancestry (review R1, post-publication
-        # round 1). `git merge-base --is-ancestor <visible commit> <boundary>`
-        # is true exactly when the boundary is a DESCENDANT of that commit —
-        # i.e. the boundary sits INSIDE the ledger's committed life and the
-        # walk's stop there hides older versions → FAIL CLOSED. Boundaries
-        # that are ancestors of, or disconnected from, every visible ledger
-        # commit leave the walk's coverage verified complete.
-        for boundary in boundaries:
-            for commit in commits:
-                probe = _git(["merge-base", "--is-ancestor", commit, boundary])
-                if probe.returncode == 0:
-                    return None, (f"the repository history is SHALLOW and the "
-                                  f"boundary {boundary[:12]} truncates the "
-                                  f"committed ledger's history below visible "
-                                  f"commit {commit[:12]} — the deletion "
-                                  f"witness cannot be verified; unshallow "
-                                  f"the repository (git fetch --unshallow) "
-                                  f"before gating")
         return slugs, None
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"git is unresolvable or failed while .git exists: {type(exc).__name__}"
