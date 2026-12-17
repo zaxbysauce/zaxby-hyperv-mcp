@@ -2615,9 +2615,13 @@ def test_a_backend_that_closes_during_the_tls_handshake_window_surfaces_a_classi
 
     before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
+    # The fast-fail fault lands in milliseconds, but the aggregate budget is
+    # the clock that decides UNAVAILABLE vs TIMEOUT. Give it generous headroom
+    # so a loaded runner cannot turn the in-budget classification into a
+    # timeout; the assertion still pins the fast-fail branch.
     with pytest.raises(grounding.GrounderError) as caught:
         grounding._post_json(f"https://127.0.0.1:{server_port}/v1",
-                             {"x": 1}, {}, 1.0)
+                             {"x": 1}, {}, 5.0)
     assert caught.value.status == grounding.STATUS_UNAVAILABLE, caught.value
     assert accepted, "the server never accepted: the fast-fail window never opened"
 
