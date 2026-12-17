@@ -224,7 +224,21 @@ def _post_json(url: str, payload: dict, headers: dict, timeout_s: float) -> dict
             "the grounding backend did not answer within the aggregate "
             "budget")
     if "error" in outcome:
-        raise outcome["error"]
+        exc = outcome["error"]
+        if isinstance(exc, GrounderError):
+            raise exc
+        import httpx2
+        if isinstance(exc, (httpx2.TransportError, OSError)):
+            # A TRANSPORT fault that finished INSIDE the budget is still a
+            # BACKEND fault: the seam classifies it like every other fault it
+            # raises instead of leaking the raw httpx2 exception to the
+            # caller. The public surface already mapped these through
+            # _transport_status, so normalizing here leaves its mapping
+            # unchanged while making the seam's contract uniform. The
+            # deliberate non-2xx refusal (HTTPStatusError) is a protocol
+            # answer, not a transport fault, and stays as raised.
+            raise GrounderError(_transport_status(exc), str(exc)) from exc
+        raise exc
     return outcome["value"]
 
 

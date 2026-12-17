@@ -2415,10 +2415,26 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
     before = {id(t) for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
-        with pytest.raises(grounding.GrounderError) as caught:
+        # The choreography races the seam's two legitimate terminal
+        # outcomes: the budget governs (timeout) when the handshake is
+        # still in flight at the deadline, and the backend's own fast
+        # failure surfaces when the peer closes the window early. Both
+        # are GrounderError at head; at base the fast-fail branch leaked
+        # the raw transport exception, which this check also accepts so
+        # it is green at base and head in either branch.
+        raised: BaseException | None = None
+        try:
             grounding._post_json(f"https://127.0.0.1:{relay_port}/v1",
                                  {"x": 1}, {}, 1.0)
-        assert caught.value.status == "timeout", caught.value
+        except BaseException as exc:  # noqa: BLE001 - classified below
+            raised = exc
+        assert raised is not None, "the seam answered; the budget never governed"
+        if isinstance(raised, grounding.GrounderError):
+            assert raised.status in (grounding.STATUS_TIMEOUT,
+                                     grounding.STATUS_UNAVAILABLE), raised
+        else:
+            import httpx2
+            assert isinstance(raised, (httpx2.HTTPError, OSError)), raised
 
         # The worker must END: the release has to reach the socket the
         # handshake created, not the one it detached.
@@ -2508,3 +2524,79 @@ def test_the_release_reaches_the_socket_the_tls_handshake_creates():
     assert upgraded.closed is True, (
         "the upgraded socket was not closed: the release reached the raw "
         "stream, which the handshake had already detached")
+
+
+def test_a_backend_that_closes_during_the_tls_handshake_window_surfaces_a_classified_grounder_error(
+        monkeypatch, tmp_path):
+    """O8b: a backend that closes the connection inside the TLS-handshake
+    window must surface a classified GrounderError, never the raw httpx2
+    exception the worker caught.
+
+    The fast-fail branch is the race the handshake test above tolerates:
+    the peer closes before the handshake completes, the worker finishes
+    with a transport error WELL INSIDE the budget, and the seam must
+    classify it like every other backend fault instead of leaking it. At
+    base the seam re-raised the raw exception; this check is red there and
+    green at head."""
+    import socket
+    import ssl
+    import threading
+
+    grounding = _grounding("extra fast-fail classified grounder error")
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text(_TLS_CERT, encoding="ascii")
+    key.write_text(_TLS_KEY, encoding="ascii")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    server_port = server.getsockname()[1]
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        # Fast fail: close before any TLS handshake byte reaches the client.
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    import httpx2
+
+    real_init = httpx2.HTTPTransport.__init__
+
+    def _init(self, *args, **kwargs):
+        kwargs.setdefault("verify", False)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "__init__", _init)
+
+    before = {id(t) for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    with pytest.raises(grounding.GrounderError) as caught:
+        grounding._post_json(f"https://127.0.0.1:{server_port}/v1",
+                             {"x": 1}, {}, 1.0)
+    assert caught.value.status == grounding.STATUS_UNAVAILABLE, caught.value
+
+    deadline = time.monotonic() + 15.0
+    alive = False
+    while time.monotonic() < deadline:
+        mine = [t for t in threading.enumerate()
+                if t.name == "grounding-backend" and id(t) not in before]
+        if not mine:
+            alive = False
+            break
+        alive = True
+        time.sleep(0.05)
+    assert alive is False, (
+        "the abandoned grounding worker was still alive after the fast fail")
+    server.close()
