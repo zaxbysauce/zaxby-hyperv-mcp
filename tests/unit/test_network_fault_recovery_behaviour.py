@@ -485,7 +485,7 @@ def _store(monkeypatch: pytest.MonkeyPatch, cfg: Config) -> statestore.Store:
 
 def _apply_request() -> networkfault.FaultRequest:
     return networkfault.FaultRequest(
-        backend_id="windivert", vm_key=VM, owner=OWNER, desired={"template_id": "safe"},
+        backend_id="windivert", vm_key="", owner=OWNER, desired={"template_id": "safe"},
         confirm=True, ttl_s=60,
     )
 
@@ -517,7 +517,7 @@ def test_windivert_apply_sends_host_default_ttl_when_request_omits_ttl(
     )
     service = networkfault.NetworkFaultService(cfg, backends={"windivert": backend})
     applied = service.apply(networkfault.FaultRequest(
-        backend_id="windivert", vm_key=VM, owner=OWNER,
+        backend_id="windivert", vm_key="", owner=OWNER,
         desired={"template_id": "safe"}, confirm=True,
     ))
 
@@ -576,7 +576,7 @@ class _UnknownReadbackBackend:
         self.clears: list[int] = []
 
     def validate(self, desired: dict, *, request: networkfault.FaultRequest) -> networkfault.ValidatedProfile:
-        return networkfault.ValidatedProfile(dict(desired), "fake:guest:unknown")
+        return networkfault.ValidatedProfile(dict(desired), f"fake:guest:{VM}")
 
     def baseline(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str) -> dict:
         return {"pass_through": True}

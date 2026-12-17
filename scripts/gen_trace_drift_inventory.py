@@ -286,11 +286,11 @@ def _committed_ledger_slugs() -> tuple[set[str] | None, str | None]:
         # a detached HEAD can carry commits unreachable from named refs
         # (review R1, round 6), and a ledger version confined to that
         # history must contribute to the witness too.
-        hashes_all = _git(["log", "--all", "--format=%H", "--", _LEDGER_REF_PATH])
+        hashes_all = _git(["log", "--all", "--full-history", "--format=%H", "--", _LEDGER_REF_PATH])
         if hashes_all.returncode != 0:
             return None, ("git log --all failed while .git exists: "
                           + (hashes_all.stderr or "").strip()[:200])
-        hashes_head = _git(["log", "HEAD", "--format=%H", "--", _LEDGER_REF_PATH])
+        hashes_head = _git(["log", "HEAD", "--full-history", "--format=%H", "--", _LEDGER_REF_PATH])
         if hashes_head.returncode != 0:
             # A repository with .git but no commit yet: HEAD has no ancestry.
             # Everything else is an operational failure.

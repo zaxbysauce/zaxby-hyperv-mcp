@@ -49,7 +49,7 @@ class _Backend:
         self.fail_clear = False
 
     def validate(self, desired: dict, *, request: networkfault.FaultRequest) -> networkfault.ValidatedProfile:
-        return networkfault.ValidatedProfile(dict(desired), "fake:guest:one")
+        return networkfault.ValidatedProfile(dict(desired), f"fake:guest:{VM}")
 
     def baseline(self, desired: dict, *, request: networkfault.FaultRequest, path_key: str) -> dict:
         return {"baseline": True}
@@ -597,7 +597,7 @@ def test_expired_reservation_refusal_commits_quarantine(tmp_path: Path) -> None:
     db = str(tmp_path / "expired.db")
     store = statestore.open(db)
     first = store.profile_claim_path(
-        "fake", "fake:guest:one", owner=OWNER, acknowledge=False,
+        "fake", f"fake:guest:{VM}", owner=OWNER, acknowledge=False,
         expected_generation=None, purpose="apply", vm_key=VM, ttl_s=30,
     )
     store._connect().execute(
@@ -608,10 +608,10 @@ def test_expired_reservation_refusal_commits_quarantine(tmp_path: Path) -> None:
     clocked = statestore.Store(db, clock=Clock(10))
     with pytest.raises(statestore.StateStoreError, match="expired network-fault reservation quarantined"):
         clocked.profile_claim_path(
-            "fake", "fake:guest:one", owner=OWNER, acknowledge=False,
+            "fake", f"fake:guest:{VM}", owner=OWNER, acknowledge=False,
             expected_generation=None, purpose="apply", vm_key=VM, ttl_s=30,
         )
-    row = clocked.profile_by_path("fake", "fake:guest:one")
+    row = clocked.profile_by_path("fake", f"fake:guest:{VM}")
     assert row is not None and row["quarantine"] == 1 and row["state"] == "unknown"
     clocked.close()
 
@@ -622,7 +622,7 @@ def test_apply_persists_expired_reservation_quarantine_without_live_lease(
     clock = Clock()
     store = _store(monkeypatch, cfg, clock)
     claim = store.profile_claim_path(
-        "fake", "fake:guest:one", owner=OWNER, acknowledge=False,
+        "fake", f"fake:guest:{VM}", owner=OWNER, acknowledge=False,
         expected_generation=None, purpose="apply", vm_key=VM, ttl_s=30,
     )
     store.profile_finalize(
@@ -641,11 +641,11 @@ def test_apply_persists_expired_reservation_quarantine_without_live_lease(
         service.apply(_request())
 
     assert refused.value.reason == "conflict"
-    row = store.profile_by_path("fake", "fake:guest:one")
+    row = store.profile_by_path("fake", f"fake:guest:{VM}")
     assert row is not None
     assert row["quarantine"] == 1 and row["state"] == "unknown"
     assert row["effective_json"] == '{"state":"unknown"}'
-    assert store.lease_rows_live("fake:guest:one", clock.now, None) == []
+    assert store.lease_rows_live(f"fake:guest:{VM}", clock.now, None) == []
 
 
 def test_v6_upgrade_records_a_restorable_pre_migration_backup(tmp_path: Path) -> None:
