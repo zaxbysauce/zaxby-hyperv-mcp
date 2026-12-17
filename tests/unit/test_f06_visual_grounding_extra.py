@@ -2470,9 +2470,10 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
         assert alive is False, (
             "the abandoned grounding worker was still alive: the release "
             "did not reach the socket the TLS handshake created")
-        # The peer must observe the close WITHIN the window the release owns:
-        # the handshake's own timeout is 5 s, so a close seen before that is
-        # the release's, not the handshake expiring on its own.
+        # Corroborating: the peer observes the client socket close. The
+        # release-dependent assertion is the worker-ended loop above (with
+        # _release a no-op the worker outlives the wait); this close check
+        # simply confirms the close the release caused reached the peer.
         close_deadline = time.monotonic() + 2.0
         while not close_seen and time.monotonic() < close_deadline:
             time.sleep(0.05)
