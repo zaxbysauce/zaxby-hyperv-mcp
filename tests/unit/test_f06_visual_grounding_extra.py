@@ -1902,7 +1902,7 @@ def test_a_timed_out_backend_does_not_keep_its_socket_open(monkeypatch):
     threading.Thread(target=serve, daemon=True).start()
     # The workers this file's OTHER tests abandon are named the same, so
     # only the workers that appear DURING this call are this call's.
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
@@ -1991,7 +1991,7 @@ def test_a_release_before_the_client_exists_still_closes_the_exchange(
     monkeypatch.setattr(httpx2, "Client", _SlowClient)
     threading.Thread(target=serve, daemon=True).start()
 
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
@@ -2095,7 +2095,7 @@ def test_a_release_during_the_connect_closes_the_socket(
     monkeypatch.setattr(httpcore2.SyncBackend, "connect_tcp", slow_connect)
     threading.Thread(target=serve, daemon=True).start()
 
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
