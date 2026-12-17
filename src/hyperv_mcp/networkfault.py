@@ -683,6 +683,23 @@ class NetworkFaultService:
         request = replace(request, ttl_s=ttl_s)
         validated = backend.validate(dict(request.desired), request=request)
         if path_kind != "vm":
+            # Issue #180 AC3 (review R4, post-publication round 4): the
+            # attestation authorizes the TEMPLATE's guest while a caller-
+            # supplied VM hint would persist a DIFFERENT identity — apply,
+            # clear and reconcile must authorize ONE canonical guest. Reject
+            # a nonempty hint that does not match the validated guest from
+            # the path key; an omitted hint stays empty (the documented
+            # reachable population — reconcile resolves it from the path
+            # segment).
+            marker = ":guest:"
+            if marker in validated.path_key:
+                template_guest = self._canonicalize_vm_key(
+                    validated.path_key.split(marker, 1)[1].split(":", 1)[0])
+                if request.vm_key and request.vm_key != template_guest:
+                    raise NetworkFaultInvalid(
+                        "the supplied VM reference does not match the guest "
+                        "template's attested guest identity",
+                        reason="invalid_target")
             # A guest-scoped apply gets the same early lifecycle gate a
             # VM-scoped apply gets: resolve the VM from the validated path
             # key (the ":guest:" segment names the VM; listener keys resolve
