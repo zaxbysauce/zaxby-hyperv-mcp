@@ -375,6 +375,31 @@ def ensure_controller(cfg) -> None:
     # start the clock before the spawner runs, so a slow WMI spawn is never
     # excluded from what the expiry message reports (cubic round, P2).
     wait_started = time.monotonic()
+
+    def _run_spawner(flags: int):
+        return subprocess.run(  # noqa: S603 - fixed argv, no shell, no secrets in argv
+            [sys.executable, "-c", spawner, host, port, log_path, _WMI_LOG_WRAPPER],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=dict(os.environ),
+            creationflags=flags,
+            timeout=max(1.0, deadline - time.monotonic()),
+            check=False,
+        )
+
+    def _spawn_controller():
+        # Breakaway-first: escape the client's job at the spawner level when the
+        # job permits it (the spawner then takes its plain branch and the
+        # controller is a plain detached child); otherwise spawn in-job and let
+        # the spawner sever job inheritance through its own breakaway/WMI legs.
+        try:
+            return _run_spawner(_CREATE_NO_WINDOW | _CREATE_BREAKAWAY_FROM_JOB)
+        except OSError:
+            return _run_spawner(_CREATE_NO_WINDOW)
+
     spawner = "\n".join([
         "import base64, os, subprocess, sys",
         _JOB_GUARD_SRC,
@@ -440,18 +465,13 @@ def ensure_controller(cfg) -> None:
         "        print('wmi')",
     ])
     try:
-        result = subprocess.run(  # noqa: S603 - fixed argv, no shell, no secrets in argv
-            [sys.executable, "-c", spawner, host, port, log_path, _WMI_LOG_WRAPPER],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=dict(os.environ),
-            creationflags=_CREATE_NO_WINDOW,
-            timeout=max(1.0, deadline - time.monotonic()),
-            check=False,
-        )
+        # Prefer escaping the client's job at the SPAWNER level: when the job
+        # permits breakaway the spawner runs outside it, so its _in_any_job()
+        # check takes the plain branch and the controller is a plain detached
+        # child that survives this proxy's death without needing WMI. This is
+        # the path that works inside process-isolated Windows containers, where
+        # Win32_Process.Create can return a PID yet never yield a listener.
+        result = _spawn_controller()
     except subprocess.TimeoutExpired:
         # Observed wait == the whole budget: the spawner never returned.
         # Name the hang (WMI/CIM leg?) — a bare "controller did not accept

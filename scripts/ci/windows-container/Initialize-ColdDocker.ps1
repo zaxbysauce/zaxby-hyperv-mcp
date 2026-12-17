@@ -43,17 +43,26 @@ $ErrorActionPreference = 'Continue'
 # Guarantee anonymous auth state, then retry the pull with backoff. The
 # freshness assertions below are unchanged.
 docker logout 2>$null | Out-Null
-$output = @()
+$allOutput = @()
 $pullExit = 1
+$attempts = 0
 for ($try = 1; $try -le 4; $try++) {
+    $attempts = $try
     $output = @(docker --context default pull $BaseImage 2>&1)
     $pullExit = $LASTEXITCODE
+    $allOutput += $output
     if ($pullExit -eq 0) { break }
     Write-Host "Pinned base pull attempt $try failed (exit $pullExit); backing off before retry"
     Start-Sleep -Seconds (30 * $try)
 }
 $ErrorActionPreference = $savedErrorActionPreference
-$output | ForEach-Object { Write-Host $_ }
+$allOutput | ForEach-Object { Write-Host $_ }
 if ($pullExit -ne 0) { throw 'Pinned base pull did not complete' }
-if ($output -match 'Already exists|Already present|up to date') { throw 'Expected fresh base layers, found cached content' }
-if (@($output -match '^\w+: Pull complete\s*$').Count -lt 1) { throw 'Expected at least one freshly downloaded base layer' }
+# Freshness: the store was proven empty before the pull (containers=0,
+# images=0, build_cache=0 above), so a successful pull must have downloaded
+# at least one layer fresh. "Already exists" on a RETRY is expected — an
+# earlier attempt already stored those layers — so only a first-try cached
+# result falsifies the cold proof; judging the final attempt alone would make
+# a valid retry fail the cold-proof check with a false RED.
+if (@($allOutput -match '^\w+: Pull complete\s*$').Count -lt 1) { throw 'Expected at least one freshly downloaded base layer' }
+if ($attempts -eq 1 -and $allOutput -match 'Already exists|Already present|up to date') { throw 'Expected fresh base layers, found cached content' }
