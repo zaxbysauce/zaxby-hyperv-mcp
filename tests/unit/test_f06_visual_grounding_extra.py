@@ -1902,7 +1902,7 @@ def test_a_timed_out_backend_does_not_keep_its_socket_open(monkeypatch):
     threading.Thread(target=serve, daemon=True).start()
     # The workers this file's OTHER tests abandon are named the same, so
     # only the workers that appear DURING this call are this call's.
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
@@ -1914,7 +1914,7 @@ def test_a_timed_out_backend_does_not_keep_its_socket_open(monkeypatch):
         alive = False
         while time.monotonic() < deadline:
             mine = [t for t in threading.enumerate()
-                    if t.name == "grounding-backend" and id(t) not in before]
+                    if t.name == "grounding-backend" and t.ident not in before]
             if not mine:
                 alive = False
                 break
@@ -1991,7 +1991,7 @@ def test_a_release_before_the_client_exists_still_closes_the_exchange(
     monkeypatch.setattr(httpx2, "Client", _SlowClient)
     threading.Thread(target=serve, daemon=True).start()
 
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
@@ -2004,7 +2004,7 @@ def test_a_release_before_the_client_exists_still_closes_the_exchange(
         alive = False
         while time.monotonic() < deadline:
             mine = [t for t in threading.enumerate()
-                    if t.name == "grounding-backend" and id(t) not in before]
+                    if t.name == "grounding-backend" and t.ident not in before]
             if not mine:
                 alive = False
                 break
@@ -2095,7 +2095,7 @@ def test_a_release_during_the_connect_closes_the_socket(
     monkeypatch.setattr(httpcore2.SyncBackend, "connect_tcp", slow_connect)
     threading.Thread(target=serve, daemon=True).start()
 
-    before = {id(t) for t in threading.enumerate()
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
         with pytest.raises(grounding.GrounderError) as caught:
@@ -2107,7 +2107,7 @@ def test_a_release_during_the_connect_closes_the_socket(
         alive = False
         while time.monotonic() < deadline:
             mine = [t for t in threading.enumerate()
-                    if t.name == "grounding-backend" and id(t) not in before]
+                    if t.name == "grounding-backend" and t.ident not in before]
             if not mine:
                 alive = False
                 break
@@ -2332,14 +2332,24 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
     server_port = server.getsockname()[1]
     stop = threading.Event()
 
+    # The server records that it accepted and entered the handshake, and
+    # that the peer side observed the client socket close. Together these
+    # make the choreography observable: the first proves the handshake
+    # window really opened, the second proves the release reached the
+    # socket once the budget expired.
+    accepted: list[bool] = []
+    close_seen: list[bool] = []
+
     def serve():
         try:
             conn, _ = server.accept()
         except OSError:
             return
+        accepted.append(True)
         try:
             tls = context.wrap_socket(conn, server_side=True)
         except OSError:
+            close_seen.append(True)
             return
         try:
             tls.recv(65536)
@@ -2350,6 +2360,7 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
         except OSError:
             pass
         finally:
+            close_seen.append(True)
             try:
                 tls.close()
             except OSError:
@@ -2412,13 +2423,37 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
     # transport itself, so replacing the class would break the call.
     monkeypatch.setattr(httpx2.HTTPTransport, "__init__", _init)
 
-    before = {id(t) for t in threading.enumerate()
+    # The handshake's own timeout must sit WELL ABOVE the caller's budget,
+    # or the two 1.0 s clocks race and the handshake can expire first under
+    # load, turning the timeout branch into a fast-fail branch. Forcing a
+    # 5 s client timeout makes the budget the governing clock deterministically.
+    real_client = httpx2.Client
+
+    def _client_wide_timeout(*args, **kwargs):
+        kwargs["timeout"] = httpx2.Timeout(5.0)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "Client", _client_wide_timeout)
+
+    before = {t.ident for t in threading.enumerate()
               if t.name == "grounding-backend"}
     try:
-        with pytest.raises(grounding.GrounderError) as caught:
+        # The choreography must open the handshake window and then let the
+        # budget govern: the server accepted and entered the handshake, the
+        # client's handshake is still in flight at the deadline, the release
+        # closes the socket, and the worker ends. The fast-fail branch is
+        # pinned separately by the deterministic check below.
+        raised: BaseException | None = None
+        try:
             grounding._post_json(f"https://127.0.0.1:{relay_port}/v1",
                                  {"x": 1}, {}, 1.0)
-        assert caught.value.status == "timeout", caught.value
+        except BaseException as exc:  # noqa: BLE001 - classified below
+            raised = exc
+        assert raised is not None, "the seam answered; the budget never governed"
+        assert accepted, "the server never accepted: the handshake window never opened"
+        assert isinstance(raised, grounding.GrounderError), raised
+        assert raised.status == grounding.STATUS_TIMEOUT, (
+            f"the budget did not govern the in-flight handshake: {raised!r}")
 
         # The worker must END: the release has to reach the socket the
         # handshake created, not the one it detached.
@@ -2426,7 +2461,7 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
         alive = False
         while time.monotonic() < deadline:
             mine = [t for t in threading.enumerate()
-                    if t.name == "grounding-backend" and id(t) not in before]
+                    if t.name == "grounding-backend" and t.ident not in before]
             if not mine:
                 alive = False
                 break
@@ -2435,6 +2470,17 @@ def test_a_release_during_the_tls_handshake_closes_the_socket(
         assert alive is False, (
             "the abandoned grounding worker was still alive: the release "
             "did not reach the socket the TLS handshake created")
+        # Corroborating: the peer observes the client socket close. The
+        # release-dependent assertion is the worker-ended loop above (with
+        # _release a no-op the worker outlives the wait); this close check
+        # simply confirms the close the release caused reached the peer.
+        close_deadline = time.monotonic() + 2.0
+        while not close_seen and time.monotonic() < close_deadline:
+            time.sleep(0.05)
+        assert close_seen, (
+            "the peer side never observed the client socket close within the "
+            "release window: the release did not reach the socket the "
+            "handshake created")
     finally:
         stop.set()
         for sock in (server, relay):
@@ -2508,3 +2554,87 @@ def test_the_release_reaches_the_socket_the_tls_handshake_creates():
     assert upgraded.closed is True, (
         "the upgraded socket was not closed: the release reached the raw "
         "stream, which the handshake had already detached")
+
+
+def test_a_backend_that_closes_during_the_tls_handshake_window_surfaces_a_classified_grounder_error(
+        monkeypatch, tmp_path):
+    """O8b: a backend that closes the connection inside the TLS-handshake
+    window must surface a classified GrounderError, never the raw httpx2
+    exception the worker caught.
+
+    The fast-fail branch is the race the handshake test above tolerates:
+    the peer closes before the handshake completes, the worker finishes
+    with a transport error WELL INSIDE the budget, and the seam must
+    classify it like every other backend fault instead of leaking it. At
+    base the seam re-raised the raw exception; this check is red there and
+    green at head."""
+    import socket
+    import ssl
+    import threading
+
+    grounding = _grounding("extra fast-fail classified grounder error")
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text(_TLS_CERT, encoding="ascii")
+    key.write_text(_TLS_KEY, encoding="ascii")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert), str(key))
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    server_port = server.getsockname()[1]
+
+    accepted: list[bool] = []
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        accepted.append(True)
+        # Fast fail: close before any TLS handshake byte reaches the client.
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    import httpx2
+
+    real_init = httpx2.HTTPTransport.__init__
+
+    def _init(self, *args, **kwargs):
+        kwargs.setdefault("verify", False)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "__init__", _init)
+
+    before = {t.ident for t in threading.enumerate()
+              if t.name == "grounding-backend"}
+    # The fast-fail fault lands in milliseconds, but the aggregate budget is
+    # the clock that decides UNAVAILABLE vs TIMEOUT. Give it generous headroom
+    # so a loaded runner cannot turn the in-budget classification into a
+    # timeout; the assertion still pins the fast-fail branch.
+    with pytest.raises(grounding.GrounderError) as caught:
+        grounding._post_json(f"https://127.0.0.1:{server_port}/v1",
+                             {"x": 1}, {}, 5.0)
+    assert caught.value.status == grounding.STATUS_UNAVAILABLE, caught.value
+    assert accepted, "the server never accepted: the fast-fail window never opened"
+
+    deadline = time.monotonic() + 15.0
+    alive = False
+    while time.monotonic() < deadline:
+        mine = [t for t in threading.enumerate()
+                if t.name == "grounding-backend" and t.ident not in before]
+        if not mine:
+            alive = False
+            break
+        alive = True
+        time.sleep(0.05)
+    assert alive is False, (
+        "the abandoned grounding worker was still alive after the fast fail")
+    server.close()

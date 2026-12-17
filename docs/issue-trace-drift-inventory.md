@@ -20,18 +20,18 @@ reported below (issue #143).
 | 135-127-138-gui-electron-drivability | 53 | 53 | 0 | clean |
 | 136-137-uia-element-contract | 27 | 27 | 0 | clean |
 | 140-126-uia-state-receipt | 44 | 44 | 0 | clean |
-| 143-130-collated | 12 | 12 | 0 | clean |
-| 147-trace-drift-repair | 5 | 5 | 0 | clean |
-| 148-151-153-followup-hygiene-triad | 26 | 26 | 0 | clean |
-| 156-178-followup-ledger-guest-fencing | 18 | 18 | 0 | clean |
-| 156-wave | 6 | 6 | 0 | clean |
+| 143-130-collated | 12 | 8 | 4 | exit 1 |
+| 147-trace-drift-repair | 5 | 3 | 2 | exit 1 |
+| 148-151-153-followup-hygiene-triad | 26 | 25 | 1 | exit 1 |
+| 156-178-followup-ledger-guest-fencing | 18 | 17 | 1 | exit 1 |
+| 156-wave | 6 | 5 | 1 | exit 1 |
 | 157-158-durable-identity-repair-outcomes | 36 | 36 | 0 | clean |
-| 163-156-followup-pair | 11 | 11 | 0 | clean |
+| 163-156-followup-pair | 11 | 10 | 1 | exit 1 |
 | 167-pr166-followup-hygiene | 11 | 11 | 0 | clean |
 | 169-fail-open-generation-writes-and-uia-positive-control | 11 | 11 | 0 | clean |
 | 17-rgb565-native-decode | 12 | 12 | 0 | clean |
 | 18-console-one-ps-process-per-call | 17 | 17 | 0 | clean |
-| 180-census-gate-identity-consistency | 5 | 5 | 0 | clean |
+| 184-grounding-seam-raw-transport-leak | 2 | 2 | 0 | clean |
 | 19-screenshot-output-options | 23 | 23 | 0 | clean |
 | 20-per-call-timing-soak-benchmark | 17 | 17 | 0 | clean |
 | 21-psdirect-session-reuse | 31 | 31 | 0 | clean |
@@ -51,7 +51,7 @@ reported below (issue #143).
 | 55-108-31-32-33-collated | 14 | 14 | 0 | clean |
 | 59-64-68-70-hardening-wave | 15 | 15 | 0 | clean |
 | 6-guest-put-get-policy | 13 | 13 | 0 | clean |
-| 63-66-119-collated | 12 | 12 | 0 | clean |
+| 63-66-119-collated | 12 | 11 | 1 | exit 1 |
 | 64-68-collated | 11 | 11 | 0 | clean |
 | 67-118-release-vendor-provenance | 10 | 10 | 0 | clean |
 | 7-guest-jobs-truthful-reporting | 13 | 13 | 0 | clean |
@@ -80,7 +80,38 @@ wave's bookkeeping and is never a gate failure.
 
 ## Drift detail (CHANGED pairs)
 
-None — every gate-relevant frozen pair verifies OK at the current tree.
+### 143-130-collated (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C4)`
+- `CHANGED tests/unit/test_drift_inventory_selfref.py f6b70e192a9cb5fd638a1807936b6484956078c0 9499b4350ab090cc788db22716e219610c0fc9e4 (C1)`
+- `CHANGED tests/unit/test_drift_inventory_selfref.py f6b70e192a9cb5fd638a1807936b6484956078c0 9499b4350ab090cc788db22716e219610c0fc9e4 (C2)`
+- `CHANGED tests/unit/test_drift_inventory_selfref.py f6b70e192a9cb5fd638a1807936b6484956078c0 9499b4350ab090cc788db22716e219610c0fc9e4 (C3)`
+
+### 147-trace-drift-repair (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C1)`
+- `CHANGED tests/unit/test_drift_inventory_selfref.py f6b70e192a9cb5fd638a1807936b6484956078c0 9499b4350ab090cc788db22716e219610c0fc9e4 (C2)`
+
+### 148-151-153-followup-hygiene-triad (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C12)`
+
+### 156-178-followup-ledger-guest-fencing (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C1)`
+
+### 156-wave (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C1)`
+
+### 163-156-followup-pair (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C2)`
+
+### 63-66-119-collated (exit 1)
+
+- `CHANGED scripts/gen_trace_drift_inventory.py 8cdcd7d36b94b7a3b4c5fb5df9ab4760d0bcd8f3 41c813999167713d6f0fe4d8c2677589b2af43c1 (C8)`
+
 <!-- regenerated-state-end -->
 
 ## Discovery snapshot (recorded 2026-11-05, base 8bc60cb7196ae128231c25a15881cded26b0afda)
