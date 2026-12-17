@@ -26,6 +26,9 @@ _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "gen_trace_drift_inv
 _SPEC = importlib.util.spec_from_file_location("gen_trace_drift_inventory", _SCRIPT)
 mod = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mod)
+# Register under the module name so a runner provenance plugin can record the
+# extracted generator's import origin (inside_tree) at session end.
+sys.modules.setdefault("gen_trace_drift_inventory", mod)
 
 
 def _write_manifest(path: Path, rows: list[tuple[str, str, str, str]]) -> None:
@@ -379,6 +382,123 @@ def test_missing_trace_is_disclosed_and_check_fails(tmp_path):
     assert restored.returncode == 0, restored.stderr
     assert _doc() == doc2  # the regeneration rebuilt the exact census bytes
     assert _gen("--check").returncode == 0
+
+
+def test_census_slug_missing_from_ledger_is_reported_as_deleted(
+        tmp_path, monkeypatch, capsys):
+    root = _sandbox(tmp_path, monkeypatch)
+    _fake_verify(monkeypatch, {
+        "63-66-119-collated": OK_SELF,
+        "sibling-wave": OK_SIBLING,
+    })
+    docs = _seed_docs(root)
+    assert _main(monkeypatch, "--snapshot") == 0
+    assert _main(monkeypatch) == 0
+    doc_text = docs.read_text(encoding="utf-8")
+    doc_text = doc_text.replace(
+        mod.END,
+        "| deleted-census-slug | 0 | 0 | 0 | clean |\n" + mod.END,
+    )
+    docs.write_text(doc_text, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(
+        mod, "_committed_ledger_slugs", lambda: ({"deleted-census-slug"}, None))
+
+    rc = _main(monkeypatch, "--check")
+
+    assert rc != 0
+    assert "DELETED deleted-census-slug" in capsys.readouterr().err
+
+
+def test_census_with_no_deleted_slug_passes(tmp_path, monkeypatch, capsys):
+    root = _sandbox(tmp_path, monkeypatch)
+    _fake_verify(monkeypatch, {
+        "63-66-119-collated": OK_SELF,
+        "sibling-wave": OK_SIBLING,
+    })
+    _seed_docs(root)
+    assert _main(monkeypatch, "--snapshot") == 0
+    assert _main(monkeypatch) == 0
+    monkeypatch.setattr(mod, "_committed_ledger_slugs", lambda: (set(), None))
+
+    rc = _main(monkeypatch, "--check")
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
+    assert "DELETED" not in captured.err
+
+
+def test_census_committed_witness_slug_absent_from_live_sources_is_deleted(
+        tmp_path, monkeypatch, capsys):
+    """The committed-row DELETED arm (gone = committed_slugs - all_ledger -
+    _doc_slugs): a slug witnessed in a committed ledger version but absent from
+    BOTH the working-tree ledger AND the rendered inventory. The working-tree
+    DELETED arm must not mask it — the slug is in neither live source — so this
+    reaches the committed witness and fails closed."""
+    root = _sandbox(tmp_path, monkeypatch)
+    _fake_verify(monkeypatch, {
+        "63-66-119-collated": OK_SELF,
+        "sibling-wave": OK_SIBLING,
+    })
+    _seed_docs(root)
+    assert _main(monkeypatch, "--snapshot") == 0
+    assert _main(monkeypatch) == 0
+    # A committed witness slug present in NO live source (not in the ledger,
+    # not in the rendered census), so the earlier working-tree arm cannot fire.
+    monkeypatch.setattr(
+        mod, "_committed_ledger_slugs", lambda: ({"committed-only-slug"}, None))
+
+    rc = _main(monkeypatch, "--check")
+
+    captured = capsys.readouterr()
+    assert rc != 0, captured.out + captured.err
+    assert "DELETED committed-only-slug" in captured.err
+
+
+def test_committed_ledger_witness_passes_full_history_to_both_walks(
+        tmp_path, monkeypatch):
+    """SP-001: the committed-deletion witness walks with --full-history on BOTH
+    the --all and HEAD log calls, so a TREESAME merge cannot simplify a ledger
+    version out of the witness. Removing the flag from either walk fails this
+    pin independently."""
+    import subprocess as _sp
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setattr(mod, "REPO", repo)
+
+    calls: list[list[str]] = []
+    ledger_body = (mod.LEDGER_BEGIN + "\n- witness-slug | active | h\n"
+                   + mod.LEDGER_END + "\n")
+
+    def fake_run(argv, **kwargs):
+        argv = list(argv)
+        calls.append(argv)
+
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        r = _R()
+        if "--is-shallow-repository" in argv:
+            r.stdout = "false\n"
+        elif "log" in argv:
+            r.stdout = "aaaa\n"
+        elif "ls-tree" in argv:
+            r.stdout = ("100644 blob " + "x" * 40 + "\t"
+                        + mod._LEDGER_REF_PATH + "\n")
+        elif "show" in argv:
+            r.stdout = ledger_body
+        return r
+
+    monkeypatch.setattr(_sp, "run", fake_run)
+
+    slugs, err = mod._committed_ledger_slugs()
+    assert err is None, err
+    assert slugs == {"witness-slug"}
+    log_calls = [c for c in calls if "log" in c]
+    assert len(log_calls) == 2, log_calls
+    for c in log_calls:
+        assert "--full-history" in c, c
 
 
 def test_deleted_ledger_fails_check_closed(tmp_path, monkeypatch, capsys):

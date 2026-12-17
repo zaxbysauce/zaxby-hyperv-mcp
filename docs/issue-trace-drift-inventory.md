@@ -31,6 +31,7 @@ reported below (issue #143).
 | 169-fail-open-generation-writes-and-uia-positive-control | 11 | 11 | 0 | clean |
 | 17-rgb565-native-decode | 12 | 12 | 0 | clean |
 | 18-console-one-ps-process-per-call | 17 | 17 | 0 | clean |
+| 180-census-gate-identity-consistency | 5 | 5 | 0 | clean |
 | 19-screenshot-output-options | 23 | 23 | 0 | clean |
 | 20-per-call-timing-soak-benchmark | 17 | 17 | 0 | clean |
 | 21-psdirect-session-reuse | 31 | 31 | 0 | clean |

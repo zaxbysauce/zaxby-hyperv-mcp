@@ -217,6 +217,128 @@ def _doc_slugs(text: str) -> set[str]:
     return slugs
 
 
+_LEDGER_REF_PATH = "docs/issue-trace-ledger.md"
+_LEDGER_HISTORY_COMMIT_CAP = 300
+
+
+def _committed_ledger_slugs() -> tuple[set[str] | None, str | None]:
+    """The durable deletion witness: the UNION of every slug ever present in
+    a committed version of the ledger (issue #180 review R1, rounds 2-5).
+
+    The witness is ALWAYS the complete bounded history union — there is no
+    single-ref fast path (review R1, round 5: origin/main alone is NOT a
+    superset of locally committed history; a slug added locally and deleted
+    in a later local commit would be invisible to it). A slug deleted in
+    commit N still appears in the ledger at N-1, so the union over ALL
+    committed versions names it forever — a necessarily-predating reference
+    for any deletion, uncommitted or committed, upstream or not.
+
+    Per-commit lookups are CLASSIFIED (review R4, round 5): a listed commit
+    that verifiably lacks the ledger path (a deletion commit — `git
+    cat-file -e` fails on it) contributes nothing BY VERIFICATION; any other
+    failure (git error, or a blob cat-file says exists but show cannot read)
+    is an OPERATIONAL failure and the caller fails closed — a failed read
+    can never silently shrink the witness.
+
+    Returns (slugs, None) when the witness is available; (None, None) when
+    the environment is verifiably history-free for the ledger — REPO is not
+    a git repository at all (the #148 C12 sandbox shape), or the ledger was
+    never committed (nothing historical to launder, and the working-tree
+    checks govern); and (None, reason) on an OPERATIONAL failure — git
+    unresolvable while .git exists, subprocess errors, or a ledger history
+    too deep to walk. The caller fails closed on an operational failure
+    (review R4) and skips with a loud stdout WARN only in the verifiably
+    history-free cases. Anchored to REPO (the tree under test), not to any
+    repointed docs path."""
+    import subprocess
+
+    if not (REPO / ".git").exists():
+        return None, None  # not a git repository at all: the C12 sandbox shape
+    try:
+        def _git(args):
+            return subprocess.run(
+                ["git", "-C", str(REPO)] + args, capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=30)
+
+        # Shallow-repository rule (review R1-published, rounds 1-2 of the
+        # post-publication review; owner decision: strict fail-closed +
+        # full re-clone): a shallow repository returns successful TRUNCATED
+        # history, and no local ancestry classification can prove that
+        # hidden history lacked ledger versions (a ledger deleted before a
+        # shallow boundary and recreated after it is invisible to any
+        # boundary-vs-visible-commit test). A shallow clone therefore FAILS
+        # CLOSED with the repair instruction; only a full-history clone (or
+        # a non-git tree — the C12 sandbox contract, which has nothing to
+        # launder) may run the committed-row comparison.
+        shallow_probe = _git(["rev-parse", "--is-shallow-repository"])
+        if shallow_probe.returncode != 0:
+            return None, ("git rev-parse --is-shallow-repository failed: "
+                          + (shallow_probe.stderr or "").strip()[:200])
+        if shallow_probe.stdout.strip() == "true":
+            return None, ("the repository history is SHALLOW (a partial "
+                          "clone) — the committed-deletion witness cannot be "
+                          "verified against truncated history; re-clone the "
+                          "repository with full history (or git fetch "
+                          "--unshallow where the boundary's ancestry exists "
+                          "on the origin) before gating")
+
+        # The walk unions --all (every named ref) AND HEAD's own ancestry —
+        # a detached HEAD can carry commits unreachable from named refs
+        # (review R1, round 6), and a ledger version confined to that
+        # history must contribute to the witness too.
+        hashes_all = _git(["log", "--all", "--full-history", "--format=%H", "--", _LEDGER_REF_PATH])
+        if hashes_all.returncode != 0:
+            return None, ("git log --all failed while .git exists: "
+                          + (hashes_all.stderr or "").strip()[:200])
+        hashes_head = _git(["log", "HEAD", "--full-history", "--format=%H", "--", _LEDGER_REF_PATH])
+        if hashes_head.returncode != 0:
+            # A repository with .git but no commit yet: HEAD has no ancestry.
+            # Everything else is an operational failure.
+            if "does not have any commits yet" not in (hashes_head.stderr or ""):
+                return None, ("git log HEAD failed while .git exists: "
+                              + (hashes_head.stderr or "").strip()[:200])
+        seen: set[str] = set()
+        commits: list[str] = []
+        for line in (*hashes_all.stdout.splitlines(),
+                     *hashes_head.stdout.splitlines()):
+            commit = line.strip()
+            if commit and commit not in seen:
+                seen.add(commit)
+                commits.append(commit)
+        if not commits:
+            return None, None  # the ledger was never committed anywhere
+        if len(commits) > _LEDGER_HISTORY_COMMIT_CAP:
+            return None, (f"the ledger history spans {len(commits)} commits "
+                          f"(cap {_LEDGER_HISTORY_COMMIT_CAP}) — walking it "
+                          f"is refused; inspect the repository manually")
+        slugs: set[str] = set()
+        for commit in commits:
+            # Verified absence is decided by ls-tree, not by cat-file's
+            # catch-all nonzero (review R4, round 6): ls-tree exits 0 with
+            # EMPTY output when the commit's tree verifiably lacks the path
+            # (a ledger-deletion commit); any nonzero exit is an
+            # operational failure that must fail closed, never shrink the
+            # witness.
+            listing = _git(["ls-tree", commit, "--", _LEDGER_REF_PATH])
+            if listing.returncode != 0:
+                return None, (f"git ls-tree failed for {commit[:12]} while "
+                              f".git exists: "
+                              + (listing.stderr or "").strip()[:200])
+            if not listing.stdout.strip():
+                continue  # VERIFIED absence: the commit deleted the ledger
+            proc = _git(["show", f"{commit}:{_LEDGER_REF_PATH}"])
+            if proc.returncode != 0:
+                return None, (f"the committed ledger at {commit[:12]} exists "
+                              f"(ls-tree) but cannot be read — "
+                              f"operational failure")
+            slugs |= {r[0] for r in _ledger_rows(proc.stdout)}
+        if not slugs:
+            return None, None  # committed versions carried no parseable rows
+        return slugs, None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git is unresolvable or failed while .git exists: {type(exc).__name__}"
+
+
 def _manifest_self_pairs(manifest: Path) -> list[dict]:
     """Effective (check-id -> frozen blob) pairs whose pinned path is the
     inventory document itself, from one checkpoint manifest. The manifest
@@ -448,14 +570,56 @@ def main() -> int:
                   "(no ledger-rows markers) — restore it from git history")
             return 1
         active = {r[0] for r in _ledger_rows(ledger_text) if r[1] == "active"}
+        all_ledger = {r[0] for r in _ledger_rows(ledger_text)}
         missing = sorted(active - _doc_slugs(existing))
+        deleted = sorted(_doc_slugs(existing) - all_ledger)
         for slug in missing:
             print(f"MISSING {slug}", file=sys.stderr)
-        if missing:
-            print("FAIL: ledger-active traces missing from the rendered inventory — "
-                  "restore the trace store or retire the ledger row in "
+        for slug in deleted:
+            print(f"DELETED {slug}", file=sys.stderr)
+        if missing or deleted:
+            parts = []
+            if missing:
+                parts.append("ledger-active traces missing from the rendered inventory")
+            if deleted:
+                parts.append("ledger rows deleted from the register")
+            print("FAIL: " + " — ".join(parts) + " — "
+                  "restore the trace store, retire the ledger row, or "
+                  "restore the deleted ledger row in "
                   "docs/issue-trace-ledger.md")
             return 1
+        # Durable committed reference (issue #180 review R1, rounds 2-4): the
+        # ledger is append-only and the witness is the UNION of every slug
+        # ever present in a committed ledger version — a necessarily-
+        # predating reference for any deletion (uncommitted or committed,
+        # upstream or not). Every witnessed slug (any status) must survive in
+        # the working tree as a ledger row or a rendered census slug.
+        # Three cases (review R4, rounds 3-4): an OPERATIONAL failure to read
+        # a reference that should exist FAILS CLOSED; a verifiably
+        # history-free environment (no .git, or a ledger never committed —
+        # contract: the #148 C12 frozen sandbox test) skips the committed-row
+        # comparison with a loud stdout WARN; otherwise the witness enforces.
+        committed_slugs, committed_error = _committed_ledger_slugs()
+        if committed_error is not None:
+            print(f"FAIL: the deletion guard cannot read its committed ledger "
+                  f"reference ({committed_error}) — deletion integrity cannot "
+                  f"be verified; repair the repository reference first")
+            return 1
+        if committed_slugs is None:
+            print("WARN: no committed ledger reference exists in this "
+                  "environment (not a git repository, or the ledger was "
+                  "never committed) — the committed-row deletion guard is "
+                  "INACTIVE here; the working-tree MISSING/DELETED checks "
+                  "still govern")
+        else:
+            gone = sorted(committed_slugs - all_ledger - _doc_slugs(existing))
+            for slug in gone:
+                print(f"DELETED {slug}", file=sys.stderr)
+            if gone:
+                print("FAIL: committed ledger rows deleted from the register "
+                      "(absent from the working-tree ledger AND the rendered "
+                      "inventory) — restore them from git history")
+                return 1
         # Real drift anywhere in the census is a gate failure on its own
         # (issue #143 AC2): the docs copy matching the regeneration must not
         # launder a CHANGED sibling into an OK verdict.

@@ -700,6 +700,19 @@ class StateStoreError(RuntimeError):
     """Raised when the state store cannot be opened or is the wrong version."""
 
 
+def canonical_vm_key(vm_key: str) -> str:
+    """The one canonical VM identity for network-fault keys (issue #180 AC3,
+    reviews R2/R5): caller hints, stored vm_key values, and configured
+    shared-VM lists all compare through this normalization, so mixed-case or
+    any-whitespace-padded spellings of the same identity can never split the
+    lease/claim/conflict key spaces. Lives HERE (the lowest layer of the
+    identity seam) so the store's conflict comparison and the service's
+    normalization are literally the same function — a SQL-level trim would
+    strip spaces only, while persisted legacy rows may carry any whitespace.
+    """
+    return str(vm_key).strip().lower()
+
+
 class ProfileConflict(StateStoreError):
     """A profile claim was refused because another profile owns the same scope.
 
@@ -1153,15 +1166,26 @@ class Store:
 
         The path key names the adapter, so "another path" is "another
         adapter" for the backends that scope a path per adapter.
+
+        The VM identity compares through the SAME Python canonicalizer
+        (`canonical_vm_key`) the service uses (issue #180 review R5, round 3):
+        a SQL-level trim would only strip spaces, while persisted legacy rows
+        may carry any whitespace padding — the candidate rows are filtered in
+        Python so both sides normalize identically.
         """
         with self._lock:
-            row = self._connect().execute(
+            rows = self._connect().execute(
                 "SELECT " + self._PROFILE_COLUMNS + " FROM network_fault_profiles "
-                "WHERE backend_id = ? AND vm_key = ? AND path_key <> ? AND state <> 'cleared' "
-                "ORDER BY created_at, profile_id LIMIT 1",
-                (backend_id, vm_key, path_key),
-            ).fetchone()
-        return self._profile_dict(row) if row is not None else None
+                "WHERE backend_id = ? AND path_key <> ? AND state <> 'cleared' "
+                "ORDER BY created_at, profile_id",
+                (backend_id, path_key),
+            ).fetchall()
+        wanted = canonical_vm_key(str(vm_key))
+        for row in rows:
+            values = self._profile_dict(row)
+            if canonical_vm_key(str(values["vm_key"])) == wanted:
+                return values
+        return None
 
     def profile_claim_path(
         self, backend_id: str, path_key: str, *, owner: str, acknowledge: bool,

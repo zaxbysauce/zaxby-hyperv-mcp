@@ -128,6 +128,14 @@ def _error_text(exc: BaseException) -> str:
     return f"network fault backend could not be reached: {type(exc).__name__}"
 
 
+def _canonical_vm_key(vm_key: str) -> str:
+    """Delegate to the store-layer canonicalizer (issue #180 reviews R2/R5):
+    ONE function normalizes caller hints, stored vm_key values, and configured
+    shared-VM lists, so the service and the store's conflict comparison can
+    never disagree on the normal form."""
+    return statestore.canonical_vm_key(vm_key)
+
+
 def _dict(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise NetworkFaultInvalid("profile must be an object", reason="invalid_bounds")
@@ -150,7 +158,11 @@ class NativeBandwidthBackend:
 
     def __init__(self, *, host: Any, shared_vms: Iterable[str] = ()) -> None:
         self.host = host
-        self.shared_vms = set(shared_vms)
+        # Review R2 (issue #180): configured identities canonicalize to the
+        # SAME normal form as canonicalized requests — a mixed-case native_vms
+        # entry must not silently lose shared-native exclusivity after the
+        # request hint is canonicalized.
+        self.shared_vms = {_canonical_vm_key(str(item)) for item in shared_vms}
         self._selected: dict[str, str] = {}
 
     def validate(self, desired: dict, *, request: FaultRequest) -> ValidatedProfile:
@@ -629,12 +641,36 @@ class NetworkFaultService:
             except leases.LeaseError:
                 pass
 
+    @staticmethod
+    def _canonicalize_vm_key(vm_key: str) -> str:
+        return _canonical_vm_key(vm_key)
+
+    @staticmethod
+    def _profile_matches_vm(profile: NetworkFaultProfile, vm_key: str) -> bool:
+        # Issue #180 AC3: removal-reconcile must process profiles whose
+        # stored vm_key diverges from the caller's hint instead of silently
+        # skipping them. A stored key matches canonically (case/whitespace
+        # normalized), and a guest row with an EMPTY stored key (a
+        # guest-scoped apply that omitted the VM target) is resolved from
+        # the path key's ":guest:" segment (windivert:guest:<guest_id>)
+        # case-insensitively. The aggregate then reflects the profile's
+        # real state, never a false CLEAN with a live profile.
+        if NetworkFaultService._canonicalize_vm_key(profile.vm_key) == vm_key:
+            return True
+        marker = ":guest:"
+        if marker in profile.path_key:
+            guest = profile.path_key.split(marker, 1)[1].split(":", 1)[0]
+            if NetworkFaultService._canonicalize_vm_key(guest) == vm_key:
+                return True
+        return False
+
     def apply(self, request: FaultRequest) -> NetworkFaultProfile:
         policy.require_destructive(self.cfg, CATEGORY, request.confirm, "apply network fault profile")
         backend = self.backends.get(request.backend_id)
         if backend is None:
             raise NetworkFaultDenied("backend is not registered", reason="unknown_backend")
         path_kind = getattr(backend, "path_kind", "vm")
+        request = replace(request, vm_key=self._canonicalize_vm_key(request.vm_key))
         if path_kind == "vm" and not request.vm_key:
             raise NetworkFaultInvalid("a VM-scoped backend requires a VM target", reason="invalid_target")
         if path_kind == "vm" and self._lifecycle_held(request.vm_key, request.owner):
@@ -647,6 +683,23 @@ class NetworkFaultService:
         request = replace(request, ttl_s=ttl_s)
         validated = backend.validate(dict(request.desired), request=request)
         if path_kind != "vm":
+            # Issue #180 AC3 (review R4, post-publication round 4): the
+            # attestation authorizes the TEMPLATE's guest while a caller-
+            # supplied VM hint would persist a DIFFERENT identity — apply,
+            # clear and reconcile must authorize ONE canonical guest. Reject
+            # a nonempty hint that does not match the validated guest from
+            # the path key; an omitted hint stays empty (the documented
+            # reachable population — reconcile resolves it from the path
+            # segment).
+            marker = ":guest:"
+            if marker in validated.path_key:
+                template_guest = self._canonicalize_vm_key(
+                    validated.path_key.split(marker, 1)[1].split(":", 1)[0])
+                if request.vm_key and request.vm_key != template_guest:
+                    raise NetworkFaultInvalid(
+                        "the supplied VM reference does not match the guest "
+                        "template's attested guest identity",
+                        reason="invalid_target")
             # A guest-scoped apply gets the same early lifecycle gate a
             # VM-scoped apply gets: resolve the VM from the validated path
             # key (the ":guest:" segment names the VM; listener keys resolve
@@ -776,9 +829,14 @@ class NetworkFaultService:
         ttl_s = int(row["ttl_s"])
         shared_native = (
             backend_id == NativeBandwidthBackend.backend_id
-            and str(row["vm_key"]) in getattr(backend, "shared_vms", ()))
+            and _canonical_vm_key(str(row["vm_key"])) in getattr(backend, "shared_vms", ()))
         lease_key = (
-            f"native_hyperv_bandwidth:vm:{row['vm_key']}" if shared_native else "")
+            # Review R2 (round 2): the shared-native lease key is the
+            # CANONICAL identity — a legacy padded/mixed-case stored row must
+            # take the same VM-level lease as newly canonicalized applies,
+            # never a second lease key derived from its raw stored spelling.
+            f"native_hyperv_bandwidth:vm:{_canonical_vm_key(str(row['vm_key']))}"
+            if shared_native else "")
         lease_id = self._path_lease(path_key, owner, ttl_s, lease_key=lease_key)
         try:
             claim = self._store().profile_claim_path(backend_id, path_key, owner=owner,
@@ -1057,7 +1115,8 @@ class NetworkFaultService:
         return touched
 
     def reconcile(self, vm_guid: str) -> str:
-        rows = self.status(vm_key=vm_guid)
+        vm_key = self._canonicalize_vm_key(vm_guid)
+        rows = [p for p in self.status() if self._profile_matches_vm(p, vm_key)]
         if not rows:
             return agent_isolation.CLEAN
         unresolved = False
