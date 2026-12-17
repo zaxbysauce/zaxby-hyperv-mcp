@@ -28,6 +28,13 @@ from hyperv_mcp import leases, networkfault, policy, statestore
 from hyperv_mcp.config import Config
 
 VM = "e953c649-1234-5678-9abc-def012345678"
+GUEST_1 = "aabbccdd-1234-4abc-8def-0123456789ab"
+GUEST_2 = "22222222-2222-4222-8222-222222222222"
+GUEST_3 = "33333333-3333-4333-8333-333333333333"
+GUEST_4 = "44444444-4444-4444-8444-444444444444"
+GUEST_5 = "55555555-5555-4555-8555-555555555555"
+GUEST_A = GUEST_1
+VM_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 OWNER = "agent-a"
 OWNER_B = "agent-b"
 OWNER_C = "agent-c"
@@ -149,22 +156,22 @@ def _templates():
     """The operator-owned divert template manifest."""
     return {
         TPL_SHARED: networkfault.WinDivertTemplate(
-            template_id=TPL_SHARED, guest_id="guest-1",
+            template_id=TPL_SHARED, guest_id=GUEST_1,
             fixture_id="synthetic-vb", bounded=True, approved=True,
             shared_guest=True),
         TPL_ISOLATED: networkfault.WinDivertTemplate(
-            template_id=TPL_ISOLATED, guest_id="guest-2",
+            template_id=TPL_ISOLATED, guest_id=GUEST_2,
             fixture_id="synthetic-vb", bounded=True, approved=True,
             shared_guest=False),
         TPL_REBOOT: networkfault.WinDivertTemplate(
-            template_id=TPL_REBOOT, guest_id="guest-3",
+            template_id=TPL_REBOOT, guest_id=GUEST_3,
             fixture_id="synthetic-vb", bounded=True, approved=True,
             shared_guest=False),
         TPL_BROAD: networkfault.WinDivertTemplate(
-            template_id=TPL_BROAD, guest_id="guest-4",
+            template_id=TPL_BROAD, guest_id=GUEST_4,
             fixture_id="", bounded=False, approved=True, shared_guest=False),
         TPL_UNAPPROVED: networkfault.WinDivertTemplate(
-            template_id=TPL_UNAPPROVED, guest_id="guest-5",
+            template_id=TPL_UNAPPROVED, guest_id=GUEST_5,
             fixture_id="", bounded=True, approved=False, shared_guest=False),
     }
 
@@ -179,12 +186,15 @@ def _service(cfg, agent, *, templates=None):
 
 
 def _request(template_id, *, owner=OWNER, acknowledge=False, extra=None,
-             ttl_s=None, confirm=True):
+             ttl_s=None, confirm=True, vm_key=None):
     desired = {"template_id": template_id}
     if extra:
         desired.update(extra)
+    if vm_key is None:
+        templates = _templates()
+        vm_key = templates[template_id].guest_id if template_id in templates else VM
     return networkfault.FaultRequest(
-        backend_id="windivert", vm_key=VM, owner=owner, confirm=confirm,
+        backend_id="windivert", vm_key=vm_key, owner=owner, confirm=confirm,
         acknowledge=acknowledge, ttl_s=ttl_s, desired=desired)
 
 
@@ -344,6 +354,44 @@ def test_windivert_apply_is_fenced_and_readback_based(tmp_path, monkeypatch):
         leases.release(cfg, held[0].lease_id, OWNER_C)
 
 
+def test_windivert_rejects_vm_hint_for_a_different_attested_guest(
+        tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _service(cfg, _FakeAgent())
+
+    assert _refusal(service.apply, _request(TPL_SHARED, vm_key=VM_B)) == (
+        "NetworkFaultInvalid", "invalid_target")
+    assert store.profile_list(backend_id="windivert") == []
+
+
+def test_windivert_canonicalizes_matching_vm_hint(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _service(cfg, _FakeAgent())
+
+    profile = service.apply(_request(TPL_SHARED, vm_key=f"  {GUEST_A.upper()}  "))
+
+    assert profile.state == "applied"
+    assert profile.vm_key == GUEST_A
+    row = store.profile_by_path("windivert", f"windivert:guest:{GUEST_A}")
+    assert row is not None and row["vm_key"] == GUEST_A
+    assert row["vm_key"] == profile.vm_key == GUEST_A
+
+
+def test_windivert_accepts_empty_vm_hint(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    store = _clock_store(monkeypatch, cfg, _Clock())
+    service = _service(cfg, _FakeAgent())
+
+    profile = service.apply(_request(TPL_SHARED, vm_key=""))
+
+    assert profile.state == "applied"
+    assert profile.vm_key == ""
+    row = store.profile_by_path("windivert", f"windivert:guest:{GUEST_A}")
+    assert row is not None and row["vm_key"] == ""
+
+
 def test_windivert_shared_guest_requires_acknowledgement_and_isolated_guests_can_differ(
         tmp_path, monkeypatch):
     """AC16 — a shared guest carries ONE acknowledged profile with serialized
@@ -365,7 +413,10 @@ def test_windivert_shared_guest_requires_acknowledgement_and_isolated_guests_can
     assert len(agent.deployments) == deployments_before, (
         f"a refused shared-guest mutation must not deploy a filter, got "
         f"{agent.deployments[deployments_before:]}")
-    assert service.status(backend_id="windivert", vm_key=VM)[0].owner == OWNER, (
+    shared_before_takeover = service.status(backend_id="windivert", vm_key=GUEST_1)
+    assert len(shared_before_takeover) == 1
+    assert shared_before_takeover[0].owner == OWNER
+    assert shared_before_takeover[0].state == "applied", (
         "the refused second apply must not take the shared guest over")
 
     # (3) the acknowledged second agent takes the shared guest over.
@@ -377,22 +428,35 @@ def test_windivert_shared_guest_requires_acknowledgement_and_isolated_guests_can
     assert taken.generation > first.generation, (
         f"the takeover generation must advance, got {taken.generation} after "
         f"{first.generation}")
-    shared_rows = [p for p in service.status(backend_id="windivert", vm_key=VM)
-                   if p.path_key == first.path_key]
+    shared_rows = service.status(backend_id="windivert", vm_key=GUEST_1)
     assert len(shared_rows) == 1, (
         f"a shared guest must carry exactly one profile, got {shared_rows}")
+    assert shared_rows[0].path_key == first.path_key
+    assert shared_rows[0].owner == OWNER_B
+    assert shared_rows[0].state == "applied"
 
     # (4) separate guests carry different simultaneous profiles.
     other = service.apply(_request(TPL_ISOLATED, owner=OWNER_B))
+    isolated_rows = service.status(backend_id="windivert", vm_key=GUEST_2)
+    assert len(isolated_rows) == 1, (
+        f"an isolated guest must carry exactly one profile, got {isolated_rows}")
+    assert isolated_rows[0].path_key == other.path_key
+    assert isolated_rows[0].owner == OWNER_B
+    assert isolated_rows[0].state == "applied"
     assert other.path_key != taken.path_key, (
         "two separate guests must be two distinct paths")
     assert other.state == "applied", (
         f"the isolated guest profile must land applied, got {other.state!r}")
     assert other.effective["template_id"] == TPL_ISOLATED, (
         f"the isolated guest must carry its own template, got {other.effective}")
-    live = {p.path_key for p in service.status(backend_id="windivert")}
-    assert taken.path_key in live and other.path_key in live, (
-        f"both guest profiles must be recorded, got {sorted(live)}")
+    reboot_guest = service.apply(_request(TPL_REBOOT, owner=OWNER_C))
+    reboot_rows = service.status(backend_id="windivert", vm_key=GUEST_3)
+    assert len(reboot_rows) == 1, (
+        f"a third isolated guest must carry exactly one profile, got {reboot_rows}")
+    assert reboot_rows[0].path_key == reboot_guest.path_key
+    assert reboot_rows[0].owner == OWNER_C
+    assert reboot_rows[0].state == "applied"
+    assert reboot_guest.path_key not in {taken.path_key, other.path_key}
 
 
 def test_windivert_crash_reboot_and_unknown_state_fail_open_without_stale_clear(
@@ -427,7 +491,7 @@ def test_windivert_crash_reboot_and_unknown_state_fail_open_without_stale_clear(
     agent.filters.clear()
     clock.advance(150.0)
     service.expire()
-    after_reboot = [p for p in service.status(backend_id="windivert", vm_key=VM)
+    after_reboot = [p for p in service.status(backend_id="windivert", vm_key=GUEST_3)
                     if p.path_key == rebooted.path_key][0]
     assert after_reboot.state == "cleared", (
         f"a rebooted guest must be cleared from the readback, got "
@@ -460,7 +524,7 @@ def test_windivert_crash_reboot_and_unknown_state_fail_open_without_stale_clear(
     assert _refusal(service.clear, backend_id="windivert", path_key=taken.path_key,
                     owner=OWNER, generation=first.generation, confirm=True) == (
         "NetworkFaultConflict", "not_owner")
-    live = [p for p in service.status(backend_id="windivert", vm_key=VM)
+    live = [p for p in service.status(backend_id="windivert", vm_key=GUEST_1)
             if p.path_key == taken.path_key][0]
     assert live.state == "applied", (
         f"the newer generation must stay applied, got {live.state!r}")
