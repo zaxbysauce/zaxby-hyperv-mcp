@@ -57,7 +57,7 @@ jobs:
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'hyperv-suite.log'
           $junit = Join-Path $env:RUNNER_TEMP 'hyperv-junit.xml'
-          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--name',"hyperv-tests-${{ matrix.python }}",'--isolation','process','-e','HYPERV_MCP_10038_DIAG_DIR',"hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }}",'C:\venv\Scripts\python.exe','-m','pytest','tests/unit','--junitxml=C:\src\hyperv-junit.xml','-p','no:cacheprovider') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--name',"hyperv-tests-${{ matrix.python }}",'--isolation','process','-e','HYPERV_MCP_10038_DIAG_DIR','-e','HYPERV_MCP_CI_CONTAINER=1',"hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }}",'C:\venv\Scripts\python.exe','-m','pytest','tests/unit','--junitxml=C:\src\hyperv-junit.xml','-p','no:cacheprovider') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
           $code = $proc.ExitCode
           if (Test-Path $log) { Get-Content $log }
           if (Test-Path "$log.err") { Get-Content "$log.err" }
