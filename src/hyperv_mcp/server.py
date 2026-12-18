@@ -6815,6 +6815,29 @@ def _harden_tools(mcp: MCPServer) -> None:
 # entry points
 # ---------------------------------------------------------------------------
 
+def hyperv_evidence_run_verify(run_dir: str = "", *,
+                               admin: bool = False) -> dict:
+    """Verify a sealed evidence run directory (issue #159, read-only).
+
+    Re-derives every path digest and event fact from the run directory and the
+    durable admission records, then compares them with the committed verifier
+    reference. It never trusts the run directory's own manifest digest, and it
+    never writes to the run directory.
+
+    The caller identity is the authenticated agent context, never a
+    caller-supplied argument. ``admin`` is the local-CLI authority (the process
+    can already read the files); an unrestricted configuration is the server's
+    administrative bypass.
+
+    Args:
+        run_dir: Host directory of a previously sealed evidence run
+        admin: Local filesystem authority, used by the CLI entry point only
+    Returns: {ok, verified, run_id, manifest_digest, policy_version,
+        seal_generation, reasons}
+    """
+    return evidencejournal.verify_run(run_dir, admin=admin)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="hyperv-mcp", description="Hyper-V MCP server (stdio transport)"
@@ -6825,6 +6848,11 @@ def main(argv: list[str] | None = None) -> int:
         help="print the effective policy and credential configuration, plus "
              "runtime provenance (PowerShell probe, config digest, git "
              "revision), then exit",
+    )
+    parser.add_argument(
+        "--verify-evidence", metavar="RUN_DIR", default=None,
+        help="verify a sealed evidence run directory and exit (0 verified, "
+             "1 not verified)",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -6937,6 +6965,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config.sha256 {cfg.config_sha256}")
         print(f"git.revision {_git_revision()}")
         return 0
+
+    if ns.verify_evidence is not None:
+        # Issue #159: a fresh process can verify a sealed run without booting
+        # the Hyper-V machinery. The verifier store is resolved from the
+        # durable state-database path, and only JSON reaches stdout.
+        try:
+            cfg = Config.load()
+        except ConfigError as exc:
+            print(f"CONFIG ERROR: {exc}", file=sys.stderr)
+            return 2
+        evidencejournal.install(
+            get_config=lambda: cfg,
+            is_mutating=lambda name: False,
+            screenshot=lambda *a, **k: {},
+        )
+        try:
+            verdict = hyperv_evidence_run_verify(
+                ns.verify_evidence, admin=True)
+        finally:
+            evidencejournal.reset_for_tests()
+        print(json.dumps(verdict, indent=2, sort_keys=True))
+        return 0 if verdict.get("ok") else 1
 
     if ns.standalone:
         try:
