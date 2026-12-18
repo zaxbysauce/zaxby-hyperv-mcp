@@ -39,6 +39,9 @@ import io
 import json
 import math
 import os
+import select
+import socket
+import ssl
 import threading
 import time
 from typing import Any
@@ -258,6 +261,19 @@ def _release(outcome: dict[str, Any]) -> None:
     the flag, closes that socket, and never runs the request on it.
     """
     outcome["released"] = True
+    # Signal any TLS handshake that is still in flight. The handshake is
+    # driven nonblocking by the worker that OWNS the TLS socket, waiting on
+    # the socket OR this cancellation channel; the sticky flag plus the
+    # readable byte make the worker leave the wait and close its own socket.
+    # The release never closes a descriptor the worker owns, so there is no
+    # borrowed-fd close and no descriptor-reuse race.
+    outcome["cancelled"] = True
+    cancel_write = outcome.get("cancel_write")
+    if cancel_write is not None:
+        try:
+            cancel_write.send(b"\x01")
+        except Exception:  # noqa: BLE001 - a failed release must not raise
+            pass
     for stream in list(outcome.get("streams") or ()):
         try:
             stream.close()
@@ -270,6 +286,44 @@ def _release(outcome: dict[str, Any]) -> None:
         client.close()
     except Exception:  # noqa: BLE001 - a failed release must not raise
         pass
+
+
+def _wait_ready(read_socks: list, write_socks: list,
+                timeout: float) -> tuple[list, list]:
+    """Wait for readability/writability without the POSIX select(2) fd-range
+    limit. On POSIX (where select.poll exists) use poll(), which accepts any
+    valid descriptor; elsewhere fall back to select.select(). Returns
+    (ready_read, ready_write) lists of the same socket objects."""
+    if hasattr(select, "poll"):
+        # Windows typeshed does not declare select.poll's POLL* constants, so
+        # read them (and poll) through getattr; the hasattr guard above already
+        # guarantees they exist wherever this branch runs. Behaviour is
+        # unchanged — getattr returns the same module attributes, and a test
+        # that monkeypatches select.poll / select.POLL* is still observed here.
+        poll = getattr(select, "poll")  # noqa: B009
+        pollin = getattr(select, "POLLIN")  # noqa: B009
+        pollout = getattr(select, "POLLOUT")  # noqa: B009
+        pollerr = getattr(select, "POLLERR")  # noqa: B009
+        pollhup = getattr(select, "POLLHUP")  # noqa: B009
+        poller = poll()
+        for sock in read_socks:
+            poller.register(sock, pollin)
+        for sock in write_socks:
+            poller.register(sock, pollout)
+        events = dict(poller.poll(int(max(timeout, 0.0) * 1000)))
+        ready_r = [s for s in read_socks
+                   if events.get(s.fileno(), 0) &
+                   (pollin | pollerr | pollhup)]
+        # Terminal events (error/hangup) are actionable for a write interest
+        # too: poll can report them without POLLOUT, and ignoring them would
+        # spin until the deadline instead of letting do_handshake() surface the
+        # failure. Treat them as writable so the next SSL step raises promptly.
+        ready_w = [s for s in write_socks
+                   if events.get(s.fileno(), 0) &
+                   (pollout | pollerr | pollhup)]
+        return ready_r, ready_w
+    ready_r, ready_w, _ = select.select(read_socks, write_socks, [], timeout)
+    return ready_r, ready_w
 
 
 class _RecordingStream:
@@ -324,9 +378,107 @@ class _RecordingStream:
 
     def start_tls(self, ssl_context: Any, server_hostname: str | None = None,
                   timeout: float | None = None) -> Any:
-        upgraded = self._inner.start_tls(ssl_context, server_hostname,
-                                         timeout)
-        return self._record(upgraded)
+        outcome = self._outcome
+        raw = self._inner.get_extra_info("socket")
+        wrap = getattr(ssl_context, "wrap_socket", None)
+        if raw is None or wrap is None:
+            # No raw socket to drive nonblocking — a fake seam in a test, or
+            # a transport that hides the socket. Defer to the inner stream's
+            # own handshake and record the upgraded stream, exactly as before.
+            upgraded = self._inner.start_tls(ssl_context, server_hostname,
+                                             timeout)
+            return self._record(upgraded)
+
+        # Deferred handshake. Build the SSLSocket WITHOUT handshaking, then
+        # drive do_handshake() nonblocking, waking on TLS readiness OR on a
+        # cancellation channel the release signals. The worker that OWNS the
+        # TLS socket is the only one that closes it, so the release never
+        # touches a descriptor the worker owns (no borrowed-fd close, no
+        # descriptor-reuse race). Cancellation wins if both are ready.
+        cancel_read = cancel_write = None
+        tls = None
+        deadline = (time.monotonic() + timeout) if timeout else math.inf
+        try:
+            cancel_read, cancel_write = socket.socketpair()
+            outcome["cancel_read"] = cancel_read
+            outcome["cancel_write"] = cancel_write
+            tls = wrap(raw, server_hostname=server_hostname,
+                       do_handshake_on_connect=False)
+            tls.setblocking(False)
+
+            def _step():
+                # One do_handshake step: None when complete, True when the
+                # next byte must be READ, False when it must be WRITTEN.
+                try:
+                    tls.do_handshake()
+                except ssl.SSLWantReadError:
+                    return True
+                except ssl.SSLWantWriteError:
+                    return False
+                return None
+
+            want_read = _step()
+            while want_read is not None:
+                if outcome.get("cancelled") or outcome.get("released"):
+                    raise GrounderError(
+                        STATUS_TIMEOUT,
+                        "the grounding backend did not answer within the "
+                        "aggregate budget")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GrounderError(
+                        STATUS_TIMEOUT,
+                        "the grounding backend did not answer within the "
+                        "aggregate budget")
+                # cancel_read is only ever a READ interest, and tls is watched
+                # in exactly the direction the last SSL step asked for, so a
+                # slow or silent handshake sleeps instead of spinning.
+                read_set = [tls, cancel_read] if want_read else [cancel_read]
+                write_set = [] if want_read else [tls]
+                ready_r, ready_w = _wait_ready(
+                    read_set, write_set, min(remaining, 0.1))
+                if cancel_read in ready_r:
+                    raise GrounderError(
+                        STATUS_TIMEOUT,
+                        "the grounding backend did not answer within the "
+                        "aggregate budget")
+                if (want_read and tls in ready_r) or \
+                        ((not want_read) and tls in ready_w):
+                    want_read = _step()
+            tls.setblocking(True)
+            if timeout is not None:
+                tls.settimeout(timeout)
+        except BaseException:
+            # The worker owns the TLS socket: on any exit path it closes the
+            # socket it built, so the peer observes the close and the
+            # handshake cannot outlive the release. If setup failed before the
+            # TLS socket existed (e.g. socketpair() raised), close the already
+            # connected raw stream instead, mirroring httpcore2's own TLS-setup
+            # error path (SyncStream.start_tls closes self on error).
+            if tls is not None:
+                try:
+                    tls.close()
+                except Exception:  # noqa: BLE001 - a failed close is not fatal
+                    pass
+            else:
+                try:
+                    self._inner.close()
+                except Exception:  # noqa: BLE001 - a failed close is not fatal
+                    pass
+            raise
+        finally:
+            for chan in (cancel_read, cancel_write):
+                if chan is not None:
+                    try:
+                        chan.close()
+                    except Exception:  # noqa: BLE001 - a failed close is not fatal
+                        pass
+            outcome.pop("cancel_read", None)
+            outcome.pop("cancel_write", None)
+        # Return the same NetworkStream shape httpcore2's start_tls returns, so
+        # the HTTP/1.1 driver's timeout-bearing read/write and get_extra_info
+        # all work after a successful upgrade.
+        return self._record(self._inner.__class__(tls))
 
 
 class _ReleasingBackend:

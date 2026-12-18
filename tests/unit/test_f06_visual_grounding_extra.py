@@ -2638,3 +2638,730 @@ def test_a_backend_that_closes_during_the_tls_handshake_window_surfaces_a_classi
     assert alive is False, (
         "the abandoned grounding worker was still alive after the fast fail")
     server.close()
+
+
+def test_release_during_the_tls_handshake():
+    """AC1 (#186): a release armed WHILE the TLS handshake is in flight closes
+    the handshake socket by the release, not by the handshake's own timeout.
+
+    The handshake detaches the socket and the worker that runs it OWNS the TLS
+    socket. This check asserts the OBSERVABLE OUTCOME of the release — the peer
+    observes the connection closed, and the worker terminates in the same short
+    window with a release-driven refusal (not a successful upgrade and not its
+    own handshake timeout) — not the close mechanism, so it does not by itself
+    pin WHO closes the descriptor. It runs a real loopback TLS client against a
+    silent peer that has received the ClientHello and then says nothing, so the
+    client's handshake is genuinely in flight with a handshake timeout (30 s)
+    far longer than the observation window (5 s). The fixture fails at base (the
+    release reaches nothing live). It does NOT isolate the cancel channel: the
+    sticky released/cancelled flag wakes the worker even with the cancel byte
+    suppressed, so the sticky-flag wake path has its own dedicated test below
+    (the one that suppresses the cancel byte). RED at base, GREEN at the fix."""
+    import socket
+    import ssl
+
+    grounding = _grounding("extra release during the tls handshake")
+
+    peer_closed = threading.Event()
+    client_hello = threading.Event()
+    # Resource handles are declared up front so the finally block can clean up
+    # on EVERY failure path, not only the success path (C6/R1-B).
+    server = None
+    server_thread = None
+    raw = None
+    worker = None
+    outcome = None
+    conn_holder = []
+    conn_lock = threading.Lock()
+    port = None
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        # Publish the accepted connection under the lock so cleanup's drain and
+        # this append are serialized (R1).
+        with conn_lock:
+            conn_holder.append(conn)
+        try:
+            conn.settimeout(10.0)
+            if conn.recv(65536):
+                client_hello.set()
+            # Stay silent: the client's handshake never completes. Watch for
+            # the client side closing the connection (EOF or reset).
+            while not peer_closed.is_set():
+                try:
+                    more = conn.recv(65536)
+                except OSError:
+                    peer_closed.set()
+                    break
+                if not more:
+                    peer_closed.set()
+                    break
+                time.sleep(0.05)
+        except OSError:
+            peer_closed.set()
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    class _Inner:
+        """The minimal stream shape the seam needs: it exposes the raw socket
+        so the handshake can be driven nonblocking, and it has httpcore2's
+        blocking start_tls shape for the base path."""
+
+        def __init__(self, sock):
+            self._sock = sock
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+        def read(self, max_bytes, timeout=None):
+            return self._sock.recv(max_bytes)
+
+        def write(self, buffer, timeout=None):
+            self._sock.sendall(buffer)
+
+        def get_extra_info(self, info):
+            return self._sock if info == "socket" else None
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            # httpcore2's blocking shape, used only on the base path.
+            self._sock.settimeout(timeout)
+            return ssl_context.wrap_socket(self._sock,
+                                           server_hostname=server_hostname)
+
+    class _Backend:
+        def __init__(self, sock):
+            self._sock = sock
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None,
+                        socket_options=None):
+            return _Inner(self._sock)
+
+    result = {}
+
+    def run():
+        try:
+            stream.start_tls(context, "localhost", 30.0)
+            result["returned"] = True
+        except BaseException as exc:  # noqa: BLE001 - classified below
+            result["error"] = exc
+
+    try:
+        # A silent TLS peer: accept, read the ClientHello, then say nothing.
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        # Bound accept() so a blocked accept self-terminates even if the
+        # cleanup wake connection fails (R1 backstop, independent of the wake).
+        server.settimeout(5.0)
+        port = server.getsockname()[1]
+
+        server_thread = threading.Thread(target=serve, daemon=True)
+        server_thread.start()
+
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+
+        outcome = {}
+        backend = grounding._ReleasingBackend(_Backend(raw), outcome)
+        stream = backend.connect_tcp("127.0.0.1", port)
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        assert client_hello.wait(5.0), "the peer never received the ClientHello"
+
+        # The caller gives up WHILE the handshake is in flight.
+        grounding._release(outcome)
+
+        # DISCRIMINATING 1: the peer must observe the connection closed by the
+        # release, well before the 30 s handshake timeout or fixture cleanup.
+        assert peer_closed.wait(5.0), (
+            "the release did not close the handshake socket: the peer still "
+            "sees an open connection, so the socket outlives the budget until "
+            "the handshake's own timeout")
+
+        # DISCRIMINATING 2: the worker must terminate in the same short window
+        # with a release-driven refusal — not a successful upgrade, not its own
+        # handshake timeout.
+        worker.join(5.0)
+        assert not worker.is_alive(), (
+            "the abandoned worker outlived the release: the handshake was "
+            "ended by its own timeout, not by the release")
+        assert "error" in result and not result.get("returned"), (
+            "the handshake was not refused by the release")
+        assert isinstance(result["error"], grounding.GrounderError), \
+            result["error"]
+        assert result["error"].status == "timeout", result["error"]
+    finally:
+        peer_closed.set()
+        # Actively wake the worker on EVERY path (including an early failure
+        # before the mid-test release): the release re-arms the sticky flags,
+        # sends the cancel byte and closes the recorded streams, so a handshake
+        # still in flight cannot outlive the test (R1).
+        if outcome is not None:
+            grounding._release(outcome)
+        if server is not None:
+            # Explicitly wake a blocked accept() so the server thread can exit
+            # on every path: a best-effort connection is accepted by serve()
+            # and immediately closed, ending its peer loop (peer_closed is
+            # already set). Closing the listener alone is not a portable
+            # guarantee that a blocked accept() returns (R1).
+            if port is not None:
+                try:
+                    wake = socket.create_connection(("127.0.0.1", port),
+                                                    timeout=0.5)
+                    wake.close()
+                except OSError:
+                    pass
+            server.close()
+        # Reclaim accepted connections under the lock (R1 handoff). serve()
+        # also closes its own connection in its finally; this drain is the
+        # backup that unblocks a recv-blocked peer.
+        def _drain():
+            with conn_lock:
+                conns = list(conn_holder)
+                conn_holder.clear()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+        _drain()
+        if raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
+        # Join AND record both threads' liveness before raising, so a worker
+        # that fails to stop cannot skip the server-thread check (R1).
+        worker_alive = None
+        server_alive = None
+        if worker is not None and worker.ident is not None:
+            worker.join(5.0)
+            worker_alive = worker.is_alive()
+        if server_thread is not None and server_thread.ident is not None:
+            server_thread.join(6.0)
+            server_alive = server_thread.is_alive()
+        # serve() has exited by now, so any connection it published during the
+        # joins is reclaimed by a second drain (R1 ownership handoff).
+        _drain()
+        assert worker_alive is not True, "the handshake worker outlived cleanup"
+        assert server_alive is not True, "the server thread outlived cleanup"
+
+
+def test_a_successful_tls_upgrade_returns_a_usable_network_stream(tmp_path):
+    """PC-11 regression: after a successful deferred handshake the seam must
+    hand back the same NetworkStream shape httpcore2's start_tls returns, so the
+    HTTP/1.1 driver's timeout-bearing read/write and get_extra_info all work.
+
+    A real loopback TLS server completes the handshake and serves one response;
+    the client drives a full request over the upgraded stream. If start_tls
+    returned a bare SSLSocket instead, the timeout-bearing write/read below would
+    raise TypeError and get_extra_info would be absent."""
+    import socket
+    import ssl
+
+    # C14: the private httpcore2._backends.sync import is DELIBERATE — this test
+    # pins the REAL production NetworkStream type the seam must return, so it
+    # imports the concrete production class rather than a fake. The drift risk
+    # (httpcore2 renaming/moving the private module) is accepted and would fail
+    # this test loudly, which is the point: a silent type change must be caught.
+    from httpcore2._backends.sync import SyncStream
+
+    grounding = _grounding("extra successful tls upgrade stream")
+
+    cert = _TLS_CERT
+    key = _TLS_KEY
+    server = None
+    server_thread = None
+    raw = None
+    upgraded = None
+    conn_lock = threading.Lock()
+    conn_holder = []
+    port = None
+    try:
+        context_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        # C8: the PEM dir is the pytest tmp_path fixture, never a TEMP fallback
+        # that could land in the checkout when TEMP is unset.
+        cert_path = tmp_path / "cert.pem"
+        key_path = tmp_path / "key.pem"
+        cert_path.write_text(cert, encoding="ascii")
+        key_path.write_text(key, encoding="ascii")
+        context_server.load_cert_chain(str(cert_path), str(key_path))
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        # Bounded accept so a blocked accept() cannot outlive cleanup (R1).
+        server.settimeout(5.0)
+
+        def serve():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn_lock:
+                conn_holder.append(conn)
+            try:
+                tls = context_server.wrap_socket(conn, server_side=True)
+                tls.settimeout(10.0)
+                tls.recv(65536)
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                    b"Content-Type: application/json\r\n\r\n{}")
+                tls.close()
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        server_thread = threading.Thread(target=serve, daemon=True)
+        server_thread.start()
+
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+
+        class _Backend:
+            def connect_tcp(self, host, port, timeout=None, local_address=None,
+                            socket_options=None):
+                # The production inner stream is a real httpcore2 SyncStream,
+                # so the seam's deferred path returns SyncStream(tls) — the
+                # actual production NetworkStream type, not a fake.
+                return SyncStream(raw)
+
+        outcome = {}
+        backend = grounding._ReleasingBackend(_Backend(), outcome)
+        stream = backend.connect_tcp("127.0.0.1", port)
+
+        context_client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context_client.check_hostname = False
+        context_client.verify_mode = ssl.CERT_NONE
+
+        upgraded = stream.start_tls(context_client, "localhost", 10.0)
+
+        # The upgraded stream must be the production httpcore2 SyncStream, with
+        # timeout-bearing write/read and get_extra_info working after upgrade.
+        assert isinstance(upgraded, SyncStream), type(upgraded)
+        assert upgraded.get_extra_info("socket") is not None
+        upgraded.write(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", timeout=5.0)
+        response = upgraded.read(65536, timeout=5.0)
+        assert b"200 OK" in response, response
+    finally:
+        if upgraded is not None:
+            try:
+                upgraded.close()
+            except OSError:
+                pass
+        if raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
+        # Wake a blocked accept() and close the listener (R1).
+        if server is not None:
+            if port is not None:
+                try:
+                    wake = socket.create_connection(("127.0.0.1", port),
+                                                    timeout=0.5)
+                    wake.close()
+                except OSError:
+                    pass
+            server.close()
+        # Reclaim the accepted connection under the lock (R1).
+        def _drain():
+            with conn_lock:
+                conns = list(conn_holder)
+                conn_holder.clear()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+        _drain()
+        if server_thread is not None and server_thread.ident is not None:
+            server_thread.join(6.0)
+            assert not server_thread.is_alive(), (
+                "the successful-upgrade server thread outlived cleanup: the "
+                "accept/handshake thread was not bounded or unblocked")
+        _drain()
+
+
+def test_start_tls_falls_back_when_context_lacks_wrap_socket():
+    """PC-8: isolate the wrap-is-None arm of the fallback. With a PRESENT raw
+    socket but a context that lacks wrap_socket, start_tls must defer to the
+    inner stream's own start_tls instead of taking the deferred path."""
+    import socket
+
+    grounding = _grounding("extra fallback no wrap_socket")
+    a, b = socket.socketpair()
+
+    class _FakeInner:
+        def __init__(self, sock):
+            self._sock = sock
+            self.called = False
+
+        def get_extra_info(self, info):
+            return self._sock if info == "socket" else None
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            self.called = True
+            return "upgraded"
+
+        def close(self):
+            pass
+
+    inner = _FakeInner(a)
+    outcome = {}
+    stream = grounding._RecordingStream(inner, outcome)
+
+    class _NoWrap:
+        pass  # a context without wrap_socket
+
+    try:
+        result = stream.start_tls(_NoWrap(), "host", 1.0)
+        assert inner.called, (
+            "fallback to inner.start_tls was not taken when wrap_socket is "
+            "absent")
+        assert result == "upgraded"
+        assert "cancel_read" not in outcome and "cancel_write" not in outcome
+    finally:
+        # C13: the socketpair is closed on EVERY path, so a failed assertion
+        # does not retain the descriptors (production closes them in finally).
+        a.close()
+        b.close()
+
+
+def test_wait_ready_reports_write_terminal_event():
+    """R4 regression: a socket reporting a terminal poll event (POLLERR or
+    POLLHUP) WITHOUT POLLOUT/POLLIN must still be reported actionable on BOTH
+    the write and the read mask, so the handshake advances or fails promptly
+    instead of spinning. Each terminal bit is injected independently, so a
+    mutation removing POLLERR or POLLHUP from either mask makes this fail."""
+    import select as _select
+    import socket as _socket
+
+    grounding = _grounding("extra wait ready write terminal event")
+    if not hasattr(grounding, "_wait_ready"):
+        import pytest
+        pytest.skip("_wait_ready exists only in the fix; base has no poll path")
+    a, b = _socket.socketpair()
+    # select.poll and the POLL* constants are POSIX-only; install a fake poll
+    # plus the constants so _wait_ready takes the poll path on every platform,
+    # then restore whatever was there before.
+    poll_constants = {"POLLIN": 0x001, "POLLOUT": 0x004, "POLLERR": 0x008,
+                      "POLLHUP": 0x010, "POLLNVAL": 0x020}
+    saved = {}
+    for name, value in poll_constants.items():
+        saved[name] = getattr(_select, name, None)
+        if not hasattr(_select, name):
+            setattr(_select, name, value)
+    real_poll = getattr(_select, "poll", None)
+
+    # Inject each terminal bit independently so a mutation dropping POLLERR or
+    # POLLHUP from either mask is caught. The earlier fixture returned only
+    # POLLERR, so a dropped POLLHUP was invisible (C17).
+    current = {"terminal": _select.POLLERR}
+
+    class _FakePoll:
+        def register(self, fd, events):
+            pass
+
+        def poll(self, timeout):
+            # Terminal event on the write-interest socket, no POLLOUT/POLLIN.
+            return [(a.fileno(), current["terminal"])]
+
+    _select.poll = _FakePoll
+    try:
+        for terminal in (_select.POLLERR, _select.POLLHUP):
+            current["terminal"] = terminal
+            ready_r, ready_w = grounding._wait_ready([a], [a], 0.1)
+            assert a in ready_w, (
+                f"write-interest terminal event {terminal:#05x} not actionable")
+            # C17: the READ mask must treat the same terminal event as
+            # actionable too.
+            assert a in ready_r, (
+                f"read-interest terminal event {terminal:#05x} not actionable")
+    finally:
+        if real_poll is not None:
+            _select.poll = real_poll
+        else:
+            try:
+                del _select.poll
+            except AttributeError:
+                pass
+        for name, original in saved.items():
+            if original is None:
+                try:
+                    delattr(_select, name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(_select, name, original)
+        a.close()
+        b.close()
+
+
+def test_start_tls_falls_back_when_raw_socket_is_none():
+    """C18: isolate the raw-is-None arm of the start_tls fallback. With a
+    context that HAS wrap_socket but a stream whose get_extra_info('socket')
+    is None, start_tls must defer to the inner stream's own start_tls instead
+    of the deferred path — no socketpair, no cancel channel, no TLS socket.
+    The sibling fallback test covers the wrap-is-None arm; this pins the other
+    arm of the same `raw is None or wrap is None` guard in isolation."""
+    grounding = _grounding("extra fallback no raw socket")
+
+    class _FakeInner:
+        def __init__(self):
+            self.called = False
+
+        def get_extra_info(self, info):
+            return None  # no raw socket to drive nonblocking
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            self.called = True
+            return "upgraded"
+
+        def close(self):
+            pass
+
+    class _HasWrap:
+        def wrap_socket(self, sock, **kwargs):
+            return object()
+
+    inner = _FakeInner()
+    outcome = {}
+    stream = grounding._RecordingStream(inner, outcome)
+
+    result = stream.start_tls(_HasWrap(), "host", 1.0)
+    assert inner.called, (
+        "fallback to inner.start_tls was not taken when the raw socket is None")
+    assert result == "upgraded"
+    assert "cancel_read" not in outcome and "cancel_write" not in outcome
+
+
+def test_release_wakes_the_handshake_worker_without_the_cancel_byte():
+    """C16/C9: isolate the cancel channel. With the cancel-byte send SUPPRESSED
+    (only the sticky released/cancelled flags set), the handshake worker must
+    still wake and terminate with the release-driven refusal — the sticky flag
+    checked at the top of the handshake loop is sufficient on its own. If that
+    flag check were removed, the worker would spin to its own 30 s handshake
+    timeout and this 5 s window would expire with the worker still alive. C1
+    does NOT pin this: it passes with the cancel byte suppressed too."""
+    import socket
+    import ssl
+
+    grounding = _grounding("extra cancel channel isolation")
+
+    real_release = grounding._release
+
+    def release_no_cancel(outcome):
+        # _release WITHOUT the cancel-byte send: sticky flags + stream/client
+        # close only. The cancel channel is never signalled.
+        outcome["released"] = True
+        outcome["cancelled"] = True
+        for stream in list(outcome.get("streams") or ()):
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001 - a failed close is not fatal
+                pass
+        client = outcome.get("client")
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - a failed close is not fatal
+                pass
+
+    server = None
+    server_thread = None
+    raw = None
+    worker = None
+    outcome = None
+    conn_holder = []
+    conn_lock = threading.Lock()
+    port = None
+    peer_closed = threading.Event()
+    client_hello = threading.Event()
+
+    def serve():
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        # Publish the accepted connection under the lock so cleanup's drain and
+        # this append are serialized (R1).
+        with conn_lock:
+            conn_holder.append(conn)
+        try:
+            conn.settimeout(10.0)
+            if conn.recv(65536):
+                client_hello.set()
+            while not peer_closed.is_set():
+                try:
+                    more = conn.recv(65536)
+                except OSError:
+                    peer_closed.set()
+                    break
+                if not more:
+                    peer_closed.set()
+                    break
+                time.sleep(0.05)
+        except OSError:
+            peer_closed.set()
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    class _Inner:
+        def __init__(self, sock):
+            self._sock = sock
+
+        def close(self):
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+        def read(self, max_bytes, timeout=None):
+            return self._sock.recv(max_bytes)
+
+        def write(self, buffer, timeout=None):
+            self._sock.sendall(buffer)
+
+        def get_extra_info(self, info):
+            return self._sock if info == "socket" else None
+
+        def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            self._sock.settimeout(timeout)
+            return ssl_context.wrap_socket(self._sock,
+                                           server_hostname=server_hostname)
+
+    class _Backend:
+        def __init__(self, sock):
+            self._sock = sock
+
+        def connect_tcp(self, host, port, timeout=None, local_address=None,
+                        socket_options=None):
+            return _Inner(self._sock)
+
+    result = {}
+
+    def run():
+        try:
+            stream.start_tls(context, "localhost", 30.0)
+            result["returned"] = True
+        except BaseException as exc:  # noqa: BLE001 - classified below
+            result["error"] = exc
+
+    grounding._release = release_no_cancel
+    try:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        # Bound accept() so a blocked accept self-terminates even if the
+        # cleanup wake connection fails (R1 backstop, independent of the wake).
+        server.settimeout(5.0)
+        port = server.getsockname()[1]
+        server_thread = threading.Thread(target=serve, daemon=True)
+        server_thread.start()
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+        outcome = {}
+        backend = grounding._ReleasingBackend(_Backend(raw), outcome)
+        stream = backend.connect_tcp("127.0.0.1", port)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        assert client_hello.wait(5.0), "the peer never received the ClientHello"
+
+        # Release WITHOUT the cancel byte: only the sticky flags are set.
+        grounding._release(outcome)
+
+        worker.join(5.0)
+        assert not worker.is_alive(), (
+            "the worker did not wake on the sticky flag alone: the cancel "
+            "channel is load-bearing, or the flag check was removed")
+        assert "error" in result and not result.get("returned"), (
+            "the handshake was not refused by the release")
+        assert isinstance(result["error"], grounding.GrounderError), \
+            result["error"]
+        assert result["error"].status == "timeout", result["error"]
+    finally:
+        grounding._release = real_release
+        peer_closed.set()
+        # Actively wake the worker on EVERY path with the REAL release (cancel
+        # byte included), so even the no-sticky-check mutant cannot leave the
+        # worker sitting in its 30 s handshake after cleanup returns (R1).
+        if outcome is not None:
+            grounding._release(outcome)
+        if server is not None:
+            # Explicitly wake a blocked accept() so the server thread can exit
+            # on every path: a best-effort connection is accepted by serve()
+            # and immediately closed, ending its peer loop (peer_closed is
+            # already set). Closing the listener alone is not a portable
+            # guarantee that a blocked accept() returns (R1).
+            if port is not None:
+                try:
+                    wake = socket.create_connection(("127.0.0.1", port),
+                                                    timeout=0.5)
+                    wake.close()
+                except OSError:
+                    pass
+            server.close()
+        # Reclaim accepted connections under the lock (R1 handoff). serve()
+        # also closes its own connection in its finally; this drain is the
+        # backup that unblocks a recv-blocked peer.
+        def _drain():
+            with conn_lock:
+                conns = list(conn_holder)
+                conn_holder.clear()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+        _drain()
+        if raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
+        # Join AND record both threads' liveness before raising, so a worker
+        # that fails to stop cannot skip the server-thread check (R1).
+        worker_alive = None
+        server_alive = None
+        if worker is not None and worker.ident is not None:
+            worker.join(5.0)
+            worker_alive = worker.is_alive()
+        if server_thread is not None and server_thread.ident is not None:
+            server_thread.join(6.0)
+            server_alive = server_thread.is_alive()
+        # serve() has exited by now, so any connection it published during the
+        # joins is reclaimed by a second drain (R1 ownership handoff).
+        _drain()
+        assert worker_alive is not True, "the handshake worker outlived cleanup"
+        assert server_alive is not True, "the server thread outlived cleanup"
