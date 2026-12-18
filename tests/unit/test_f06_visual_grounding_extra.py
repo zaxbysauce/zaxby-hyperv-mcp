@@ -2891,6 +2891,9 @@ def test_a_successful_tls_upgrade_returns_a_usable_network_stream(tmp_path):
     server_thread = None
     raw = None
     upgraded = None
+    conn_lock = threading.Lock()
+    conn_holder = []
+    port = None
     try:
         context_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         # C8: the PEM dir is the pytest tmp_path fixture, never a TEMP fallback
@@ -2906,12 +2909,16 @@ def test_a_successful_tls_upgrade_returns_a_usable_network_stream(tmp_path):
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         port = server.getsockname()[1]
+        # Bounded accept so a blocked accept() cannot outlive cleanup (R1).
+        server.settimeout(5.0)
 
         def serve():
             try:
                 conn, _ = server.accept()
             except OSError:
                 return
+            with conn_lock:
+                conn_holder.append(conn)
             try:
                 tls = context_server.wrap_socket(conn, server_side=True)
                 tls.settimeout(10.0)
@@ -2922,6 +2929,11 @@ def test_a_successful_tls_upgrade_returns_a_usable_network_stream(tmp_path):
                 tls.close()
             except OSError:
                 pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
         server_thread = threading.Thread(target=serve, daemon=True)
         server_thread.start()
@@ -2964,10 +2976,34 @@ def test_a_successful_tls_upgrade_returns_a_usable_network_stream(tmp_path):
                 raw.close()
             except OSError:
                 pass
+        # Wake a blocked accept() and close the listener (R1).
         if server is not None:
+            if port is not None:
+                try:
+                    wake = socket.create_connection(("127.0.0.1", port),
+                                                    timeout=0.5)
+                    wake.close()
+                except OSError:
+                    pass
             server.close()
-        if server_thread is not None:
-            server_thread.join(2.0)
+        # Reclaim the accepted connection under the lock (R1).
+        def _drain():
+            with conn_lock:
+                conns = list(conn_holder)
+                conn_holder.clear()
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+        _drain()
+        if server_thread is not None and server_thread.ident is not None:
+            server_thread.join(6.0)
+            assert not server_thread.is_alive(), (
+                "the successful-upgrade server thread outlived cleanup: the "
+                "accept/handshake thread was not bounded or unblocked")
+        _drain()
 
 
 def test_start_tls_falls_back_when_context_lacks_wrap_socket():
