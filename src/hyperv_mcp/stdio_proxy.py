@@ -70,15 +70,17 @@ PROXY_ERROR_CODE = -32000
 # on the POST path.
 UPSTREAM_CONNECT_TIMEOUT_S = 5.0
 UPSTREAM_WRITE_TIMEOUT_S = 30.0
-# One budget for the WHOLE auto-start (spawn + listen wait): the 30 s in
+# One budget for the WHOLE auto-start (spawn + listen wait): the 60 s in
 # the README and the operator message is a wall-clock deadline, not per-phase.
 # Auto-start budget. Measured basis (issue #71): a spawned streamable-HTTP
 # controller accepts connections in ~1.1 s idle and 2.2-3.9 s under CPU load
 # (dev box, 3/3 runs each); the WMI fallback leg adds a PowerShell/CIM hop on
-# top. 30 s is ~8x the loaded worst case; the previous 15 s had under 4x and
-# expired on loaded hosts. Every budget-expiry exit names the OBSERVED wait
-# and the controller log path (_autostart_timeout_message).
-AUTOSTART_WAIT_S = 30.0
+# top. Under process-isolated Windows containers the WMI leg is the only job
+# escape that yields a controller which OUTLIVES the client, and its bind can
+# be slow under runner load, so the budget is widened to 60 s (~15x the loaded
+# worst case). Every budget-expiry exit names the OBSERVED wait and the
+# controller log path (_autostart_timeout_message).
+AUTOSTART_WAIT_S = 60.0
 LISTEN_PROBE_TIMEOUT_S = 0.5
 # The controller log resets when it outgrows this (bounded retention; a
 # detached controller's stderr is unbounded by nature).
@@ -462,31 +464,11 @@ def ensure_controller(cfg) -> None:
         "                             capture_output=True, text=True)",
         "        if not (run.stdout or '').strip().endswith('wmi'):",
         "            raise SystemExit('WMI spawn failed: ' + (run.stderr or run.stdout or '')[-300:])",
-        "        import socket as _sock, time as _time",
-        "        def _controller_up():",
-        "            try:",
-        "                with _sock.create_connection((host, int(port)), timeout=0.5):",
-        "                    return True",
-        "            except OSError:",
-        "                return False",
-        "        _up_deadline = _time.monotonic() + 15.0",
-        "        while _time.monotonic() < _up_deadline and not _controller_up():",
-        "            _time.sleep(0.25)",
-        "        if not _controller_up():",
-        "            # Win32_Process.Create can return a PID yet yield no",
-        "            # in-container listener under process isolation; fall back",
-        "            # to a plain in-job controller that definitely listens here",
-        "            # (it dies with the client — acceptable when the escape",
-        "            # legs cannot run inside the container).",
-        "            try:",
-        "                subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,",
-        "                                 stderr=subprocess.STDOUT, env=dict(os.environ),",
-        "                                 creationflags=134218248)",
-        "            except OSError:",
-        "                pass",
-        "            _up_deadline = _time.monotonic() + 6.0",
-        "            while _time.monotonic() < _up_deadline and not _controller_up():",
-        "                _time.sleep(0.25)",
+        "        # No in-job fallback here: under process isolation the WMI leg",
+        "        # is the only escape that yields a controller that OUTLIVES the",
+        "        # client, and a plain in-job child would bind the port first then",
+        "        # die with the client. The parent's port-wait budget (one full",
+        "        # AUTOSTART_WAIT_S) is what gives the WMI controller time to bind.",
         "        print('wmi')",
     ])
     try:
