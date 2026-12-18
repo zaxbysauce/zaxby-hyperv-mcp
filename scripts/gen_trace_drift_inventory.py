@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import difflib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -91,6 +92,17 @@ _LEDGER_SKELETON = (
 )
 
 
+def _bash() -> str:
+    """Portable bash resolution: PATH first (containers, MinGit), then the
+    native GitHub-runner install. A hardcoded absolute path breaks every
+    non-native environment (Windows Server Core containers keep Git under
+    C:/Tools)."""
+    found = shutil.which("bash")
+    if found:
+        return found
+    return r"C:\Program Files\Git\bin\bash.exe"
+
+
 def _verifier() -> str:
     """Pick the repro-check.sh that can read every local manifest.
 
@@ -112,7 +124,7 @@ def _verifier() -> str:
 def _verify(slug: str) -> tuple[int, str]:
     try:
         proc = subprocess.run(
-            [r"C:\Program Files\Git\bin\bash.exe", _verifier(), "verify-checkpoint", "--slug", slug],
+            [_bash(), _verifier(), "verify-checkpoint", "--slug", slug],
             cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=120,
         )

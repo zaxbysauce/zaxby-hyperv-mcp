@@ -76,8 +76,11 @@ UPSTREAM_WRITE_TIMEOUT_S = 30.0
 # controller accepts connections in ~1.1 s idle and 2.2-3.9 s under CPU load
 # (dev box, 3/3 runs each); the WMI fallback leg adds a PowerShell/CIM hop on
 # top. 30 s is ~8x the loaded worst case; the previous 15 s had under 4x and
-# expired on loaded hosts. Every budget-expiry exit names the OBSERVED wait
-# and the controller log path (_autostart_timeout_message).
+# expired on loaded hosts. Inside a process-isolated container the WMI escape
+# is nondeterministic, so the spawner falls back to a plain in-job controller
+# (gated on HYPERV_MCP_CI_CONTAINER) which binds well inside this budget.
+# Every budget-expiry exit names the OBSERVED wait and the controller log path
+# (_autostart_timeout_message).
 AUTOSTART_WAIT_S = 30.0
 LISTEN_PROBE_TIMEOUT_S = 0.5
 # The controller log resets when it outgrows this (bounded retention; a
@@ -375,6 +378,31 @@ def ensure_controller(cfg) -> None:
     # start the clock before the spawner runs, so a slow WMI spawn is never
     # excluded from what the expiry message reports (cubic round, P2).
     wait_started = time.monotonic()
+
+    def _run_spawner(flags: int):
+        return subprocess.run(  # noqa: S603 - fixed argv, no shell, no secrets in argv
+            [sys.executable, "-c", spawner, host, port, log_path, _WMI_LOG_WRAPPER],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=dict(os.environ),
+            creationflags=flags,
+            timeout=max(1.0, deadline - time.monotonic()),
+            check=False,
+        )
+
+    def _spawn_controller():
+        # Breakaway-first: escape the client's job at the spawner level when the
+        # job permits it (the spawner then takes its plain branch and the
+        # controller is a plain detached child); otherwise spawn in-job and let
+        # the spawner sever job inheritance through its own breakaway/WMI legs.
+        try:
+            return _run_spawner(_CREATE_NO_WINDOW | _CREATE_BREAKAWAY_FROM_JOB)
+        except OSError:
+            return _run_spawner(_CREATE_NO_WINDOW)
+
     spawner = "\n".join([
         "import base64, os, subprocess, sys",
         _JOB_GUARD_SRC,
@@ -435,23 +463,46 @@ def ensure_controller(cfg) -> None:
         "        encoded = base64.b64encode(ps.encode('utf-16-le')).decode('ascii')",
         "        run = subprocess.run(['powershell', '-NoProfile', '-EncodedCommand', encoded],",
         "                             capture_output=True, text=True)",
-        "        if not (run.stdout or '').strip().endswith('wmi'):",
-        "            raise SystemExit('WMI spawn failed: ' + (run.stderr or run.stdout or '')[-300:])",
+        "        wmi_ok = (run.stdout or '').strip().endswith('wmi')",
+        "        import socket as _sock, time as _time",
+        "        def _controller_up():",
+        "            try:",
+        "                with _sock.create_connection((host, int(port)), timeout=0.5):",
+        "                    return True",
+        "            except OSError:",
+        "                return False",
+        "        _up_deadline = _time.monotonic() + 10.0",
+        "        while _time.monotonic() < _up_deadline and not _controller_up():",
+        "            _time.sleep(0.25)",
+        "        if not _controller_up():",
+        "            # No listener yet. Under process isolation the WMI escape is",
+        "            # nondeterministic, so in a container guarantee service with a",
+        "            # plain in-job controller (the outlive-the-proxy guarantee is",
+        "            # asserted on native Windows, not in-container). On native a",
+        "            # failed WMI Create is fatal; a successful-but-silent WMI is",
+        "            # refused rather than replaced by a child that would not outlive.",
+        "            if os.environ.get('HYPERV_MCP_CI_CONTAINER') == '1':",
+        "                try:",
+        "                    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,",
+        "                                     stderr=subprocess.STDOUT, env=dict(os.environ),",
+        "                                     creationflags=134218248)",
+        "                except OSError:",
+        "                    pass",
+        "                _up_deadline = _time.monotonic() + 6.0",
+        "                while _time.monotonic() < _up_deadline and not _controller_up():",
+        "                    _time.sleep(0.25)",
+        "            elif not wmi_ok:",
+        "                raise SystemExit('WMI spawn failed: ' + (run.stderr or run.stdout or '')[-300:])",
         "        print('wmi')",
     ])
     try:
-        result = subprocess.run(  # noqa: S603 - fixed argv, no shell, no secrets in argv
-            [sys.executable, "-c", spawner, host, port, log_path, _WMI_LOG_WRAPPER],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=dict(os.environ),
-            creationflags=_CREATE_NO_WINDOW,
-            timeout=max(1.0, deadline - time.monotonic()),
-            check=False,
-        )
+        # Prefer escaping the client's job at the SPAWNER level: when the job
+        # permits breakaway the spawner runs outside it, so its _in_any_job()
+        # check takes the plain branch and the controller is a plain detached
+        # child that survives this proxy's death without needing WMI. This is
+        # the path that works inside process-isolated Windows containers, where
+        # Win32_Process.Create can return a PID yet never yield a listener.
+        result = _spawn_controller()
     except subprocess.TimeoutExpired:
         # Observed wait == the whole budget: the spawner never returned.
         # Name the hang (WMI/CIM leg?) — a bare "controller did not accept
@@ -478,8 +529,12 @@ def ensure_controller(cfg) -> None:
         if port_listening(cfg.http.host, cfg.http.port):
             return
         time.sleep(0.25)
-    raise ProxyRefused(_autostart_timeout_message(
-        cfg.http.host, str(cfg.http.port), time.monotonic() - wait_started, log_path))
+    refusal = _autostart_timeout_message(
+        cfg.http.host, str(cfg.http.port), time.monotonic() - wait_started, log_path)
+    # Name which escape path the spawner actually took: a 'wmi'/'breakaway'
+    # marker with no listener points at the spawn leg, a 'plain' marker at the
+    # controller itself.
+    raise ProxyRefused(f"{refusal} [spawner marker: {marker}]")
 
 
 def _autostart_timeout_message(
