@@ -469,7 +469,7 @@ def ensure_controller(cfg) -> None:
         "                    return True",
         "            except OSError:",
         "                return False",
-        "        _up_deadline = _time.monotonic() + 6.0",
+        "        _up_deadline = _time.monotonic() + 15.0",
         "        while _time.monotonic() < _up_deadline and not _controller_up():",
         "            _time.sleep(0.25)",
         "        if not _controller_up():",
