@@ -6537,6 +6537,18 @@ def _harden_tools(mcp: MCPServer) -> None:
             # exactly one journal line. No-op (None) when no run is open.
             jtok = (evidencejournal.begin(name, arguments or {})
                     if evidencejournal.has_any_open_run() else None)
+            if jtok is not None and jtok.refusal:
+                # Issue #159: no durable admission record could be reserved.
+                # Refuse BEFORE admission, operation rows, send-intent or the
+                # body. No journal line is written: there is no event identity
+                # to cite, and an uncitable line would wedge the seal.
+                return errors.failure_result({
+                    "ok": False,
+                    "error": f"evidence admission refused: {jtok.refusal}",
+                    "error_class": "evidence_admission_refused",
+                    "retryable": True,
+                    "retry_after_ms": 1000,
+                })
             if unknown:
                 shown = ", ".join(unknown[:8]) + (", ..." if len(unknown) > 8 else "")
                 message = (
@@ -6982,7 +6994,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         try:
             verdict = hyperv_evidence_run_verify(
-                ns.verify_evidence, admin=True)
+                ns.verify_evidence, admin=bool(cfg.unrestricted))
+        except Exception as exc:  # noqa: BLE001 - the CLI always answers JSON
+            verdict = {"ok": False, "verified": False, "run_id": "",
+                       "manifest_digest": "",
+                       "reasons": [f"verification raised: {exc}"]}
         finally:
             evidencejournal.reset_for_tests()
         print(json.dumps(verdict, indent=2, sort_keys=True))

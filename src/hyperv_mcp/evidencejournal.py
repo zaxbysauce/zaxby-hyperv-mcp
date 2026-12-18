@@ -899,8 +899,9 @@ def _check_events(cfg: Any, run_id: str,
         if bool(line.get("dispatched")) != (eid in dispatched):
             reasons.append(f"dispatch fact for {eid} contradicts its record")
         record = resolved.get(eid)
-        if record is not None and str(line.get("outcome")) != str(
-                record.get("outcome")):
+        if record is None:
+            reasons.append(f"event {eid} has no outcome record")
+        elif str(line.get("outcome")) != str(record.get("outcome")):
             reasons.append(f"outcome fact for {eid} contradicts its record")
     duplicates = sorted({e for e in seen if seen.count(e) > 1})
     if duplicates:
@@ -945,15 +946,13 @@ def _result_from_seal(cfg: Any, run_doc: dict, seal: dict) -> dict:
     }
 
 
-def _seal_and_publish(run: _Run, token: str) -> dict:
+def _seal_and_publish(run_id: str, run_dir: Path, token: str) -> dict:
     """Verify the bundle independently, commit once, then publish.
 
     Raises evidenceverify.Incomplete when the bundle cannot be certified, and
     lets commit/final-record failures propagate to the caller.
     """
     cfg = _get_config()
-    run_id = run.run_id
-    run_dir = run.run_dir
     manifest_path = run_dir / "manifest.json"
     seal = evidenceverify.read_seal(cfg, run_id)
     if seal is not None:
@@ -1031,6 +1030,46 @@ def _recover_sealed(cfg: Any, run_id: str, run_dir: Path, seal: dict) -> dict:
                 "error_class": "evidence_finalize_failed", "retryable": True}
 
 
+def _recover_pending(cfg: Any, doc: dict, agent: str | None) -> dict:
+    """Fresh-process finalizer for a run whose close never completed.
+
+    The in-memory registry is gone after a restart, so the admission records
+    on disk are the witnesses: verify them, commit the seal exactly once, and
+    publish. Admission for this run stays closed.
+    """
+    run_id = str(doc.get("run_id") or "")
+    run_dir = Path(str(doc.get("run_dir") or ""))
+    token = uuid.uuid4().hex
+    if not evidenceverify.take_close_claim(cfg, run_id, token):
+        final = evidenceverify.wait_for_final(cfg, run_id, timeout=10.0)
+        if final is not None:
+            return final
+        return {"ok": False, "error": "another finalizer is active",
+                "error_class": "finalize_in_progress", "retryable": True,
+                "retry_after_ms": 1000}
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat.start()
+    try:
+        seal = evidenceverify.read_seal(cfg, run_id)
+        if seal is not None:
+            return _recover_sealed(cfg, run_id, run_dir, seal)
+        result = _seal_and_publish(run_id, run_dir, token)
+        evidenceverify.write_final(cfg, run_id, result)
+        evidenceverify.release_root(cfg, run_dir, run_id)
+        return result
+    except evidenceverify.Incomplete as exc:
+        return {"ok": False, "verified": False, "run_id": run_id,
+                "error": "; ".join(exc.reasons),
+                "error_class": "evidence_incomplete", "reasons": exc.reasons}
+    except Exception as exc:  # noqa: BLE001 - a retry can finish it
+        return {"ok": False, "run_id": run_id,
+                "error": f"evidence recovery failed: {exc}",
+                "error_class": "evidence_finalize_failed", "retryable": True}
+    finally:
+        heartbeat.stop()
+        evidenceverify.release_close_claim(cfg, run_id, token)
+
+
 def stop_run(run_id: str, *, agent: str | None = None) -> dict:
     """Close an evidence run through ONE durable finalizer.
 
@@ -1058,9 +1097,7 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         if seal is not None:
             return _recover_sealed(
                 cfg, run_id, Path(str(doc.get("run_dir") or "")), seal)
-        return {"ok": False, "error": "the run is not finalized",
-                "error_class": "finalize_in_progress", "retryable": True,
-                "retry_after_ms": 1000}
+        return _recover_pending(cfg, doc, ag)
     if run.agent != ag:
         return {"ok": False, "error": f"unknown run_id {run_id!r}",
                 "error_class": "invalid"}
@@ -1104,7 +1141,7 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         if not evidenceverify.claim_is_current(cfg, run_id, token):
             return {"ok": False, "error": "the finalizer claim was taken over",
                     "error_class": "finalize_in_progress", "retryable": True}
-        result = _seal_and_publish(run, token)
+        result = _seal_and_publish(run_id, run.run_dir, token)
         if video:
             result.update(video)
         evidenceverify.write_final(cfg, run_id, result)

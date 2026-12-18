@@ -2124,6 +2124,17 @@ def tasks_extension(
             # one line (begin no-ops with no runs open).
             jtok = (evidencejournal.begin(params.name, arguments)
                     if evidencejournal.has_any_open_run() else None)
+            if jtok is not None and jtok.refusal:
+                # Issue #159: refuse before the gate, operation rows,
+                # send-intent or the body when the durable admission record
+                # cannot be reserved. No line is written (no event identity).
+                return errors.failure_result({
+                    "ok": False,
+                    "error": f"evidence admission refused: {jtok.refusal}",
+                    "error_class": "evidence_admission_refused",
+                    "retryable": True,
+                    "retry_after_ms": 1000,
+                })
             try:
                 env, reset = gate_fn(params.name, arguments)
             except Exception:

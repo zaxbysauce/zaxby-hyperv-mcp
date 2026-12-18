@@ -315,6 +315,20 @@ def _by_event(directory: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+def bad_records(cfg: Any, run_id: str) -> list[str]:
+    """Record files that exist but cannot be parsed. Never silently dropped."""
+    bad: list[str] = []
+    rdir = _run_dir(cfg, run_id)
+    for sub in ("admission", "dispatch", "outcome", "failures"):
+        directory = rdir / sub
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            if _read_json(path) is None:
+                bad.append(f"{sub}/{path.name}")
+    return bad
+
+
 def admissions(cfg: Any, run_id: str) -> dict[str, dict[str, Any]]:
     return _by_event(_run_dir(cfg, run_id) / "admission")
 
@@ -526,14 +540,17 @@ def _journal_path(run_dir: Path) -> Path:
 
 
 def journal_lines(run_dir: Path) -> list[dict[str, Any]]:
-    """Parse the journal; a malformed line is an incomplete bundle, not a skip."""
+    """Parse the journal; a malformed or undecodable line is an incomplete
+    bundle, not a skip."""
     path = _journal_path(run_dir)
     if not path.is_file():
         return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Incomplete([f"journal is unreadable or not UTF-8: {exc}"]) from exc
     out: list[dict[str, Any]] = []
-    for number, raw in enumerate(
-        path.read_text(encoding="utf-8").splitlines(), start=1
-    ):
+    for number, raw in enumerate(text.splitlines(), start=1):
         if not raw.strip():
             continue
         try:
@@ -622,6 +639,19 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
         lines = journal_lines(run_dir)
     except Incomplete as exc:
         return _verdict(False, run_id, digest, reasons + exc.reasons)
+    # The committed reference is the acceptance anchor: the journal must
+    # carry exactly its event set, and a policy we do not know cannot be
+    # called verified.
+    seal_ids = sorted(str(e) for e in seal.get("event_ids") or [])
+    line_ids = sorted(str(line.get("event_id") or "") for line in lines)
+    if seal_ids != line_ids:
+        reasons.append("journal event ids do not match the committed reference")
+    policy = str(seal.get("policy_version") or "")
+    if policy != POLICY_VERSION:
+        reasons.append(f"unknown verifier policy version {policy!r}")
+    bad = bad_records(cfg, run_id)
+    if bad:
+        reasons.append("malformed verifier records: " + ", ".join(bad))
     reasons.extend(_event_reasons(cfg, run_id, lines))
     verdict = _verdict(not reasons, run_id, digest, reasons)
     verdict["seal_generation"] = int(seal.get("seal_generation") or 0)
@@ -649,9 +679,9 @@ def _event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[s
                 f"dispatch fact for {eid} contradicts the admission record"
             )
         outcome = resolved.get(eid)
-        if outcome is not None and str(line.get("outcome")) != str(
-            outcome.get("outcome")
-        ):
+        if outcome is None:
+            reasons.append(f"journal event {eid} has no outcome record")
+        elif str(line.get("outcome")) != str(outcome.get("outcome")):
             reasons.append(f"outcome fact for {eid} contradicts its record")
     duplicates = sorted({e for e in seen if seen.count(e) > 1})
     if duplicates:
