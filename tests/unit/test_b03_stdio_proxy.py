@@ -872,7 +872,7 @@ def test_default_mode_autostarts_controller_when_absent(tmp_path):
         # outlive guarantee is asserted on native Windows only. The container
         # still verifies the controller auto-starts and serves the call (the
         # envelope-ok assertion above); the in-job fallback guarantees the port.
-        if not os.environ.get("HYPERV_MCP_CI_CONTAINER"):
+        if os.environ.get("HYPERV_MCP_CI_CONTAINER") != "1":
             assert listening, (
                 f"the configured port {port} must still be listening after the "
                 "auto-started controller serves the call (the controller must "

@@ -75,6 +75,14 @@ while time.monotonic() < deadline:
         time.sleep(0.25)
 print("direct controller listening:", listening, "poll:", proc.poll())
 if not listening and proc.stdout is not None:
+    # Terminate first so the pipe reaches EOF; read() alone would block on a
+    # controller that stays alive without ever listening (and this probe runs
+    # before the suite with no step-level timeout).
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001 - diagnostic
+        proc.kill()
     print("direct controller output:", repr(proc.stdout.read()[:1500]))
 proc.terminate()
 try:
