@@ -8,6 +8,10 @@ verifier's own trust boundaries, written after the review that found them.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -214,3 +218,45 @@ def test_reservation_refusal_prevents_body_through_real_guard(tmp_path, monkeypa
     stopped = _call(mcp, "hyperv_evidence_run_stop",
                     {"run_id": start["run_id"]})
     assert stopped.get("ok") is True, stopped
+
+
+def test_cli_verifies_agent_owned_run_in_restricted_mode(tmp_path):
+    """The real --verify-evidence entry point works for a named owner under a
+    restricted configuration (the CLI is the local filesystem authority)."""
+    cfg = Config(unrestricted=False, host_write_roots=[str(tmp_path)],
+                 state_db_path=str(tmp_path / "state.db"))
+    ej.install(get_config=lambda: cfg, is_mutating=lambda name: True,
+               screenshot=lambda *a, **k: {})
+    run_dir = tmp_path / "cli-owned-run"
+    started = ej.start_run(str(run_dir), ["vm1"], agent="local-cli")
+    assert started.get("ok") is True, started
+    tok = ej.begin("hyperv_console_press_key", {"vm_name": "vm1", "key": "enter"},
+                   agent="local-cli")
+    ej.arm(tok)
+    ej.finish(tok, {"ok": True})
+    stopped = ej.stop_run(started["run_id"], agent="local-cli")
+    assert stopped.get("ok") is True, stopped
+
+    sub_temp = tmp_path / "sub-temp"
+    sub_temp.mkdir()
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in ("HYPERV_MCP_CONFIG", "PYTHONPATH")}
+    env.update({
+        "PYTHONPATH": str(repo_root / "src"),
+        "HYPERV_MCP_STATE_DB": str(tmp_path / "state.db"),
+        "LOCALAPPDATA": str(tmp_path),
+        "TEMP": str(sub_temp),
+        "TMP": str(sub_temp),
+    })
+    proc = subprocess.run(
+        [sys.executable, "-m", "hyperv_mcp.server",
+         "--verify-evidence", str(run_dir)],
+        env=env, capture_output=True, text=True, timeout=90,
+        cwd=str(repo_root))
+    assert proc.returncode == 0, (
+        "the restricted-mode CLI must verify an agent-owned run; "
+        f"exit={proc.returncode} stderr={proc.stderr[-400:]!r} "
+        f"stdout={proc.stdout[-400:]!r}")
+    doc = json.loads(proc.stdout)
+    assert doc.get("verified") is True, doc
