@@ -1152,10 +1152,17 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         evidenceverify.release_root(cfg, run.run_dir, run_id)
         return result
     except evidenceverify.Incomplete as exc:
+        # The durable admission records stay for a retry (a later close takes
+        # the fresh-process path), but the in-memory entry must not count
+        # against the open-run cap forever (final-critic FC-1).
+        with _RUNS_LOCK:
+            _RUNS.pop(run_id, None)
         return {"ok": False, "verified": False, "run_id": run_id,
                 "error": "; ".join(exc.reasons),
                 "error_class": "evidence_incomplete", "reasons": exc.reasons}
-    except Exception as exc:  # noqa: BLE001 - keep the run recoverable
+    except Exception as exc:  # noqa: BLE001 - the durable records allow a retry
+        with _RUNS_LOCK:
+            _RUNS.pop(run_id, None)
         return {"ok": False, "run_id": run_id,
                 "error": f"evidence finalization failed: {exc}",
                 "error_class": "evidence_finalize_failed", "retryable": True}

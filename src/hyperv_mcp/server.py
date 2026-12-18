@@ -2230,11 +2230,17 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         hyperv_evidence_run_stop writes a SHA-256 manifest over every file in
         the directory (and, with video=true and ffmpeg available, assembles
         the frames into an MP4 with per-step action markers first, so the
-        manifest covers the video too). With no open run the whole journal
-        surface is a no-op: tool behavior is byte-identical to before.
+        manifest covers the video too). The manifest is sealed only after an
+        independent verifier re-derives every digest and event fact, and the
+        accepted reference is committed outside the run directory. With no
+        open run the whole journal surface is a no-op: tool behavior is
+        byte-identical to before.
 
         run_dir is gated by host_write policy; the journal only ever writes
-        inside it.
+        inside it. A run_dir that already holds ANY entry (an interrupted
+        run's journal, frames, markers, manifest or video) is refused before
+        anything is created: reuse would let a new manifest certify an old
+        run's artifacts.
 
         Args:
             run_dir: Host directory for the run (must be under host_write_roots)
@@ -2257,16 +2263,22 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         """Close an evidence run (issue #131).
 
         Drains in-flight journaled calls (bounded), optionally assembles the
-        MP4, then writes manifest.json whose SHA-256 entries match every file
-        in the run directory — reviewers can prove a cited receipt was not
-        edited after the run. The run_id belongs to the agent that opened it
-        (a foreign run_id answers unknown, mirroring the job/relay ownership
-        rule).
+        MP4, then independently verifies the bundle and publishes manifest.json
+        atomically; its SHA-256 entries match every file in the run directory
+        and its digest is committed outside it - reviewers can prove a cited
+        receipt was not edited after the run. The run_id belongs to the agent
+        that opened it (a foreign run_id answers unknown, mirroring the
+        job/relay ownership rule). A second close returns the same final
+        result; a close that cannot verify stays retryable against the same
+        admission set.
 
         Args:
             run_id: The id returned by hyperv_evidence_run_start
-        Returns: {ok, run_id, manifest, files, video?} or
-            {ok: false, error, error_class}
+        Returns: {ok, verified, run_id, manifest, manifest_path,
+            manifest_digest, policy_version, seal_generation, files, video?} or
+            {ok: false, error, error_class} - `evidence_incomplete` when the
+            bundle cannot be certified, `finalize_in_progress` when another
+            finalizer owns the close.
         """
         with _audit("hyperv_evidence_run_stop", "", "evidence") as op:
             result = evidencejournal.stop_run(run_id)
@@ -6993,8 +7005,11 @@ def main(argv: list[str] | None = None) -> int:
             screenshot=lambda *a, **k: {},
         )
         try:
+            # The CLI is the local filesystem principal that can already read
+            # the bundle, so it carries local admin authority; the in-process
+            # MCP reader stays owner-scoped (final-critic FC-2).
             verdict = hyperv_evidence_run_verify(
-                ns.verify_evidence, admin=bool(cfg.unrestricted))
+                ns.verify_evidence, admin=True)
         except Exception as exc:  # noqa: BLE001 - the CLI always answers JSON
             verdict = {"ok": False, "verified": False, "run_id": "",
                        "manifest_digest": "",

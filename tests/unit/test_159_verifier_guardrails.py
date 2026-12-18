@@ -129,3 +129,88 @@ def test_fresh_process_finalizer_recovers_staged_seal(tmp_path, monkeypatch):
     assert (run_dir / "manifest.json").is_file()
     again = ej.stop_run(run_id)
     assert again.get("manifest_digest") == recovered.get("manifest_digest")
+
+
+def test_incomplete_closes_do_not_exhaust_the_open_run_cap(tmp_path):
+    """A failed close must not keep counting against _MAX_OPEN_RUNS forever."""
+    cfg = _cfg(tmp_path)
+    _install(cfg)
+    for index in range(ej._MAX_OPEN_RUNS):
+        run_dir = tmp_path / f"cap-{index}"
+        started = ej.start_run(str(run_dir), ["vm1"])
+        assert started.get("ok") is True, started
+        tok = ej.begin("hyperv_console_press_key",
+                       {"vm_name": "vm1", "key": "enter"})
+        assert tok is not None
+        with ej._RUNS_LOCK:
+            run = ej._RUNS[started["run_id"]]
+        run.journal_path.unlink(missing_ok=True)
+        run.journal_path.mkdir()
+        ej.finish(tok, {"ok": True})
+        out = ej.stop_run(started["run_id"])
+        assert out.get("ok") is not True, out
+    assert not ej._RUNS, f"failed closes leaked registry entries: {list(ej._RUNS)}"
+    again = ej.start_run(str(tmp_path / "cap-after"), ["vm1"])
+    assert again.get("ok") is True, again
+
+
+def test_verify_authorization_is_owner_scoped_and_cli_is_admin(tmp_path):
+    """A foreign caller is refused before artifact reads; the CLI authority wins."""
+    cfg = _cfg(tmp_path)
+    cfg = Config(unrestricted=False, host_write_roots=[str(tmp_path)],
+                 state_db_path=str(tmp_path / "state.db"))
+    ej.install(get_config=lambda: cfg, is_mutating=lambda name: True,
+               screenshot=lambda *a, **k: {})
+    run_dir = tmp_path / "owned-run"
+    started = ej.start_run(str(run_dir), ["vm1"], agent="local-cli")
+    assert started.get("ok") is True, started
+    tok = ej.begin("hyperv_console_press_key", {"vm_name": "vm1", "key": "enter"},
+                   agent="local-cli")
+    ej.arm(tok)
+    ej.finish(tok, {"ok": True})
+    stopped = ej.stop_run(started["run_id"], agent="local-cli")
+    assert stopped.get("ok") is True, stopped
+
+    foreign = ej.verify_run(str(run_dir))
+    assert foreign.get("verified") is not True, foreign
+    assert any("owner" in r.lower() for r in foreign.get("reasons") or []), foreign
+    cli = ej.verify_run(str(run_dir), admin=True)
+    assert cli.get("verified") is True, cli
+
+
+def test_reservation_refusal_prevents_body_through_real_guard(tmp_path, monkeypatch):
+    """AC1's refusal half on the real MCP guard: no body, no journal line."""
+    from test_159b_evidence_durability import _boot, _call, _stub_ps
+
+    from hyperv_mcp import console
+
+    mod = _boot(tmp_path)
+    _stub_ps(monkeypatch)
+    mcp = mod.get_mcp()
+    run_dir = tmp_path / "refusal-run"
+    start = _call(mcp, "hyperv_evidence_run_start",
+                  {"run_dir": str(run_dir), "vms": ["vm1"]})
+    assert start.get("ok") is True, start
+
+    def _fail(*a, **k):
+        raise OSError("injected reservation failure")
+
+    # Patch the module object the journal actually calls, not a fresh import.
+    monkeypatch.setattr(ej.evidenceverify, "reserve_event", _fail)
+    body_calls: list[str] = []
+    real_press = console.press_key
+
+    def _counting(*a, **k):
+        body_calls.append("press_key")
+        return real_press(*a, **k)
+
+    monkeypatch.setattr(console, "press_key", _counting)
+    out = _call(mcp, "hyperv_console_press_key",
+                {"vm_name": "vm1", "key": "enter"})
+    assert out.get("error_class") == "evidence_admission_refused", out
+    assert body_calls == [], f"the body ran despite the refusal: {body_calls}"
+    assert not (run_dir / "journal.jsonl").exists(), (
+        "a refused reservation must not write a journal line")
+    stopped = _call(mcp, "hyperv_evidence_run_stop",
+                    {"run_id": start["run_id"]})
+    assert stopped.get("ok") is True, stopped

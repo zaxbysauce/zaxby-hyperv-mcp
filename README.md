@@ -150,7 +150,9 @@ transports (in-process embedders driving `call_tool` directly keep anyio's
 - **`--verify-evidence RUN_DIR`:** re-derive a sealed evidence run's manifest
   and event facts against the committed verifier reference and print the JSON
   verdict (exit 0 verified, 1 not verified). It never boots the Hyper-V
-  machinery and never writes to the run directory.
+  machinery and never writes to the run directory. The CLI verifies as the
+  local filesystem principal (it can already read the bundle); the in-process
+  MCP reader remains owner-scoped. A configuration error exits 2.
 
 ### 0.4.0 breaking changes
 
