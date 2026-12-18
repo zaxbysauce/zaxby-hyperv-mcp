@@ -498,8 +498,12 @@ def ensure_controller(cfg) -> None:
         if port_listening(cfg.http.host, cfg.http.port):
             return
         time.sleep(0.25)
-    raise ProxyRefused(_autostart_timeout_message(
-        cfg.http.host, str(cfg.http.port), time.monotonic() - wait_started, log_path))
+    refusal = _autostart_timeout_message(
+        cfg.http.host, str(cfg.http.port), time.monotonic() - wait_started, log_path)
+    # Name which escape path the spawner actually took: a 'wmi'/'breakaway'
+    # marker with no listener points at the spawn leg, a 'plain' marker at the
+    # controller itself.
+    raise ProxyRefused(f"{refusal} [spawner marker: {marker}]")
 
 
 def _autostart_timeout_message(
