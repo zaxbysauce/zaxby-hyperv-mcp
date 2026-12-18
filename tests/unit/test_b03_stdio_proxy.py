@@ -52,9 +52,12 @@ TOKEN_B = "sentinel-ac4-agent-b-7c22"
 
 # The proxy contract answers outstanding client request ids within 10 s;
 # whole-session drivers get a wider bound so the 10 s contract stays the
-# discriminating assertion and the 120 s pytest timeout stays far away.
+# discriminating assertion and the 120 s pytest timeout stays far away. The
+# session bound must exceed the full auto-start budget (AUTOSTART_WAIT_S = 30)
+# plus process-startup / initialize / round-trip overhead, so a permitted slow
+# auto-start is not cancelled by the test timer before its own budget expires.
 REQUEST_DEADLINE_S = 10.0
-SESSION_DEADLINE_S = 30.0
+SESSION_DEADLINE_S = 45.0
 
 
 # ---------------------------------------------------------------------------
