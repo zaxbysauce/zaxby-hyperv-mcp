@@ -147,6 +147,12 @@ transports (in-process embedders driving `call_tool` directly keep anyio's
   Use it for disposable single-agent work.
 - **`--check-env`:** unchanged (prints policy/provenance, exits; never
   contacts or starts a controller).
+- **`--verify-evidence RUN_DIR`:** re-derive a sealed evidence run's manifest
+  and event facts against the committed verifier reference and print the JSON
+  verdict (exit 0 verified, 1 not verified). It never boots the Hyper-V
+  machinery and never writes to the run directory. The CLI verifies as the
+  local filesystem principal (it can already read the bundle); the in-process
+  MCP reader remains owner-scoped. A configuration error exits 2.
 
 ### 0.4.0 breaking changes
 
@@ -980,7 +986,8 @@ pip install -e ".[wmi]"   # adds pywin32 on Windows
 ```
 
 Console scripts: `hyperv-mcp` (default: proxy to the shared controller;
-`--proxy URL`, `--standalone`, `--version`, `--check-env`) and
+`--proxy URL`, `--standalone`, `--version`, `--check-env`,
+`--verify-evidence RUN_DIR`) and
 `hyperv-mcp-http` (streamable-http controller; `--install-logon-task`,
 `--uninstall-logon-task`). `python -m hyperv_mcp` also works.
 
