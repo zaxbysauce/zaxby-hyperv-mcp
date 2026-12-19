@@ -2227,8 +2227,10 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         text; credentials never serialized), its raw result (secrets scrubbed),
         the frames captured immediately before and after it (saved under
         run_dir/frames with their pixel-only frame hashes), and timestamps.
-        hyperv_evidence_run_stop writes a SHA-256 manifest over every file in
-        the directory (and, with video=true and ffmpeg available, assembles
+        hyperv_evidence_run_stop writes a SHA-256 manifest over every regular,
+        non-link file in the directory except the manifest itself and the
+        verifier's reserved temp namespace (disclosed in the close result,
+        never deleted) (and, with video=true and ffmpeg available, assembles
         the frames into an MP4 with per-step action markers first, so the
         manifest covers the video too). The manifest is sealed only after an
         independent verifier re-derives every digest and event fact, and the
@@ -2237,10 +2239,11 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         byte-identical to before.
 
         run_dir is gated by host_write policy; the journal only ever writes
-        inside it. A run_dir that already holds ANY entry (an interrupted
-        run's journal, frames, markers, manifest or video) is refused before
-        anything is created: reuse would let a new manifest certify an old
-        run's artifacts.
+        inside it, while the independent verifier store lives outside it (under
+        the durable state database's directory). A run_dir that already holds
+        ANY entry (an interrupted run's journal, frames, markers, manifest or
+        video) is refused before anything is created: reuse would let a new
+        manifest certify an old run's artifacts.
 
         Args:
             run_dir: Host directory for the run (must be under host_write_roots)
@@ -2264,13 +2267,18 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
 
         Drains in-flight journaled calls (bounded), optionally assembles the
         MP4, then independently verifies the bundle and publishes manifest.json
-        atomically; its SHA-256 entries match every file in the run directory
-        and its digest is committed outside it - reviewers can prove a cited
-        receipt was not edited after the run. The run_id belongs to the agent
+        atomically; its SHA-256 entries match every regular, non-link file in
+        the run directory except the manifest itself and the verifier's
+        reserved temp namespace (disclosed in the result, never deleted), and
+        its digest is committed outside it
+        - reviewers can prove a cited receipt was not edited after the run. The
+        run_id belongs to the agent
         that opened it (a foreign run_id answers unknown, mirroring the
         job/relay ownership rule). A second close returns the same final
         result; a close that cannot verify stays retryable against the same
-        admission set.
+        admission set. Admission stays closed permanently once a close begins;
+        a bounded drain timeout answers `journal_drain_timeout` and a later
+        retry finishes the close after the bound calls settle.
 
         Args:
             run_id: The id returned by hyperv_evidence_run_start
@@ -6866,7 +6874,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="hyperv-mcp", description="Hyper-V MCP server (stdio transport)"
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument(
+        # --v/--ver stay exact aliases: the new --verify-evidence would
+        # otherwise make the old abbreviations ambiguous (review F-012).
+        "--version", "--ver", "--v", action="version",
+        version=f"%(prog)s {VERSION}",
+    )
     parser.add_argument(
         "--check-env", action="store_true",
         help="print the effective policy and credential configuration, plus "
@@ -6892,6 +6905,14 @@ def main(argv: list[str] | None = None) -> int:
              "controller; coordination state stays per-process",
     )
     ns = parser.parse_args(argv)
+
+    if ns.verify_evidence is not None and (
+            ns.check_env or ns.standalone or ns.proxy):
+        # An explicit mode must never be silently dropped by another one
+        # (review F-012 / subprocess-platform-verify-argparse).
+        parser.error(
+            "--verify-evidence cannot be combined with --check-env, "
+            "--standalone or --proxy")
 
     if ns.check_env:
         try:
@@ -7015,7 +7036,7 @@ def main(argv: list[str] | None = None) -> int:
                        "manifest_digest": "",
                        "reasons": [f"verification raised: {exc}"]}
         finally:
-            evidencejournal.reset_for_tests()
+            evidencejournal.shutdown()
         print(json.dumps(verdict, indent=2, sort_keys=True))
         return 0 if verdict.get("ok") else 1
 

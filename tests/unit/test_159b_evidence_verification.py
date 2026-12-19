@@ -25,7 +25,7 @@ Surfaces: hyperv_mcp.evidencejournal (start_run / begin / arm / finish /
 stop_run) plus the intended fresh-reader surface
 ``server.hyperv_evidence_run_verify(run_dir: str) -> dict`` returning at least
 {ok, verified, run_id, manifest_digest, reasons}. Internal seams used, each
-named at its use: install(), pathlib.Path.read_bytes for the deterministic
+named at its use: install(), pathlib.Path.open for the deterministic
 unreadable-file simulation, and the verifier's commit function for the AC7
 crash window (discovered by name, see _find_commit_seams).
 Host-free: tmp_path only, no PowerShell, no ffmpeg, no network.
@@ -212,14 +212,14 @@ def test_c4_unreadable_artifact_not_certified(tmp_path, monkeypatch):
 
     blocked = run_dir / "artifact.bin"
     blocked.write_bytes(b"evidence-bytes")
-    original = Path.read_bytes
+    original = Path.open
 
-    def _read_bytes(self):
+    def _open(self, *args, **kwargs):
         if self.name == "artifact.bin":
             raise PermissionError(13, "simulated unreadable artifact", str(self))
-        return original(self)
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    monkeypatch.setattr(Path, "open", _open)
     stopped = ej.stop_run(started["run_id"])
     assert stopped.get("ok") is not True, (
         "stop must not report a complete result when a run artifact is "
@@ -586,19 +586,19 @@ def test_c6_fresh_reader_accepts_intact_rejects_tampered(tmp_path):
 
         # unreadable file: every digest recomputation fails
         _restore(run_dir, backup)
-        original = Path.read_bytes
+        original = Path.open
         fail = {"on": True}
 
-        def _read_bytes(self):
+        def _open(self, *args, **kwargs):
             if fail["on"] and self.name == journal.name:
                 raise PermissionError(13, "simulated unreadable", str(self))
-            return original(self)
+            return original(self, *args, **kwargs)
 
         try:
-            Path.read_bytes = _read_bytes
+            Path.open = _open
             out = verify(str(run_dir))
         finally:
-            Path.read_bytes = original
+            Path.open = original
         assert out.get("verified") is not True, (
             "the fresh reader must reject a sealed run holding an unreadable "
             f"file; it accepted it: {out!r}")
@@ -735,15 +735,15 @@ def test_c7_finalizer_retry_commits_exactly_once(tmp_path, monkeypatch):
     blocked = run_dir / "artifact.bin"
     blocked.write_bytes(b"evidence-bytes")
 
-    original = Path.read_bytes
+    original = Path.open
     fail = {"on": True}
 
-    def _read_bytes(self):
+    def _open(self, *args, **kwargs):
         if fail["on"] and self.name == "artifact.bin":
             raise PermissionError(13, "simulated unreadable artifact", str(self))
-        return original(self)
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+    monkeypatch.setattr(Path, "open", _open)
     first = ej.stop_run(run_id)
     fail["on"] = False
     assert first.get("ok") is not True, (

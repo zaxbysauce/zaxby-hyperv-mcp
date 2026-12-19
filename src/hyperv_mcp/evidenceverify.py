@@ -4,8 +4,9 @@ The evidence journal (``evidencejournal``) writes bytes INSIDE a run directory.
 This module is the independent side of the record: it keeps append-only
 records OUTSIDE that directory, under the durable state database's directory,
 and it decides whether a run may be called complete. It never writes the
-journal, frames, video or manifest bytes; it reads them and records facts
-about them.
+journal, frames or video bytes; it reads them, re-derives the manifest from
+them, and publishes that manifest atomically only after a committed seal
+accepts it.
 
 Layout under ``verifier_root(cfg)``::
 
@@ -18,11 +19,18 @@ Layout under ``verifier_root(cfg)``::
     runs/<run_id>/candidate-<generation>.json   staged manifest bytes (private)
     runs/<run_id>/seal-<generation>.json     the committed verifier reference
     runs/<run_id>/final.json                the final result of the close
-    runs/<run_id>/close.claim               current finalizer ownership
+    runs/<run_id>/close.claim               finalizer identity (observability)
+    runs/<run_id>/close.claim.lock          the OS lock that owns the close
 
 Records are written atomically (temp + fsync + ``os.replace``). The seal
 commit uses ``os.link`` instead, so it fails when the generation already
 exists: that is the single conditional commit every later reader trusts.
+
+A reserved temp namespace (``.verifier-tmp.*``) in a run-directory root holds
+this module's in-progress atomic writes. Those names are excluded from the
+attested entry set and are NEVER deleted by the verifier: a crash can leave one
+behind, and the close result discloses the count rather than destroy bytes it
+cannot prove it owns.
 """
 
 from __future__ import annotations
@@ -30,9 +38,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -41,14 +51,42 @@ from typing import Any
 #: reader that does not understand a policy version must not call it verified.
 POLICY_VERSION = "1"
 
-#: A finalizer claim is live while its heartbeat is this fresh and its pid is
-#: alive; otherwise a later closer may take it over.
-CLAIM_LIVE_S = 5.0
+#: A finalizer claim is an OS-level exclusive lock (see ``take_close_claim``):
+#: the operating system releases it when the process dies, so there is no
+#: stale-claim takeover window and no read-then-replace race (review F-004).
 CLAIM_HEARTBEAT_S = 0.25
 #: How long a second closer waits for the first finalizer's result.
 SEAL_WAIT_S = 30.0
 
+#: Held claim locks: (resolved run dir, token) -> file descriptor. The lock
+#: lives on the descriptor, not on the JSON file's contents.
+_CLAIM_FDS: dict[tuple[str, str], int] = {}
+_CLAIM_LOCK = threading.Lock()
+
 _MANIFEST_NAME = "manifest.json"
+
+#: Run ids are generated as ``uuid.uuid4().hex``; anything else is untrusted
+#: input and must never reach a path join (review F-001).
+_RUN_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+#: Bounds on a reader-derivation over an untrusted run directory (review F-006).
+SCAN_MAX_DEPTH = 64
+SCAN_MAX_ENTRIES = 400_000
+SCAN_MAX_BYTES = 64 * 1024**3
+MAX_ARTIFACT_BYTES = 2 * 1024**3
+#: Entries VISITED by the bounded residue disclosure scan.
+RESIDUE_SCAN_MAX_ENTRIES = 1000
+#: A single JSON document (record, seal, manifest) larger than this is refused
+#: rather than loaded into memory.
+MAX_JSON_BYTES = 16 * 1024 * 1024
+#: The journal is append-only and can be large; still finite.
+MAX_JOURNAL_BYTES = 512 * 1024 * 1024
+
+#: Reserved temp-name namespace for this module's atomic writes. Files with
+#: this prefix in a run directory root are finalizer-owned residue, never
+#: evidence; the cleanup below deletes only these (Stage-B R4).
+_TEMP_PREFIX = ".verifier-tmp."
+_TEMP_RE = re.compile(r"^\.verifier-tmp\..+\.\d+\.[0-9a-f]{8}\.tmp$")
 
 
 class EvidenceVerifierError(RuntimeError):
@@ -89,9 +127,45 @@ def verifier_root(cfg: Any) -> Path:
     return Path(state_db).resolve().parent / "evidence-verifier"
 
 
+def store_inside_run(cfg: Any, run_dir: str | Path) -> bool:
+    """True when the verifier store sits at or under the run directory.
+
+    That would put the independent records inside the directory the run
+    writes, so the separation the seal exists to provide would be gone
+    (review F-007).
+    """
+    store = _canonical(verifier_root(cfg))
+    root = _canonical(run_dir)
+    return store == root or store.startswith(root + os.sep)
+
+
+def store_warning(cfg: Any) -> str:
+    """A disclosed warning when the store is inside a host write root.
+
+    Not a refusal: the default state location is under the user profile, which
+    is commonly also a write root. The overlap is a configuration choice the
+    operator must see (review F-007).
+    """
+    store = _canonical(verifier_root(cfg))
+    for raw in getattr(cfg, "host_write_roots", None) or []:
+        root = _canonical(raw)
+        if store == root or store.startswith(root + os.sep):
+            return (
+                f"the verifier store {store} is inside the host write root "
+                f"{raw}: an agent that can write there can rewrite the "
+                "independent records; set state_db_path outside the agent's "
+                "write roots to preserve the separation")
+    return ""
+
+
+def _temp_path(path: Path) -> Path:
+    return path.with_name(
+        f"{_TEMP_PREFIX}{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+
+
 def _atomic_write(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = _temp_path(path)
     fd = os.open(
         tmp,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
@@ -120,7 +194,7 @@ def _exclusive_write(path: Path, payload: bytes) -> bool:
     durable before the name exists, and the name can be created only once.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = _temp_path(path)
     fd = os.open(
         tmp,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
@@ -144,12 +218,42 @@ def _exclusive_write(path: Path, payload: bytes) -> bool:
             pass
 
 
+def _read_bytes_bounded(path: Path, limit: int) -> bytes:
+    """Read at most ``limit`` bytes from a verified regular file.
+
+    The opened handle must have the identity (volume, file index, size) of the
+    path taken before the open, so a link or a replacement cannot redirect the
+    read (Stage-B R10, closeout R1). A larger document is refused, not loaded.
+    """
+    before = os.lstat(path)
+    with open(path, "rb") as fh:
+        after = os.fstat(fh.fileno())
+        if ((before.st_ino, before.st_dev, before.st_size)
+                != (after.st_ino, after.st_dev, after.st_size)):
+            raise ValueError(f"{path.name} changed identity while it was opened")
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{path.name} exceeds the {limit}-byte read limit")
+    return data
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        doc = json.loads(
+            _read_bytes_bounded(path, MAX_JSON_BYTES).decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
+
+
+def read_json_doc(path: Path) -> dict[str, Any] | None:
+    """Bounded, forgiving read of a JSON object (public form of ``_read_json``)."""
+    return _read_json(path)
+
+
+def read_bytes_bounded(path: Path, limit: int = MAX_JSON_BYTES) -> bytes:
+    """Bounded read for callers outside this module (recovery paths)."""
+    return _read_bytes_bounded(path, limit)
 
 
 def _docs(directory: Path) -> list[dict[str, Any]]:
@@ -169,8 +273,34 @@ def _runs_dir(cfg: Any) -> Path:
     return verifier_root(cfg) / "runs"
 
 
+def validate_run_id(run_id: Any) -> str:
+    """Return ``run_id`` only when it is exactly a generated id.
+
+    Every path join goes through here: an absolute path, a drive-relative
+    path, ``..`` segments or a UNC prefix would otherwise escape the
+    verifier store (review F-001).
+    """
+    value = str(run_id or "")
+    if not _RUN_ID_RE.fullmatch(value):
+        raise ValueError(
+            "run_id must be exactly 32 lowercase hexadecimal characters")
+    return value
+
+
 def _run_dir(cfg: Any, run_id: str) -> Path:
-    return _runs_dir(cfg) / run_id
+    base = _runs_dir(cfg)
+    child = base / validate_run_id(run_id)
+    # Defense in depth behind the format check: the resolved child must stay
+    # under the runs root even if the store root itself is a reparse point.
+    base_key = _canonical(base)
+    child_key = _canonical(child)
+    try:
+        contained = os.path.commonpath([base_key, child_key]) == base_key
+    except ValueError:  # different drives
+        contained = False
+    if not contained or child_key == base_key:
+        raise ValueError("run_id escapes the verifier store")
+    return child
 
 
 def create_run(cfg: Any, *, run_id: str, run_dir: str | Path, owner: str | None,
@@ -281,27 +411,122 @@ def mark_dispatch(cfg: Any, run_id: str, event_id: str) -> None:
 
 
 def mark_outcome(cfg: Any, run_id: str, event_id: str, *, outcome: str,
-                 appended: bool) -> None:
+                 appended: bool, line: dict[str, Any] | None = None) -> None:
     path = _run_dir(cfg, run_id) / "outcome" / f"{event_id}.json"
     if path.exists():
         return
-    _exclusive_write(
-        path,
-        _json_bytes({
-            "event_id": event_id,
-            "outcome": outcome,
-            "appended": bool(appended),
+    doc: dict[str, Any] = {
+        "event_id": event_id,
+        "outcome": outcome,
+        "appended": bool(appended),
+        "at": _now(),
+    }
+    if line is not None:
+        # Bind the record to the exact journal content it witnesses (review
+        # F-005): arguments, result and frame hashes are covered by this digest.
+        doc["line_digest"] = line_digest(line)
+    _exclusive_write(path, _json_bytes(doc))
+
+
+def line_digest(line: dict[str, Any]) -> str:
+    """Canonical digest of one journal line; the reader re-derives it from the
+    parsed line, so it covers every field the line carries."""
+    return hashlib.sha256(_json_bytes(line)).hexdigest()
+
+
+def repair_outcomes(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[str]:
+    """Write outcome records lost to a transient write failure.
+
+    A repair is allowed only when the TRUSTED store already holds a failure
+    record whose ``line_digest`` equals the current line: the witness is then
+    reconstructed against a commitment made before any tampering window, never
+    from the untrusted content alone (Stage-B review R1). Each repaired record
+    is marked ``repaired`` so the seal discloses the recovery.
+    """
+    trusted: dict[str, set[str]] = {}
+    for record in failures(cfg, run_id):
+        digest = str(record.get("line_digest") or "")
+        if digest:
+            trusted.setdefault(str(record.get("event_id") or ""), set()).add(
+                digest)
+    resolved = outcomes(cfg, run_id)
+    repaired: list[str] = []
+    for line in lines:
+        eid = str(line.get("event_id") or "")
+        if not eid or eid in resolved:
+            continue
+        try:
+            digest = line_digest(line)
+        except (TypeError, ValueError, UnicodeEncodeError):
+            continue
+        if digest not in trusted.get(eid, set()):
+            continue
+        doc = {
+            "event_id": eid,
+            "outcome": str(line.get("outcome") or ""),
+            "appended": True,
+            "repaired": True,
             "at": _now(),
-        }),
-    )
+            "line_digest": digest,
+        }
+        if _exclusive_write(
+            _run_dir(cfg, run_id) / "outcome" / f"{eid}.json", _json_bytes(doc)
+        ):
+            resolved[eid] = doc
+            repaired.append(eid)
+    return repaired
 
 
-def record_failure(cfg: Any, run_id: str, event_id: str, error: str) -> None:
+def ignored_residue(run_dir: Path) -> dict[str, Any]:
+    """Reserved-namespace temp names present in the run root (bounded scan).
+
+    They are excluded from attestation and NEVER deleted: a file with a
+    reserved temp name could be an interrupted atomic write, but it could also
+    be something an outside writer placed there, and the verifier must not
+    destroy evidence it cannot prove it owns (Stage-B R4). The scan bounds the
+    number of ENTRIES VISITED (not matches) and reports truncation, so the
+    disclosure is honest about what it did not see (Stage-B R5).
+    """
+    names: list[str] = []
+    visited = 0
+    truncated = False
+    error = ""
+    try:
+        with os.scandir(run_dir) as iterator:
+            for entry in iterator:
+                visited += 1
+                if visited > RESIDUE_SCAN_MAX_ENTRIES:
+                    truncated = True
+                    break
+                if _TEMP_RE.match(entry.name):
+                    # Every excluded root entry is disclosed, whatever its
+                    # type: matching directories and links are excluded from
+                    # the manifest too (Stage-B R8).
+                    names.append(entry.name)
+    except OSError as exc:
+        # An unreadable root means the disclosure itself is incomplete; say
+        # so instead of reporting a clean zero (Stage-B R8).
+        error = str(exc)
+    return {"names": names, "scanned": visited, "truncated": truncated,
+            "error": error}
+
+
+def record_failure(cfg: Any, run_id: str, event_id: str, error: str,
+                   *, line_digest: str = "") -> None:
+    """Record a write failure durably.
+
+    ``line_digest`` is the canonical digest of the journal line as it existed
+    when the failure happened: it is the trusted commitment a later repair
+    must match before an outcome record can be reconstructed from that line
+    (Stage-B review R1).
+    """
     failures = _run_dir(cfg, run_id) / "failures"
+    doc: dict[str, Any] = {"event_id": event_id, "error": str(error), "at": _now()}
+    if line_digest:
+        doc["line_digest"] = line_digest
     for n in range(1, 100):
         if _exclusive_write(
-            failures / f"{event_id}-{n}.json",
-            _json_bytes({"event_id": event_id, "error": str(error), "at": _now()}),
+            failures / f"{event_id}-{n}.json", _json_bytes(doc)
         ):
             return
 
@@ -410,27 +635,35 @@ def read_final(cfg: Any, run_id: str) -> dict[str, Any] | None:
 
 # ---- finalizer claim ------------------------------------------------------
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if os.name == "nt":  # pragma: no cover - exercised on the Windows CI lane
-        import ctypes
+def _lock_claim_fd(fd: int) -> None:
+    """Take an exclusive, non-blocking OS lock on byte 0 of ``fd``."""
+    if os.name == "nt":
+        import msvcrt
 
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - POSIX lane
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+
+
+def _unlock_claim_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
         try:
-            code = ctypes.c_ulong()
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-            return bool(ok) and code.value == 259  # STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:  # pragma: no cover - POSIX lane
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:  # pragma: no cover - POSIX lane
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]
+        except OSError:
+            pass
 
 
 def _claim_path(cfg: Any, run_id: str) -> Path:
@@ -438,41 +671,47 @@ def _claim_path(cfg: Any, run_id: str) -> Path:
 
 
 def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
-    """Become the one finalizer, or report that a live one already owns it."""
-    path = _claim_path(cfg, run_id)
-    for _ in range(3):
-        payload = _json_bytes(
-            {"token": token, "pid": os.getpid(), "heartbeat_at": time.time()}
+    """Become the one finalizer, or report that a live one already owns it.
+
+    Authority is the OS lock on ``close.claim.lock``: it is exclusive across
+    processes and threads and is released by the operating system when the
+    holding process exits, so a crashed finalizer never blocks the next one
+    and two finalizers can never both believe they own the run. The
+    ``close.claim`` JSON stays as observability only.
+    """
+    rdir = _run_dir(cfg, run_id)
+    rdir.mkdir(parents=True, exist_ok=True)
+    lock_path = rdir / "close.claim.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _lock_claim_fd(fd)
+    except OSError:
+        os.close(fd)
+        return False
+    with _CLAIM_LOCK:
+        _CLAIM_FDS[(str(rdir), token)] = fd
+    try:
+        _atomic_write(
+            _claim_path(cfg, run_id),
+            _json_bytes({"token": token, "pid": os.getpid(),
+                         "heartbeat_at": time.time()}),
         )
-        if _exclusive_write(path, payload):
-            return True
-        doc = _read_json(path) or {}
-        try:
-            heartbeat = float(doc.get("heartbeat_at") or 0)
-        except (TypeError, ValueError):
-            heartbeat = 0.0
-        try:
-            pid = int(doc.get("pid") or 0)
-        except (TypeError, ValueError):
-            pid = 0
-        if time.time() - heartbeat < CLAIM_LIVE_S and _pid_alive(pid):
-            return False
-        stale = path.with_name(f"close.claim.stale.{uuid.uuid4().hex[:8]}")
-        try:
-            os.replace(path, stale)
-        except OSError:
-            pass
-    return False
+    except OSError:
+        pass
+    return True
 
 
 def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
-    path = _claim_path(cfg, run_id)
-    doc = _read_json(path) or {}
-    if doc.get("token") != token:
-        return
+    """Rewrite the observability claim record.
+
+    The caller must hold the OS lock for ``token`` (ClaimHeartbeat does), so
+    this also restores the record after a failed initial write instead of
+    refusing to refresh a token the file does not carry yet (Stage-B R2).
+    """
     _atomic_write(
-        path, _json_bytes({"token": token, "pid": os.getpid(),
-                           "heartbeat_at": time.time()})
+        _claim_path(cfg, run_id),
+        _json_bytes({"token": token, "pid": os.getpid(),
+                     "heartbeat_at": time.time()}),
     )
 
 
@@ -482,18 +721,27 @@ def claim_is_current(cfg: Any, run_id: str, token: str) -> bool:
 
 
 def release_close_claim(cfg: Any, run_id: str, token: str) -> None:
-    path = _claim_path(cfg, run_id)
-    doc = _read_json(path) or {}
-    if doc.get("token") != token:
-        return
     try:
-        os.unlink(path)
+        rdir = _run_dir(cfg, run_id)
+    except ValueError:
+        return
+    with _CLAIM_LOCK:
+        fd = _CLAIM_FDS.pop((str(rdir), token), None)
+    if fd is None:
+        return
+    _unlock_claim_fd(fd)
+    try:
+        os.close(fd)
     except OSError:
         pass
 
 
 class ClaimHeartbeat:
-    """Keeps the finalizer claim fresh while the finalizer works."""
+    """Keeps the observability claim record fresh while the finalizer works.
+
+    The OS lock is the authority, so a transient write error must never stop
+    the beats (review F-004); the next tick retries.
+    """
 
     def __init__(self, cfg: Any, run_id: str, token: str) -> None:
         self._cfg = cfg
@@ -508,8 +756,8 @@ class ClaimHeartbeat:
         while not self._stop.wait(CLAIM_HEARTBEAT_S):
             try:
                 refresh_close_claim(self._cfg, self._run_id, self._token)
-            except Exception:  # noqa: BLE001 - heartbeat is best effort
-                return
+            except Exception:  # noqa: BLE001 - retried on the next tick
+                continue
 
     def start(self) -> None:
         self._thread.start()
@@ -520,16 +768,27 @@ class ClaimHeartbeat:
 
 
 def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
-    """Wait for the owning finalizer's result; None on timeout or bare seal."""
+    """Wait for the owning finalizer's result.
+
+    Returns None on timeout, or as soon as the close lock is free again: a
+    committed seal without a final result is not an answer, but a free lock
+    means the owner is gone and the caller may take over.
+    """
     deadline = time.monotonic() + timeout
+    next_probe = time.monotonic() + 0.5
     while True:
         final = read_final(cfg, run_id)
         if final is not None:
             return final
-        if read_seal(cfg, run_id) is not None:
+        now = time.monotonic()
+        if now >= deadline:
             return None
-        if time.monotonic() >= deadline:
-            return None
+        if now >= next_probe:
+            next_probe = now + 0.5
+            probe = uuid.uuid4().hex
+            if take_close_claim(cfg, run_id, probe):
+                release_close_claim(cfg, run_id, probe)
+                return read_final(cfg, run_id)
         time.sleep(0.05)
 
 
@@ -541,13 +800,14 @@ def _journal_path(run_dir: Path) -> Path:
 
 def journal_lines(run_dir: Path) -> list[dict[str, Any]]:
     """Parse the journal; a malformed or undecodable line is an incomplete
-    bundle, not a skip."""
+    bundle, not a skip. Reads are bounded and a pathological nesting depth is
+    a verdict, never a raised RecursionError (review F-006)."""
     path = _journal_path(run_dir)
     if not path.is_file():
         return []
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        text = _read_bytes_bounded(path, MAX_JOURNAL_BYTES).decode("utf-8")
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise Incomplete([f"journal is unreadable or not UTF-8: {exc}"]) from exc
     out: list[dict[str, Any]] = []
     for number, raw in enumerate(text.splitlines(), start=1):
@@ -555,6 +815,9 @@ def journal_lines(run_dir: Path) -> list[dict[str, Any]]:
             continue
         try:
             doc = json.loads(raw)
+        except RecursionError as exc:
+            raise Incomplete(
+                [f"journal line {number} is nested too deeply"]) from exc
         except ValueError as exc:
             raise Incomplete([f"journal line {number} is malformed: {exc}"]) from exc
         if not isinstance(doc, dict):
@@ -563,20 +826,133 @@ def journal_lines(run_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _reparse_attributes(st: os.stat_result) -> bool:
+    """True when a stat result carries the Windows reparse-point attribute."""
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """True for a symlink/junction on any platform (never descend into one)."""
+    try:
+        if os.name == "nt":
+            return _reparse_attributes(path.stat(follow_symlinks=False))
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
+def _hash_file(path: Path, budget: list[int], rel: str) -> str:
+    """Stream one file through sha256 under shared byte budgets.
+
+    The limits are enforced DURING the read (Stage-B R3), so a file that grows
+    after any stat can never make this allocate past them. The opened handle is
+    bound to the entry that was validated: its identity (volume/file index,
+    size) must equal the ``lstat`` taken before the open, so a replacement
+    between the link check and the open is refused (Stage-B R10).
+    """
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        before = os.lstat(path)
+        with path.open("rb") as fh:
+            after = os.fstat(fh.fileno())
+            if ((before.st_ino, before.st_dev, before.st_size)
+                    != (after.st_ino, after.st_dev, after.st_size)):
+                raise Incomplete(
+                    [f"artifact {rel} changed identity while it was opened"])
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ARTIFACT_BYTES:
+                    raise Incomplete(
+                        [f"artifact {rel} exceeds the "
+                         f"{MAX_ARTIFACT_BYTES}-byte limit"])
+                budget[0] -= len(chunk)
+                if budget[0] < 0:
+                    raise Incomplete(
+                        ["the run directory exceeds the scan byte limit"])
+                digest.update(chunk)
+    except OSError as exc:
+        raise Incomplete([f"artifact {rel} is unreadable: {exc}"]) from exc
+    return digest.hexdigest()
+
+
 def scan_run_dir(run_dir: Path) -> dict[str, str]:
     """sha256 of every regular file except the manifest itself.
 
-    Reads through ``Path.read_bytes`` deliberately: an unreadable artifact
-    raises and makes the bundle incomplete - it is never skipped.
+    Iterative, bounded walk (review F-006, Stage-B R5): entries are consumed
+    one at a time from ``os.scandir`` and the caps are enforced WHILE
+    iterating, so a huge directory is never materialized; reparse points and
+    symlinks are never followed; each file is streamed so one huge artifact
+    cannot exhaust memory. An unreadable or over-limit entry makes the bundle
+    incomplete - it is never skipped.
     """
     entries: dict[str, str] = {}
-    for path in sorted(run_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(run_dir).as_posix()
-        if rel == _MANIFEST_NAME:
-            continue
-        entries[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    budget = [SCAN_MAX_BYTES]
+    seen_entries = 0
+    stack: list[tuple[Path, int]] = [(run_dir, 0)]
+    while stack:
+        current, depth = stack.pop()
+        # Re-validate at descent time, not only when the child was queued: a
+        # queued directory can be replaced before it is opened (Stage-B R11).
+        try:
+            before = os.lstat(current)
+        except OSError as exc:
+            raise Incomplete(
+                [f"run directory is unreadable: {exc}"]) from exc
+        if depth > 0 and (
+                os.path.islink(current)
+                or (os.name == "nt" and _reparse_attributes(before))):
+            raise Incomplete(
+                ["the run directory contains a nested link; refusing to "
+                 "follow it"])
+        try:
+            iterator = os.scandir(current)
+        except OSError as exc:
+            raise Incomplete(
+                [f"run directory is unreadable: {exc}"]) from exc
+        with iterator:
+            # Bind the traverse to the object that was validated: a swap to a
+            # link between the check above and this open changes the followed
+            # identity and is refused.
+            try:
+                after = os.stat(current)
+            except OSError as exc:
+                raise Incomplete(
+                    [f"run directory is unreadable: {exc}"]) from exc
+            if (before.st_ino, before.st_dev) != (after.st_ino, after.st_dev):
+                raise Incomplete(
+                    ["the run directory changed identity while it was opened"])
+            for entry in iterator:
+                seen_entries += 1
+                if seen_entries > SCAN_MAX_ENTRIES:
+                    raise Incomplete(
+                        [f"run directory has more than {SCAN_MAX_ENTRIES} "
+                         "entries"])
+                child = Path(entry.path)
+                rel = child.relative_to(run_dir).as_posix()
+                if rel == _MANIFEST_NAME:
+                    continue
+                if depth == 0 and _TEMP_RE.match(entry.name):
+                    # Reserved ROOT temp namespace only: never attested, never
+                    # deleted (see ignored_residue). A nested entry keeps its
+                    # ordinary attested meaning, so nothing is silently
+                    # excluded (Stage-B R4).
+                    continue
+                if _is_reparse_point(child):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if depth + 1 > SCAN_MAX_DEPTH:
+                        raise Incomplete(
+                            [f"run directory is deeper than {SCAN_MAX_DEPTH} "
+                             "levels"])
+                    stack.append((child, depth + 1))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                entries[rel] = _hash_file(child, budget, rel)
     return entries
 
 
@@ -595,6 +971,11 @@ def manifest_bytes(run_id: str, generation: int, event_ids: Iterable[str],
 def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
     """Re-derive a sealed bundle and return the reader's public verdict."""
     run_id = str(run.get("run_id") or "")
+    try:
+        validate_run_id(run_id)
+    except ValueError:
+        return _verdict(False, run_id, "",
+                        ["the durable run record carries an invalid run id"])
     run_dir = Path(str(run.get("run_dir") or ""))
     seal = read_seal(cfg, run_id)
     if seal is None:
@@ -602,14 +983,19 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
     reasons: list[str] = []
     manifest_path = run_dir / _MANIFEST_NAME
     try:
-        manifest_raw = manifest_path.read_bytes()
+        manifest_raw = _read_bytes_bounded(manifest_path, MAX_JSON_BYTES)
     except OSError as exc:
         return _verdict(False, run_id, "", [f"manifest is unreadable: {exc}"])
+    except ValueError as exc:
+        return _verdict(False, run_id, "", [f"manifest is too large: {exc}"])
     digest = hashlib.sha256(manifest_raw).hexdigest()
     if digest != str(seal.get("manifest_digest") or ""):
         reasons.append("manifest digest does not match the committed reference")
     try:
         manifest = json.loads(manifest_raw)
+    except RecursionError:
+        return _verdict(False, run_id, digest,
+                        reasons + ["manifest is nested too deeply"])
     except ValueError:
         return _verdict(False, run_id, digest,
                         reasons + ["manifest is not valid JSON (interrupted seal)"])
@@ -622,9 +1008,8 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
         return _verdict(False, run_id, digest, reasons + ["manifest has no entries"])
     try:
         actual = scan_run_dir(run_dir)
-    except OSError as exc:
-        return _verdict(False, run_id, digest,
-                        reasons + [f"artifact is unreadable: {exc}"])
+    except Incomplete as exc:
+        return _verdict(False, run_id, digest, reasons + exc.reasons)
     missing = sorted(set(entries) - set(actual))
     extra = sorted(set(actual) - set(entries))
     if missing:
@@ -652,14 +1037,21 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
     bad = bad_records(cfg, run_id)
     if bad:
         reasons.append("malformed verifier records: " + ", ".join(bad))
-    reasons.extend(_event_reasons(cfg, run_id, lines))
+    reasons.extend(event_reasons(cfg, run_id, lines))
     verdict = _verdict(not reasons, run_id, digest, reasons)
     verdict["seal_generation"] = int(seal.get("seal_generation") or 0)
     verdict["policy_version"] = str(seal.get("policy_version") or POLICY_VERSION)
     return verdict
 
 
-def _event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[str]:
+def event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[str]:
+    """Every contradiction between the journal and the durable witnesses.
+
+    Compares the line's identity facts against its admission record (tool,
+    sequence, VM identities) and its witnessed content digest against the
+    outcome record, so a run owner cannot rewrite arguments, results or frame
+    hashes between the call and the seal (review F-005).
+    """
     reasons: list[str] = []
     admitted = admissions(cfg, run_id)
     dispatched = dispatches(cfg, run_id)
@@ -671,8 +1063,32 @@ def _event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[s
             reasons.append("a journal line carries no event id")
             continue
         seen.append(eid)
-        if eid not in admitted:
+        admission = admitted.get(eid)
+        if admission is None:
             reasons.append(f"journal event {eid} has no admission record")
+        else:
+            if str(admission.get("tool") or "") != str(line.get("tool") or ""):
+                reasons.append(
+                    f"tool fact for {eid} contradicts its admission record")
+            try:
+                same_seq = int(admission.get("seq") or 0) == int(
+                    line.get("event_seq") or 0)
+            except (TypeError, ValueError):
+                same_seq = False
+            if not same_seq:
+                reasons.append(
+                    f"sequence fact for {eid} contradicts its admission record")
+            if not isinstance(line.get("vm_ids"), list):
+                reasons.append(
+                    f"journal event {eid} carries no vm identity witness")
+            else:
+                line_vms = sorted(str(v) for v in (line.get("vm_ids") or []))
+                admitted_vms = sorted(
+                    str(v) for v in (admission.get("vm_ids") or []))
+                if line_vms != admitted_vms:
+                    reasons.append(
+                        f"vm identity fact for {eid} contradicts its admission "
+                        "record")
         recorded = bool(line.get("dispatched"))
         if recorded != (eid in dispatched):
             reasons.append(
@@ -681,9 +1097,23 @@ def _event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[s
         outcome = resolved.get(eid)
         if outcome is None:
             reasons.append(f"journal event {eid} has no outcome record")
-        elif str(line.get("outcome")) != str(outcome.get("outcome")):
-            reasons.append(f"outcome fact for {eid} contradicts its record")
-    duplicates = sorted({e for e in seen if seen.count(e) > 1})
+        else:
+            if str(line.get("outcome")) != str(outcome.get("outcome")):
+                reasons.append(f"outcome fact for {eid} contradicts its record")
+            expected = str(outcome.get("line_digest") or "")
+            if not expected:
+                reasons.append(
+                    f"outcome record for {eid} carries no content witness")
+            else:
+                try:
+                    actual = line_digest(line)
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    actual = ""
+                if actual != expected:
+                    reasons.append(
+                        f"content digest for {eid} contradicts its outcome "
+                        "record")
+    duplicates = sorted(e for e, n in Counter(seen).items() if n > 1)
     if duplicates:
         reasons.append("duplicate event ids: " + ", ".join(duplicates))
     missing = sorted(set(admitted) - set(seen))
@@ -694,9 +1124,15 @@ def _event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[s
     if extra:
         reasons.append("journal events never admitted: " + ", ".join(extra))
     failed = failures(cfg, run_id)
-    if failed:
+    # A failure record for an event whose line exists was an outcome-witness
+    # write failure, repaired from that line at close (review F-002); only a
+    # failure with no line means lost evidence.
+    line_ids = set(seen)
+    blocking = [f for f in failed
+                if str(f.get("event_id") or "") not in line_ids]
+    if blocking:
         reasons.append(
-            f"{len(failed)} journal append failure(s) recorded; the run is "
+            f"{len(blocking)} journal append failure(s) recorded; the run is "
             "incomplete"
         )
     return reasons
