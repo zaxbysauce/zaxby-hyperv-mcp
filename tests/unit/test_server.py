@@ -445,12 +445,22 @@ def test_check_env_config_error_exit_two(tmp_path, monkeypatch, capsys):
 
 def test_version_flag(fresh_server, capsys):
     mod = fresh_server({})
-    with pytest.raises(SystemExit) as exc:
-        mod.main(["--version"])
-    assert exc.value.code == 0
     import hyperv_mcp as _pkg2
 
-    assert _pkg2.__version__ in capsys.readouterr().out
+    # --v/--ver stay valid aliases after --verify-evidence was added (PR #188
+    # review F-012); an exact alias wins over prefix matching.
+    for flag in ("--version", "--ver", "--v"):
+        with pytest.raises(SystemExit) as exc:
+            mod.main([flag])
+        assert exc.value.code == 0
+        assert _pkg2.__version__ in capsys.readouterr().out
+    # An explicit mode is never silently dropped by --verify-evidence.
+    for extra in (["--standalone"], ["--proxy", "http://127.0.0.1:1/mcp"],
+                  ["--check-env"]):
+        with pytest.raises(SystemExit) as exc:
+            mod.main(["--verify-evidence", "somewhere", *extra])
+        assert exc.value.code == 2
+        assert "cannot be combined" in capsys.readouterr().err
 
 
 def test_mcp_compat_import_bootstraps(fresh_server):

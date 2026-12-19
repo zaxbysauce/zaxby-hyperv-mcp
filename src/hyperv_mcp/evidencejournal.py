@@ -56,6 +56,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import evidenceverify
+
 # Argument keys whose string values are typed text / executable content: these
 # are recorded by LENGTH, never verbatim (AC2), and their values are collected
 # for result-scrubbing (PC10). Matched case-insensitively on the leaf key.
@@ -127,6 +129,11 @@ class _Run:
         self.lock = threading.Lock()
         self.frames: list[tuple[int, str, str, Path]] = []  # (seq, role, tool, path)
         self.started_at = time.monotonic()
+        # Issue #159: durable identity of this run and its admission records.
+        self.nonce = uuid.uuid4().hex
+        self.append_failed = False
+        self.finalizer_token = ""
+        self.final_result: dict | None = None
 
     def covers(self, agent: str | None, vm_ids: set[str]) -> bool:
         if self.agent != agent:
@@ -164,6 +171,21 @@ def reset_for_tests() -> None:
     """Drop all runs (test isolation). Not for production use."""
     with _RUNS_LOCK:
         _RUNS.clear()
+
+
+def shutdown() -> None:
+    """Drop the run registry and the injected seams (process teardown).
+
+    The one-shot CLI installs the seams to verify a bundle; this releases them
+    without depending on the test-only hook (review F-012 /
+    intent-architecture-06).
+    """
+    global _get_config, _is_mutating, _screenshot
+    with _RUNS_LOCK:
+        _RUNS.clear()
+    _get_config = _no_config
+    _is_mutating = _not_mutating
+    _screenshot = None
 
 
 def _vm_ids_from_arguments(arguments: dict) -> set[str]:
@@ -383,6 +405,14 @@ def _capture_frame(run: _Run, token: JournalToken, role: str) -> None:
 
 # ---- per-call journal token ------------------------------------------------
 
+class JournalReservationRefused(RuntimeError):
+    """The durable admission record could not be reserved for this call.
+
+    Raised from ``arm`` - which every dispatch route calls before its body -
+    so a call that cannot be recorded is refused before any effect.
+    """
+
+
 class JournalToken:
     """One mutating call's journal state; finalized exactly once."""
 
@@ -392,6 +422,11 @@ class JournalToken:
         self.tool = tool
         self.agent = agent
         self.call_id = uuid.uuid4().hex[:8]
+        # Issue #159: the durable event identity reserved at bind time, or a
+        # refusal when the admission record could not be written.
+        self.event_id = ""
+        self.event_seq = 0
+        self.refusal = ""
         self.dispatched = False
         self.finished = False
         # Review R2-F2: the inflight slot is reserved at BIND time (atomically
@@ -416,18 +451,31 @@ class JournalToken:
         vi = (arguments or {}).get("vm_id")
         self.vm_name = vn if isinstance(vn, str) else ""
         self.vm_id = vi if isinstance(vi, str) else ""
+        # Issue #159 review F-005: the VM identities this call was admitted
+        # under, recorded on the line and compared with the admission record.
+        self.vm_ids: list[str] = []
         self.t_start = time.monotonic()
 
     def arm_pre(self) -> None:
         """Called immediately before the body dispatches input: capture the
         pre-frame. The inflight slot was already reserved at bind() time
-        (R2-F2); never increment here or the counter double-counts."""
+        (R2-F2); never increment here or the counter double-counts.
+
+        Issue #159: a bound call is ALWAYS recorded as dispatched. A run that
+        closed between bind and arm must not make an executed body look
+        undispatched, and a token whose durable reservation failed refuses
+        here - before the caller's body - instead of silently skipping.
+        """
         if self.dispatched or self.finished:
             return
-        with self.run.lock:
-            if self.run.state != "open":
-                return
-            self.dispatched = True
+        if self.refusal:
+            raise JournalReservationRefused(self.refusal)
+        self.dispatched = True
+        try:
+            evidenceverify.mark_dispatch(
+                _get_config(), self.run.run_id, self.event_id)
+        except Exception:  # noqa: BLE001 - verifier records are best effort;
+            pass           # a missing record makes the run incomplete later
         _capture_frame(self.run, self, "pre")
 
     def finish(self, result: Any = None, *, outcome: str = "body") -> None:
@@ -450,8 +498,11 @@ class JournalToken:
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "ts_monotonic": ts_mono,
             "run_id": run.run_id,
+            "event_id": self.event_id,
+            "event_seq": self.event_seq,
             "tool": self.tool,
             "vm_name": self.vm_name,
+            "vm_ids": list(self.vm_ids),
             "category": "journal",
             "dispatched": self.dispatched,
             "outcome": outcome,
@@ -464,6 +515,9 @@ class JournalToken:
             "post_frame_hash": self.post_frame_hash,
             "post_frame_path": self.post_frame_path,
         }
+        appended = False
+        error_text = ""
+        payload = ""
         try:
             with run.lock:
                 try:
@@ -476,16 +530,63 @@ class JournalToken:
                                                  ensure_ascii=False,
                                                  default=str, allow_nan=False)
                         fh.write(payload + "\n")
+                        fh.flush()
+                    appended = True
                 finally:
-                    # The counter is released ONLY after the append is done
-                    # (or has definitively failed), under the same lock the
-                    # stop drain reads — no manifest before the final line
-                    # (review F2).
-                    if self.counted:
-                        run.inflight -= 1
-                        self.counted = False
-        except OSError:
-            pass
+                    # The counter is released ONLY after the journal append
+                    # and its outcome witness are done (below), under the same
+                    # lock the stop drain reads - no manifest before the final
+                    # line (review F2) and none before the witness (F-002).
+                    pass
+        except OSError as exc:
+            error_text = str(exc)
+        # Issue #159: a lost line is a RECORDED failure, not a silent one. It
+        # is never retried here - replaying the application action to recover
+        # a log line is exactly what the contract forbids.
+        if not appended:
+            run.append_failed = True
+        # Write the outcome witness BEFORE releasing the inflight slot
+        # (review F-002): the stop drain waits on the counter, so no close can
+        # scan the admission set before this record is durable. A transient
+        # write failure is recorded, not swallowed, and a bounded repair at
+        # close reconstructs it from the existing journal line.
+        if self.event_id:
+            cfg = _get_config()
+            canonical: dict | None = None
+            if appended:
+                try:
+                    parsed = json.loads(payload)
+                    canonical = parsed if isinstance(parsed, dict) else None
+                except ValueError:
+                    canonical = None
+            try:
+                evidenceverify.mark_outcome(
+                    cfg, run.run_id, self.event_id,
+                    outcome=outcome, appended=appended, line=canonical)
+            except Exception as exc:  # noqa: BLE001 - the close reports it
+                try:
+                    trusted_digest = (
+                        evidenceverify.line_digest(canonical)
+                        if canonical is not None else "")
+                except (TypeError, ValueError, UnicodeEncodeError):
+                    trusted_digest = ""
+                try:
+                    evidenceverify.record_failure(
+                        cfg, run.run_id, self.event_id,
+                        f"outcome record failed: {exc}",
+                        line_digest=trusted_digest)
+                except Exception:  # noqa: BLE001 - cross-check refuses to seal
+                    run.append_failed = True
+            if not appended:
+                try:
+                    evidenceverify.record_failure(
+                        cfg, run.run_id, self.event_id, error_text)
+                except Exception:  # noqa: BLE001
+                    run.append_failed = True
+        with run.lock:
+            if self.counted:
+                run.inflight -= 1
+                self.counted = False
 
     def _seq_stamp(self, run: _Run) -> int:
         with run.lock:
@@ -520,6 +621,24 @@ def begin(tool: str, arguments: dict, *, agent: str | None = None) -> JournalTok
                 return None
             run.inflight += 1
             token.counted = True
+    # Issue #159: reserve the durable event identity BEFORE this token can be
+    # dispatched. On failure the token carries a refusal; arm() raises it
+    # before every route's body.
+    token.vm_ids = sorted(vm_ids)
+    try:
+        record = evidenceverify.reserve_event(
+            _get_config(), run.run_id, tool=tool, vm_ids=vm_ids)
+    except Exception as exc:  # noqa: BLE001 - converted to an explicit refusal
+        with run.lock:
+            if token.counted:
+                run.inflight -= 1
+                token.counted = False
+        token.refusal = f"could not reserve a durable evidence event: {exc}"
+        return token
+    token.event_id = str(record.get("event_id") or "")
+    token.event_seq = int(record.get("seq") or 0)
+    if not token.event_id:
+        token.refusal = "could not reserve a durable evidence event"
     return token
 
 
@@ -583,17 +702,13 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
         return {"ok": False, "error": f"run_dir refused: {exc}",
                 "error_class": "invalid"}
     ag = agent if agent is not None else current_agent()
-    # Issue #153 reuse guard: refuse a run root that already carries run
-    # artifacts BEFORE the cap check, the registry insert, and any mkdir —
-    # a reused directory would let stop_run's manifest certify the PREVIOUS
-    # run's files as this run's evidence. Pure read probe on the canonical
-    # resolved root (the host-write gate already validated it above).
-    stale = [n for n in ("manifest.json", "evidence.mp4")
-             if (root / n).exists()]
-    if stale:
+    # The verifier store must stay OUTSIDE the run directory (issue #159
+    # AC5): a store inside it would be written by the same run it witnesses.
+    if evidenceverify.store_inside_run(cfg, root):
         return {"ok": False,
-                "error": (f"run_dir refused: already contains run "
-                          f"artifacts: {', '.join(sorted(stale))}"),
+                "error": ("run_dir refused: the verifier store would be "
+                          "inside the run directory; point state_db_path "
+                          "elsewhere"),
                 "error_class": "invalid"}
     # Cap check + registry insert in ONE lock hold, BEFORE any filesystem
     # creation (review F-011 round-5): a refused start creates nothing on
@@ -631,6 +746,23 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                         f"{r.run_id[:8]}"),
                     "error_class": "invalid",
                 }
+        # Issue #159 (supersedes #153's two-name probe): refuse a run root
+        # that carries ANY previous residue. An interrupted run leaves a
+        # journal, frames or markers without a manifest, and a new manifest
+        # over them would certify the OLD run's artifacts as this run's
+        # evidence. Ordered AFTER the live-run check so that check's message
+        # contract is unchanged.
+        try:
+            existing = (sorted(p.name for p in root.iterdir())
+                        if root.exists() else [])
+        except OSError as exc:
+            return {"ok": False, "error": f"run_dir refused: {exc}",
+                    "error_class": "invalid"}
+        if existing:
+            return {"ok": False,
+                    "error": ("run_dir refused: already contains run "
+                              f"artifacts: {', '.join(existing)}"),
+                    "error_class": "invalid"}
         run_id = uuid.uuid4().hex
         run = _Run(run_id, root, ag, list(vms or []), bool(video))
         # "initializing" while the directories are created: begin() binds
@@ -643,9 +775,24 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
         # run closes, so _RUNS retains only open/closing/initializing runs,
         # which the per-agent cap above bounds)
     try:
+        claimed, holder = evidenceverify.claim_root(cfg, root, run_id)
+        if not claimed:
+            with _RUNS_LOCK:
+                _RUNS.pop(run_id, None)
+            return {"ok": False,
+                    "error": (f"run_dir refused: claimed by interrupted run "
+                              f"{holder}"),
+                    "error_class": "invalid"}
         root.mkdir(parents=True, exist_ok=True)
         (root / "frames").mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
+        evidenceverify.create_run(
+            cfg, run_id=run_id, run_dir=root, owner=ag,
+            vms=list(vms or []), video=bool(video), nonce=run.nonce)
+    except Exception as exc:  # noqa: BLE001 - every failure rolls back
+        try:
+            evidenceverify.release_root(cfg, root, run_id)
+        except Exception:  # noqa: BLE001 - rollback is best effort
+            pass
         with _RUNS_LOCK:
             _RUNS.pop(run_id, None)
         return {"ok": False, "error": f"cannot create run dir: {exc}",
@@ -653,6 +800,10 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
     with _RUNS_LOCK:
         if _RUNS.get(run_id) is run:
             run.state = "open"
+    warning = evidenceverify.store_warning(cfg)
+    if warning:
+        return {"ok": True, "run_id": run_id, "run_dir": str(root),
+                "video": bool(video), "verifier_store_warning": warning}
     return {"ok": True, "run_id": run_id, "run_dir": str(root),
             "video": bool(video)}
 
@@ -774,36 +925,272 @@ def _maybe_video(run: _Run) -> dict | None:
     return {"video": str(out)}
 
 
-def stop_run(run_id: str, *, agent: str | None = None) -> dict:
-    with _RUNS_LOCK:
-        run = _RUNS.get(run_id)
-    if run is None:
-        return {"ok": False, "error": f"unknown run_id {run_id!r}",
-                "error_class": "invalid"}
-    ag = agent if agent is not None else current_agent()
-    if run.agent != ag:
-        return {"ok": False, "error": f"unknown run_id {run_id!r}",
-                "error_class": "invalid"}
-    # Close ADMISSION atomically first (review F2): no new call may bind a
-    # token after stop begins, and begin() refuses non-open runs under the
-    # same _RUNS_LOCK. Then drain the calls that already bound one; their
-    # finish() decrements inflight only AFTER appending its journal line.
-    with _RUNS_LOCK:
-        run.state = "closing"
-    deadline = time.monotonic() + 5.0
-    outstanding = 1
+def _drain(run: _Run, deadline_s: float = 5.0) -> int:
+    """Wait for bound calls to append their lines; return the outstanding count."""
+    deadline = time.monotonic() + deadline_s
     while True:
         with run.lock:
             outstanding = run.inflight
             if outstanding <= 0:
-                break
+                return 0
         if time.monotonic() >= deadline:
-            # Never certify a final manifest while writers are outstanding:
-            # a late journal line would invalidate every digest (review R2-F2
-            # second finding). Leave the run open so callers can retry stop;
-            # disclose the exact outstanding count.
+            return outstanding
+        time.sleep(0.01)
+
+
+def _check_events(cfg: Any, run_id: str,
+                  lines: list[dict]) -> list[str]:
+    """Independently compare the journal with the durable admission records.
+
+    Returns the admitted event ids; raises Incomplete on any contradiction,
+    including malformed verifier records (review F-008): a seal must never be
+    committed for a bundle the reader would reject.
+    """
+    reasons = list(evidenceverify.event_reasons(cfg, run_id, lines))
+    bad = evidenceverify.bad_records(cfg, run_id)
+    if bad:
+        reasons.append("malformed verifier records: " + ", ".join(bad))
+    if reasons:
+        raise evidenceverify.Incomplete(reasons)
+    return sorted(evidenceverify.admissions(cfg, run_id))
+
+
+def _failure_from_verdict(verdict: dict, run_id: str) -> dict:
+    reasons = [str(r) for r in (verdict.get("reasons") or [])] or [
+        "the sealed bundle does not re-derive"]
+    return {
+        "ok": False,
+        "verified": False,
+        "run_id": run_id,
+        "manifest_digest": str(verdict.get("manifest_digest") or ""),
+        "error": "; ".join(reasons),
+        "error_class": "evidence_incomplete",
+        "reasons": reasons,
+    }
+
+
+def _result_from_seal(cfg: Any, run_doc: dict, seal: dict) -> dict:
+    run_id = str(run_doc.get("run_id") or "")
+    run_dir = Path(str(run_doc.get("run_dir") or ""))
+    manifest_path = run_dir / "manifest.json"
+    files = 0
+    doc = evidenceverify.read_json_doc(manifest_path)
+    if doc is not None and isinstance(doc.get("entries"), dict):
+        files = len(doc["entries"])
+    return {
+        "ok": True,
+        "verified": True,
+        "run_id": run_id,
+        "manifest": str(manifest_path),
+        "manifest_path": str(manifest_path),
+        "manifest_digest": str(seal.get("manifest_digest") or ""),
+        "policy_version": str(
+            seal.get("policy_version") or evidenceverify.POLICY_VERSION),
+        "seal_generation": int(seal.get("seal_generation") or 0),
+        "files": files,
+    }
+
+
+def _attest_sealed(cfg: Any, run_id: str, run_dir: Path, seal: dict) -> dict:
+    """Re-derive an already sealed bundle before attesting it.
+
+    The seal-exists path used to trust the seal alone, so a post-seal edit
+    plus a deleted final result was reported verified (review F-003). Now the
+    reader's own derivation decides, and the manifest is republished only when
+    the reconstruction provably reproduces the committed digest.
+    """
+    run_doc = {"run_id": run_id, "run_dir": str(run_dir)}
+    verdict = evidenceverify.verify_sealed(cfg, run_doc)
+    if not verdict.get("ok"):
+        digest = str(seal.get("manifest_digest") or "")
+        manifest_path = run_dir / "manifest.json"
+        try:
+            current = evidenceverify.read_bytes_bounded(manifest_path)
+        except OSError:
+            current = b""
+        except ValueError:
+            # Oversized: treat as absent and rebuild from the seal below.
+            current = b""
+        if hashlib.sha256(current).hexdigest() != digest:
+            entries = evidenceverify.scan_run_dir(run_dir)
+            candidate = evidenceverify.manifest_bytes(
+                run_id, int(seal.get("seal_generation") or 1),
+                [str(e) for e in seal.get("event_ids") or []], entries)
+            if hashlib.sha256(candidate).hexdigest() == digest:
+                evidenceverify.publish_manifest(manifest_path, candidate)
+                verdict = evidenceverify.verify_sealed(cfg, run_doc)
+    if not verdict.get("ok"):
+        raise evidenceverify.Incomplete(
+            verdict.get("reasons") or ["the sealed bundle does not re-derive"])
+    return _result_from_seal(cfg, run_doc, seal)
+
+
+def _seal_and_publish(run_id: str, run_dir: Path, token: str) -> dict:
+    """Verify the bundle independently, commit once, then publish.
+
+    Raises evidenceverify.Incomplete when the bundle cannot be certified, and
+    lets commit/final-record failures propagate to the caller. Reserved temp
+    residue in the run root is excluded from attestation and disclosed, never
+    deleted (F-009, Stage-B R4).
+    """
+    cfg = _get_config()
+    seal = evidenceverify.read_seal(cfg, run_id)
+    if seal is not None:
+        result = _attest_sealed(cfg, run_id, run_dir, seal)
+    else:
+        generation = evidenceverify.next_generation(cfg, run_id)
+        entries = evidenceverify.scan_run_dir(run_dir)
+        lines = evidenceverify.journal_lines(run_dir)
+        # A transient outcome-record failure is repaired against its trusted
+        # digest before the seal decision (review F-002); it is disclosed.
+        repaired = evidenceverify.repair_outcomes(cfg, run_id, lines)
+        event_ids = _check_events(cfg, run_id, lines)
+        candidate = evidenceverify.manifest_bytes(
+            run_id, generation, event_ids, entries)
+        digest = hashlib.sha256(candidate).hexdigest()
+        evidenceverify.stage_candidate(cfg, run_id, generation, candidate)
+        committed = evidenceverify.commit_seal(
+            cfg, run_id, generation=generation, manifest_digest=digest,
+            event_ids=event_ids, finalizer_token=token)
+        if committed is None:
+            raise evidenceverify.Incomplete(
+                ["the seal commit returned no reference"])
+        if str(committed.get("manifest_digest") or "") != digest:
+            raise evidenceverify.Incomplete(
+                ["the committed digest differs from the staged candidate"])
+        evidenceverify.publish_manifest(run_dir / "manifest.json", candidate)
+        result = _result_from_seal(
+            cfg, {"run_id": run_id, "run_dir": str(run_dir)}, committed)
+        if repaired:
+            result["repaired_events"] = len(repaired)
+    residue = evidenceverify.ignored_residue(run_dir)
+    if residue["names"]:
+        result["ignored_verifier_residue"] = list(residue["names"])
+    if residue["truncated"]:
+        result["ignored_verifier_residue_truncated"] = True
+    if residue["error"]:
+        result["ignored_verifier_residue_error"] = residue["error"]
+    return result
+
+
+def _recover_pending(cfg: Any, doc: dict, agent: str | None) -> dict:
+    """Fresh-process finalizer for a run whose close never completed.
+
+    The in-memory registry is gone after a restart, so the admission records
+    on disk are the witnesses: verify them, commit the seal exactly once, and
+    publish. Admission for this run stays closed. A run that already sealed is
+    re-derived before its result is attested (review F-003).
+    """
+    try:
+        run_id = evidenceverify.validate_run_id(doc.get("run_id"))
+    except ValueError:
+        return {"ok": False,
+                "error": "the durable run record carries an invalid run_id",
+                "error_class": "invalid"}
+    run_dir = Path(str(doc.get("run_dir") or ""))
+    token = uuid.uuid4().hex
+    if not evidenceverify.take_close_claim(cfg, run_id, token):
+        final = evidenceverify.wait_for_final(cfg, run_id, timeout=10.0)
+        if final is not None:
+            verdict = evidenceverify.verify_sealed(
+                cfg, {"run_id": run_id, "run_dir": str(run_dir)})
+            if verdict.get("ok"):
+                return final
+            return _failure_from_verdict(verdict, run_id)
+        return {"ok": False, "error": "another finalizer is active",
+                "error_class": "finalize_in_progress", "retryable": True,
+                "retry_after_ms": 1000}
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat.start()
+    try:
+        result = _seal_and_publish(run_id, run_dir, token)
+        if not evidenceverify.claim_is_current(cfg, run_id, token):
+            return {"ok": False, "error": "the finalizer claim was taken over",
+                    "error_class": "finalize_in_progress", "retryable": True}
+        evidenceverify.write_final(cfg, run_id, result)
+        evidenceverify.release_root(cfg, run_dir, run_id)
+        return result
+    except evidenceverify.Incomplete as exc:
+        return {"ok": False, "verified": False, "run_id": run_id,
+                "error": "; ".join(exc.reasons),
+                "error_class": "evidence_incomplete", "reasons": exc.reasons}
+    except Exception as exc:  # noqa: BLE001 - a retry can finish it
+        return {"ok": False, "run_id": run_id,
+                "error": f"evidence recovery failed: {exc}",
+                "error_class": "evidence_finalize_failed", "retryable": True}
+    finally:
+        heartbeat.stop()
+        evidenceverify.release_close_claim(cfg, run_id, token)
+
+
+def stop_run(run_id: str, *, agent: str | None = None) -> dict:
+    """Close an evidence run through ONE durable finalizer.
+
+    Issue #159: closing cuts admission off permanently, a second close returns
+    the first finalizer's result (or waits), and a complete result exists only
+    after an independent verifier commits its reference to the verifier store.
+    """
+    try:
+        evidenceverify.validate_run_id(run_id)
+    except ValueError:
+        # The run id is a path component in the verifier store: anything that
+        # is not a generated id is refused before any join (review F-001).
+        return {"ok": False, "error": f"unknown run_id {run_id!r}",
+                "error_class": "invalid"}
+    ag = agent if agent is not None else current_agent()
+    with _RUNS_LOCK:
+        run = _RUNS.get(run_id)
+    if run is None:
+        cfg = _get_config()
+        doc = evidenceverify.find_run(cfg, run_id)
+        if doc is None:
+            return {"ok": False, "error": f"unknown run_id {run_id!r}",
+                    "error_class": "invalid"}
+        owner = doc.get("owner")
+        if owner is not None and owner != ag:
+            return {"ok": False, "error": f"unknown run_id {run_id!r}",
+                    "error_class": "invalid"}
+        final = evidenceverify.read_final(cfg, run_id)
+        if final is not None:
+            # Replay the stored result only while it still re-derives: a
+            # post-seal edit must not be answered with a cached "verified".
+            if evidenceverify.verify_sealed(cfg, doc).get("ok"):
+                return final
+        return _recover_pending(cfg, doc, ag)
+    if run.agent != ag:
+        return {"ok": False, "error": f"unknown run_id {run_id!r}",
+                "error_class": "invalid"}
+    # Close admission permanently: once finalization begins there is no path
+    # that re-opens it, so the admission set a retry verifies is the original.
+    with _RUNS_LOCK:
+        if run.state == "open":
+            run.state = "closing"
+    cfg = _get_config()
+    token = uuid.uuid4().hex
+    if not evidenceverify.take_close_claim(cfg, run_id, token):
+        final = evidenceverify.wait_for_final(cfg, run_id)
+        if final is not None:
             with _RUNS_LOCK:
-                run.state = "open"  # re-arm admission; stop was not completed
+                _RUNS.pop(run_id, None)
+            # A cached result is returned only while it still re-derives
+            # (Stage-B R6): a tampered bundle gets an explicit failure and a
+            # retry enters the repair path.
+            verdict = evidenceverify.verify_sealed(
+                cfg, {"run_id": run_id, "run_dir": str(run.run_dir)})
+            if verdict.get("ok"):
+                return final
+            return _failure_from_verdict(verdict, run_id)
+        # No final: keep the live registry entry (with its in-flight count) so
+        # a retry drains again instead of sealing behind a still-running call
+        # (Stage-B R6).
+        return {"ok": False, "error": "another finalizer is active",
+                "error_class": "finalize_in_progress", "retryable": True,
+                "retry_after_ms": 1000}
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat.start()
+    try:
+        outstanding = _drain(run)
+        if outstanding:
             return {"ok": False,
                     "error": (f"journal drain timed out with {outstanding} "
                               "call(s) still open; retry run_stop after they "
@@ -811,33 +1198,83 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
                     "error_class": "journal_drain_timeout",
                     "retryable": True, "retry_after_ms": 1000,
                     "outstanding": outstanding}
-        time.sleep(0.01)
-    video = _maybe_video(run)
-    # manifest: SHA-256 of every file in the run dir (including the mp4).
-    # Known residual (review round-10, ASK-recorded): if ffmpeg's tree kill
-    # FAILED (taskkill unsuccessful — never demonstrated on this host) a
-    # surviving writer could mutate evidence.mp4 after this digest; the stop
-    # result carries the honest "tree kill FAILED" note in that edge so the
-    # caller knows the video lane is untrusted. Narrowing the manifest
-    # contract (partial certification) needs a product decision and was NOT
-    # taken unilaterally.
-    entries: dict[str, str] = {}
-    for p in sorted(run.run_dir.rglob("*")):
-        if p.is_file():
-            try:
-                entries[str(p.relative_to(run.run_dir))] = _digest(p)
-            except OSError:
-                continue
-    manifest_path = run.run_dir / "manifest.json"
-    manifest_path.write_text(
-        json.dumps({"run_id": run.run_id, "entries": entries},
-                   ensure_ascii=False), encoding="utf-8")
-    with run.lock:
-        run.state = "closed"
-    with _RUNS_LOCK:
-        _RUNS.pop(run_id, None)
-    result = {"ok": True, "run_id": run.run_id, "manifest": str(manifest_path),
-              "manifest_path": str(manifest_path), "files": len(entries)}
-    if video:
-        result.update(video)
-    return result
+        if run.append_failed:
+            raise evidenceverify.Incomplete(
+                ["journal append failed for a bound call; the record is "
+                 "incomplete"])
+        seal_before = evidenceverify.read_seal(cfg, run_id)
+        video = None if seal_before is not None else _maybe_video(run)
+        if not evidenceverify.claim_is_current(cfg, run_id, token):
+            return {"ok": False, "error": "the finalizer claim was taken over",
+                    "error_class": "finalize_in_progress", "retryable": True}
+        result = _seal_and_publish(run_id, run.run_dir, token)
+        if video:
+            result.update(video)
+        # Ownership re-check immediately before the final attestation: only the
+        # lock holder may certify the run (review F-004).
+        if not evidenceverify.claim_is_current(cfg, run_id, token):
+            return {"ok": False, "error": "the finalizer claim was taken over",
+                    "error_class": "finalize_in_progress", "retryable": True}
+        evidenceverify.write_final(cfg, run_id, result)
+        with run.lock:
+            run.state = "closed"
+        with _RUNS_LOCK:
+            _RUNS.pop(run_id, None)
+        evidenceverify.release_root(cfg, run.run_dir, run_id)
+        return result
+    except evidenceverify.Incomplete as exc:
+        # The durable admission records stay for a retry (a later close takes
+        # the fresh-process path), but the in-memory entry must not count
+        # against the open-run cap forever (final-critic FC-1).
+        with _RUNS_LOCK:
+            _RUNS.pop(run_id, None)
+        return {"ok": False, "verified": False, "run_id": run_id,
+                "error": "; ".join(exc.reasons),
+                "error_class": "evidence_incomplete", "reasons": exc.reasons}
+    except Exception as exc:  # noqa: BLE001 - the durable records allow a retry
+        with _RUNS_LOCK:
+            _RUNS.pop(run_id, None)
+        return {"ok": False, "run_id": run_id,
+                "error": f"evidence finalization failed: {exc}",
+                "error_class": "evidence_finalize_failed", "retryable": True}
+    finally:
+        heartbeat.stop()
+        evidenceverify.release_close_claim(cfg, run_id, token)
+
+
+def verify_run(run_dir: str, *, admin: bool = False) -> dict:
+    """Fresh authorized reader for a sealed evidence run (issue #159).
+
+    Re-derives the bundle from bytes and the durable admission records; it
+    never trusts the run directory's own manifest digest. The caller identity
+    is the authenticated agent context, never a caller-supplied argument; an
+    unrestricted configuration is the server's administrative bypass, and
+    ``admin`` is the local-CLI authority.
+    """
+    cfg = _get_config()
+    if not str(run_dir or "").strip():
+        return {"ok": False, "verified": False, "run_id": "",
+                "manifest_digest": "", "reasons": ["run_dir is required"]}
+    if evidenceverify.store_inside_run(cfg, run_dir):
+        return {"ok": False, "verified": False, "run_id": "",
+                "manifest_digest": "",
+                "reasons": ["the verifier store is inside the run directory"]}
+    doc = evidenceverify.find_run_by_dir(cfg, run_dir)
+    if doc is None:
+        return {"ok": False, "verified": False, "run_id": "",
+                "manifest_digest": "",
+                "reasons": ["no durable run record for this directory"]}
+    owner = doc.get("owner")
+    caller = current_agent()
+    authorized = admin or bool(getattr(cfg, "unrestricted", False))
+    if not authorized and (owner or None) != (caller or None):
+        return {"ok": False, "verified": False,
+                "run_id": str(doc.get("run_id") or ""),
+                "manifest_digest": "",
+                "reasons": ["caller is not the run owner"]}
+    verdict = evidenceverify.verify_sealed(cfg, doc)
+    warning = evidenceverify.store_warning(cfg)
+    if warning:
+        verdict["verifier_store_warning"] = warning
+    return verdict
+

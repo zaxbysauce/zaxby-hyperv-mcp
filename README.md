@@ -147,11 +147,27 @@ transports (in-process embedders driving `call_tool` directly keep anyio's
   Use it for disposable single-agent work.
 - **`--check-env`:** unchanged (prints policy/provenance, exits; never
   contacts or starts a controller).
+- **`--verify-evidence RUN_DIR`:** re-derive a sealed evidence run's manifest
+  and event facts against the committed verifier reference and print the JSON
+  verdict (exit 0 verified, 1 not verified). It never boots the Hyper-V
+  machinery and never writes to the run directory. The CLI verifies as the
+  local filesystem principal (it can already read the bundle); the in-process
+  Python reader remains owner-scoped. A configuration error exits 2. It
+  cannot be combined with `--check-env`, `--standalone` or `--proxy`.
+  Verification succeeds only for the bundle at its ORIGINAL absolute path and
+  with the same state-database location (`HYPERV_MCP_STATE_DB` or
+  `state_db_path`) the run was recorded under: a copied or archived bundle,
+  or a shell pointing at a different store, answers "no durable run record
+  for this directory". Manifest entry keys are POSIX-style relative paths
+  (forward slashes on every platform). Run directories sealed by the earlier
+  journal-only implementation carry no external verifier reference, so this
+  reader cannot verify them.
 
 ### 0.4.0 breaking changes
 
-- **SDK major: mcp 2.x.** The package now requires `mcp>=2.3,<3` (was
-  1.x) and the server object is an `mcp.server.mcpserver.MCPServer` (was
+- **SDK major: mcp 2.x.** The package requires the mcp 2.x SDK
+  (`mcp>=2.3,<2.4` today) and the server object is an
+  `mcp.server.mcpserver.MCPServer` (was
   `FastMCP`). New dependencies arrive with it: `httpx2` (also a direct
   dependency — the stdio proxy's upstream HTTP client), plus the transitives
   `mcp-types`, `opentelemetry-api`, and `pywin32` on Windows.
@@ -234,6 +250,21 @@ definition stores no secrets: set the token variable once for the user
 (`setx HYPERV_MCP_HTTP_TOKEN the-token-value-you-generated` — available from the next logon; PowerShell rejects angle-bracket placeholders, so the line above is literally executable once you substitute your value) and
 the task-spawned controller reads it from the environment.
 
+## 0.27.0 changes
+
+- **Evidence-run sealing and independent verification (#159):** an evidence run now
+  records durable per-attempt admission, dispatch and outcome records in a verifier
+  store outside the run directory; the manifest is sealed only after an independent
+  re-derivation accepts it, and `hyperv-mcp --verify-evidence RUN_DIR` re-checks a
+  sealed bundle in a fresh process. A second close returns the first final result,
+  and a close interrupted by a restart is recovered from the durable records.
+- **mcp pinned below 2.4:** the declared range is now `mcp>=2.3,<2.4`. mcp 2.4 changes
+  tool-schema titles and content serialization in ways the tool-schema freeze and the
+  output contract do not accept yet; 2.4 support is a separate follow-up.
+- Version bump: 0.26.0 -> 0.27.0.
+
+(0.27.0 today)
+
 ## 0.26.0 changes
 
 - **Network fault profiles (#102–#105):** add a durable, path-scoped lifecycle with
@@ -243,8 +274,6 @@ the task-spawned controller reads it from the environment.
   are operator-manifest controlled. The separate watchdog and documented scope gap
   are described in [Network fault profiles](#network-fault-profiles).
 - Version bump: 0.25.0 -> 0.26.0.
-
-(0.26.0 today)
 
 ## 0.25.0 changes
 
@@ -980,7 +1009,8 @@ pip install -e ".[wmi]"   # adds pywin32 on Windows
 ```
 
 Console scripts: `hyperv-mcp` (default: proxy to the shared controller;
-`--proxy URL`, `--standalone`, `--version`, `--check-env`) and
+`--proxy URL`, `--standalone`, `--version`, `--check-env`,
+`--verify-evidence RUN_DIR`) and
 `hyperv-mcp-http` (streamable-http controller; `--install-logon-task`,
 `--uninstall-logon-task`). `python -m hyperv_mcp` also works.
 
@@ -3296,7 +3326,7 @@ in its safe default state. Provide `HYPERV_MCP_CONFIG` (see
 **`MCP module not found`** — reinstall so `mcp` is pulled in:
 `pip install git+https://github.com/zaxbysauce/zaxby-hyperv-mcp.git`.
 
-**Dependency pin** — this fork pins `mcp>=2.3,<3`; the server uses the mcp
+**Dependency pin** — this fork pins `mcp>=2.3,<2.4`; the server uses the mcp
 2.x `MCPServer` API (the v1 `FastMCP` name was removed in 2.x) and relies on
 CallToolResult passthrough behavior. See the 0.4.0 breaking-changes section
 for the in-process embedder surface.
