@@ -1,116 +1,9 @@
-FFFFFFFFFFFFF..F                                                         [100%]
+F.FFF.FFFFFFFFFF                                                         [100%]
 ================================== FAILURES ===================================
-_____________ test_proof_doc_is_executed_with_required_axes[174] ______________
-
-issue = 174, criterion = 'issue #102 AC7'
-doc_stem = 'h01-native-bandwidth-host-proof'
-ev_stem = 'h01-native-bandwidth-host-proof-evidence'
-
-    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
-                             ids=[p[0] for p in _PROOFS])
-    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
->       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
-
-tests\unit\test_host_proof_evidence.py:248: 
-_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-
-issue = 174, doc_stem = 'h01-native-bandwidth-host-proof'
-ev_stem = 'h01-native-bandwidth-host-proof-evidence'
-text = '# Native bandwidth host proof (issue #102 AC7)\n\nStatus: **not executed**. The host-only acceptance leg requires an ...ate after a watchdog restart, and the baseline read-back, without recording\nbearer credentials or customer traffic.\n'
-
-    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
-        """The real proof-doc surface: executed marker, real axes, attribution."""
->       assert _EXECUTED in text, (
-            f"#{issue}: {doc_stem}.md is not marked executed "
-            f"(missing {_EXECUTED!r})")
-E       AssertionError: #174: h01-native-bandwidth-host-proof.md is not marked executed (missing 'Status: **executed**')
-E       assert 'Status: **executed**' in '# Native bandwidth host proof (issue #102 AC7)\n\nStatus: **not executed**. The host-only acceptance leg requires an ...ate after a watchdog restart, and the baseline read-back, without recording\nbearer credentials or customer traffic.\n'
-
-tests\unit\test_host_proof_evidence.py:147: AssertionError
-_____________ test_proof_doc_is_executed_with_required_axes[175] ______________
-
-issue = 175, criterion = 'issue #103 AC6'
-doc_stem = 'h02-netem-router-host-proof'
-ev_stem = 'h02-netem-router-host-proof-evidence'
-
-    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
-                             ids=[p[0] for p in _PROOFS])
-    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
->       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
-
-tests\unit\test_host_proof_evidence.py:248: 
-_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-
-issue = 175, doc_stem = 'h02-netem-router-host-proof'
-ev_stem = 'h02-netem-router-host-proof-evidence'
-text = '# Netem router host proof (issue #103 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an appr..., and the expiry restoration with the\ncontroller stopped, without recording bearer credentials or customer traffic.\n'
-
-    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
-        """The real proof-doc surface: executed marker, real axes, attribution."""
->       assert _EXECUTED in text, (
-            f"#{issue}: {doc_stem}.md is not marked executed "
-            f"(missing {_EXECUTED!r})")
-E       AssertionError: #175: h02-netem-router-host-proof.md is not marked executed (missing 'Status: **executed**')
-E       assert 'Status: **executed**' in '# Netem router host proof (issue #103 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an appr..., and the expiry restoration with the\ncontroller stopped, without recording bearer credentials or customer traffic.\n'
-
-tests\unit\test_host_proof_evidence.py:147: AssertionError
-_____________ test_proof_doc_is_executed_with_required_axes[173] ______________
+_______________ test_evidence_json_is_executed_with_claims[173] _______________
 
 issue = 173, criterion = 'issue #104 AC5', doc_stem = 'h03-toxiproxy-host-proof'
 ev_stem = 'h03-toxiproxy-host-proof-evidence'
-
-    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
-                             ids=[p[0] for p in _PROOFS])
-    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
->       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
-
-tests\unit\test_host_proof_evidence.py:248: 
-_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-
-issue = 173, doc_stem = 'h03-toxiproxy-host-proof'
-ev_stem = 'h03-toxiproxy-host-proof-evidence'
-text = '# Toxiproxy host proof (issue #104 AC5)\n\nStatus: **not executed**. The host-only acceptance leg requires a disposab...-side degradation, verified recovery, and cleanup evidence without recording bearer credentials or customer traffic.\n'
-
-    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
-        """The real proof-doc surface: executed marker, real axes, attribution."""
->       assert _EXECUTED in text, (
-            f"#{issue}: {doc_stem}.md is not marked executed "
-            f"(missing {_EXECUTED!r})")
-E       AssertionError: #173: h03-toxiproxy-host-proof.md is not marked executed (missing 'Status: **executed**')
-E       assert 'Status: **executed**' in '# Toxiproxy host proof (issue #104 AC5)\n\nStatus: **not executed**. The host-only acceptance leg requires a disposab...-side degradation, verified recovery, and cleanup evidence without recording bearer credentials or customer traffic.\n'
-
-tests\unit\test_host_proof_evidence.py:147: AssertionError
-_____________ test_proof_doc_is_executed_with_required_axes[176] ______________
-
-issue = 176, criterion = 'issue #105 AC6', doc_stem = 'h04-windivert-host-proof'
-ev_stem = 'h04-windivert-host-proof-evidence'
-
-    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
-                             ids=[p[0] for p in _PROOFS])
-    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
->       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
-
-tests\unit\test_host_proof_evidence.py:248: 
-_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-
-issue = 176, doc_stem = 'h04-windivert-host-proof'
-ev_stem = 'h04-windivert-host-proof-evidence'
-text = '# WinDivert guest host proof (issue #105 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an a...reboot, the watchdog cleanup, and the VM-removal cleanup, without\nrecording bearer credentials or customer traffic.\n'
-
-    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
-        """The real proof-doc surface: executed marker, real axes, attribution."""
->       assert _EXECUTED in text, (
-            f"#{issue}: {doc_stem}.md is not marked executed "
-            f"(missing {_EXECUTED!r})")
-E       AssertionError: #176: h04-windivert-host-proof.md is not marked executed (missing 'Status: **executed**')
-E       assert 'Status: **executed**' in '# WinDivert guest host proof (issue #105 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an a...reboot, the watchdog cleanup, and the VM-removal cleanup, without\nrecording bearer credentials or customer traffic.\n'
-
-tests\unit\test_host_proof_evidence.py:147: AssertionError
-_______________ test_evidence_json_is_executed_with_claims[174] _______________
-
-issue = 174, criterion = 'issue #102 AC7'
-doc_stem = 'h01-native-bandwidth-host-proof'
-ev_stem = 'h01-native-bandwidth-host-proof-evidence'
 
     @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
                              ids=[p[0] for p in _PROOFS])
@@ -120,15 +13,15 @@ ev_stem = 'h01-native-bandwidth-host-proof-evidence'
 tests\unit\test_host_proof_evidence.py:254: 
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
 
-issue = 174, ev_stem = 'h01-native-bandwidth-host-proof-evidence'
-ev = {'status': 'not_executed', 'criterion': 'issue #102 AC7', 'reason': 'Host-only evidence requires an approved disposabl... was available during implementation.', 'evidence_document': 'docs/validation/h01-native-bandwidth-host-proof.md', ...}
-criterion = 'issue #102 AC7'
+issue = 173, ev_stem = 'h03-toxiproxy-host-proof-evidence'
+ev = {'status': 'not_executed', 'criterion': 'issue #104 AC5', 'reason': 'Host-only evidence requires a disposable real Tox...neither was available during implementation.', 'evidence_document': 'docs/validation/h03-toxiproxy-host-proof.md', ...}
+criterion = 'issue #104 AC5'
 
     def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         """The real evidence-JSON surface: schema, coherence, unit, claims, transcript."""
 >       assert ev.get("status") == "executed", (
             f"#{issue}: {ev_stem}.json status is {ev.get('status')!r}, not 'executed'")
-E       AssertionError: #174: h01-native-bandwidth-host-proof-evidence.json status is 'not_executed', not 'executed'
+E       AssertionError: #173: h03-toxiproxy-host-proof-evidence.json status is 'not_executed', not 'executed'
 E       assert 'not_executed' == 'executed'
 E         
 E         - executed
@@ -166,10 +59,11 @@ E         + not_executed
 E         ? ++++
 
 tests\unit\test_host_proof_evidence.py:164: AssertionError
-_______________ test_evidence_json_is_executed_with_claims[173] _______________
+_______________ test_evidence_json_is_executed_with_claims[174] _______________
 
-issue = 173, criterion = 'issue #104 AC5', doc_stem = 'h03-toxiproxy-host-proof'
-ev_stem = 'h03-toxiproxy-host-proof-evidence'
+issue = 174, criterion = 'issue #102 AC7'
+doc_stem = 'h01-native-bandwidth-host-proof'
+ev_stem = 'h01-native-bandwidth-host-proof-evidence'
 
     @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
                              ids=[p[0] for p in _PROOFS])
@@ -179,15 +73,15 @@ ev_stem = 'h03-toxiproxy-host-proof-evidence'
 tests\unit\test_host_proof_evidence.py:254: 
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
 
-issue = 173, ev_stem = 'h03-toxiproxy-host-proof-evidence'
-ev = {'status': 'not_executed', 'criterion': 'issue #104 AC5', 'reason': 'Host-only evidence requires a disposable real Tox...neither was available during implementation.', 'evidence_document': 'docs/validation/h03-toxiproxy-host-proof.md', ...}
-criterion = 'issue #104 AC5'
+issue = 174, ev_stem = 'h01-native-bandwidth-host-proof-evidence'
+ev = {'status': 'not_executed', 'criterion': 'issue #102 AC7', 'reason': 'Host-only evidence requires an approved disposabl... was available during implementation.', 'evidence_document': 'docs/validation/h01-native-bandwidth-host-proof.md', ...}
+criterion = 'issue #102 AC7'
 
     def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         """The real evidence-JSON surface: schema, coherence, unit, claims, transcript."""
 >       assert ev.get("status") == "executed", (
             f"#{issue}: {ev_stem}.json status is {ev.get('status')!r}, not 'executed'")
-E       AssertionError: #173: h03-toxiproxy-host-proof-evidence.json status is 'not_executed', not 'executed'
+E       AssertionError: #174: h01-native-bandwidth-host-proof-evidence.json status is 'not_executed', not 'executed'
 E       assert 'not_executed' == 'executed'
 E         
 E         - executed
@@ -246,9 +140,35 @@ ev_stem = 'h01-native-bandwidth-host-proof-evidence'
 E       AssertionError: #174: external transcript h01-native-bandwidth-host-proof.txt missing
 E       assert False
 E        +  where False = exists()
-E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
+E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
 
 tests\unit\test_host_proof_evidence.py:269: AssertionError
+_____________ test_proof_doc_is_executed_with_required_axes[176] ______________
+
+issue = 176, criterion = 'issue #105 AC6', doc_stem = 'h04-windivert-host-proof'
+ev_stem = 'h04-windivert-host-proof-evidence'
+
+    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                             ids=[p[0] for p in _PROOFS])
+    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
+>       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
+
+tests\unit\test_host_proof_evidence.py:248: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+issue = 176, doc_stem = 'h04-windivert-host-proof'
+ev_stem = 'h04-windivert-host-proof-evidence'
+text = '# WinDivert guest host proof (issue #105 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an a...reboot, the watchdog cleanup, and the VM-removal cleanup, without\nrecording bearer credentials or customer traffic.\n'
+
+    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
+        """The real proof-doc surface: executed marker, real axes, attribution."""
+>       assert _EXECUTED in text, (
+            f"#{issue}: {doc_stem}.md is not marked executed "
+            f"(missing {_EXECUTED!r})")
+E       AssertionError: #176: h04-windivert-host-proof.md is not marked executed (missing 'Status: **executed**')
+E       assert 'Status: **executed**' in '# WinDivert guest host proof (issue #105 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an a...reboot, the watchdog cleanup, and the VM-removal cleanup, without\nrecording bearer credentials or customer traffic.\n'
+
+tests\unit\test_host_proof_evidence.py:147: AssertionError
 _______________ test_external_transcript_binds_to_evidence[175] _______________
 
 issue = 175, criterion = 'issue #103 AC6'
@@ -271,33 +191,36 @@ ev_stem = 'h02-netem-router-host-proof-evidence'
 E       AssertionError: #175: external transcript h02-netem-router-host-proof.txt missing
 E       assert False
 E        +  where False = exists()
-E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h02-netem-router-host-proof.txt').exists
+E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h02-netem-router-host-proof.txt').exists
 
 tests\unit\test_host_proof_evidence.py:269: AssertionError
-_______________ test_external_transcript_binds_to_evidence[173] _______________
+_____________ test_proof_doc_is_executed_with_required_axes[175] ______________
 
-issue = 173, criterion = 'issue #104 AC5', doc_stem = 'h03-toxiproxy-host-proof'
-ev_stem = 'h03-toxiproxy-host-proof-evidence'
+issue = 175, criterion = 'issue #103 AC6'
+doc_stem = 'h02-netem-router-host-proof'
+ev_stem = 'h02-netem-router-host-proof-evidence'
 
     @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
                              ids=[p[0] for p in _PROOFS])
-    def test_external_transcript_binds_to_evidence(issue, criterion, doc_stem, ev_stem):
-        """R5: the captured external transcript file must bind to the evidence JSON.
-    
-        The harness writes docs/validation/transcripts/<stem>.txt from the same
-        ``transcript`` list it stores in the evidence JSON. This check reads the
-        external file and requires every non-empty line to appear in the evidence
-        transcript, so the two captured artifacts cannot drift apart or one be
-        fabricated without the other.
-        """
-        tr_path = _TRANSCRIPTS / f"{doc_stem}.txt"
->       assert tr_path.exists(), f"#{issue}: external transcript {doc_stem}.txt missing"
-E       AssertionError: #173: external transcript h03-toxiproxy-host-proof.txt missing
-E       assert False
-E        +  where False = exists()
-E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h03-toxiproxy-host-proof.txt').exists
+    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
+>       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
 
-tests\unit\test_host_proof_evidence.py:269: AssertionError
+tests\unit\test_host_proof_evidence.py:248: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+issue = 175, doc_stem = 'h02-netem-router-host-proof'
+ev_stem = 'h02-netem-router-host-proof-evidence'
+text = '# Netem router host proof (issue #103 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an appr..., and the expiry restoration with the\ncontroller stopped, without recording bearer credentials or customer traffic.\n'
+
+    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
+        """The real proof-doc surface: executed marker, real axes, attribution."""
+>       assert _EXECUTED in text, (
+            f"#{issue}: {doc_stem}.md is not marked executed "
+            f"(missing {_EXECUTED!r})")
+E       AssertionError: #175: h02-netem-router-host-proof.md is not marked executed (missing 'Status: **executed**')
+E       assert 'Status: **executed**' in '# Netem router host proof (issue #103 AC6)\n\nStatus: **not executed**. The host-only acceptance leg requires an appr..., and the expiry restoration with the\ncontroller stopped, without recording bearer credentials or customer traffic.\n'
+
+tests\unit\test_host_proof_evidence.py:147: AssertionError
 _______________ test_external_transcript_binds_to_evidence[176] _______________
 
 issue = 176, criterion = 'issue #105 AC6', doc_stem = 'h04-windivert-host-proof'
@@ -319,9 +242,36 @@ ev_stem = 'h04-windivert-host-proof-evidence'
 E       AssertionError: #176: external transcript h04-windivert-host-proof.txt missing
 E       assert False
 E        +  where False = exists()
-E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h04-windivert-host-proof.txt').exists
+E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h04-windivert-host-proof.txt').exists
 
 tests\unit\test_host_proof_evidence.py:269: AssertionError
+_____________ test_proof_doc_is_executed_with_required_axes[174] ______________
+
+issue = 174, criterion = 'issue #102 AC7'
+doc_stem = 'h01-native-bandwidth-host-proof'
+ev_stem = 'h01-native-bandwidth-host-proof-evidence'
+
+    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                             ids=[p[0] for p in _PROOFS])
+    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
+>       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
+
+tests\unit\test_host_proof_evidence.py:248: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+issue = 174, doc_stem = 'h01-native-bandwidth-host-proof'
+ev_stem = 'h01-native-bandwidth-host-proof-evidence'
+text = '# Native bandwidth host proof (issue #102 AC7)\n\nStatus: **not executed**. The host-only acceptance leg requires an ...ate after a watchdog restart, and the baseline read-back, without recording\nbearer credentials or customer traffic.\n'
+
+    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
+        """The real proof-doc surface: executed marker, real axes, attribution."""
+>       assert _EXECUTED in text, (
+            f"#{issue}: {doc_stem}.md is not marked executed "
+            f"(missing {_EXECUTED!r})")
+E       AssertionError: #174: h01-native-bandwidth-host-proof.md is not marked executed (missing 'Status: **executed**')
+E       assert 'Status: **executed**' in '# Native bandwidth host proof (issue #102 AC7)\n\nStatus: **not executed**. The host-only acceptance leg requires an ...ate after a watchdog restart, and the baseline read-back, without recording\nbearer credentials or customer traffic.\n'
+
+tests\unit\test_host_proof_evidence.py:147: AssertionError
 _________________ test_no_bearer_credentials_in_any_artifact __________________
 
     def test_no_bearer_credentials_in_any_artifact():
@@ -332,9 +282,33 @@ _________________ test_no_bearer_credentials_in_any_artifact __________________
 E           AssertionError: #174: captured transcript h01-native-bandwidth-host-proof.txt is missing
 E           assert False
 E            +  where False = exists()
-E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
+E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
 
 tests\unit\test_host_proof_evidence.py:284: AssertionError
+_______________ test_external_transcript_binds_to_evidence[173] _______________
+
+issue = 173, criterion = 'issue #104 AC5', doc_stem = 'h03-toxiproxy-host-proof'
+ev_stem = 'h03-toxiproxy-host-proof-evidence'
+
+    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                             ids=[p[0] for p in _PROOFS])
+    def test_external_transcript_binds_to_evidence(issue, criterion, doc_stem, ev_stem):
+        """R5: the captured external transcript file must bind to the evidence JSON.
+    
+        The harness writes docs/validation/transcripts/<stem>.txt from the same
+        ``transcript`` list it stores in the evidence JSON. This check reads the
+        external file and requires every non-empty line to appear in the evidence
+        transcript, so the two captured artifacts cannot drift apart or one be
+        fabricated without the other.
+        """
+        tr_path = _TRANSCRIPTS / f"{doc_stem}.txt"
+>       assert tr_path.exists(), f"#{issue}: external transcript {doc_stem}.txt missing"
+E       AssertionError: #173: external transcript h03-toxiproxy-host-proof.txt missing
+E       assert False
+E        +  where False = exists()
+E        +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h03-toxiproxy-host-proof.txt').exists
+
+tests\unit\test_host_proof_evidence.py:269: AssertionError
 _____________ test_capability_plan_census_executed_and_sufficient _____________
 
     def test_capability_plan_census_executed_and_sufficient():
@@ -352,25 +326,51 @@ _____________ test_capability_plan_census_executed_and_sufficient _____________
 E           AssertionError: #174: census requires doc, evidence and transcript on disk
 E           assert (True and True and False)
 E            +  where True = exists()
-E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/h01-native-bandwidth-host-proof.md').exists
+E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/h01-native-bandwidth-host-proof.md').exists
 E            +  and   True = exists()
-E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/capability-plan/h01-native-bandwidth-host-proof-evidence.json').exists
+E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/capability-plan/h01-native-bandwidth-host-proof-evidence.json').exists
 E            +  and   False = exists()
-E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.QFenzq/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
+E            +    where exists = WindowsPath('C:/Users/Brett/AppData/Local/Temp/issue-tracer-repro.wm2aMF/docs/validation/transcripts/h01-native-bandwidth-host-proof.txt').exists
 
 tests\unit\test_host_proof_evidence.py:354: AssertionError
+_____________ test_proof_doc_is_executed_with_required_axes[173] ______________
+
+issue = 173, criterion = 'issue #104 AC5', doc_stem = 'h03-toxiproxy-host-proof'
+ev_stem = 'h03-toxiproxy-host-proof-evidence'
+
+    @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                             ids=[p[0] for p in _PROOFS])
+    def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
+>       _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
+
+tests\unit\test_host_proof_evidence.py:248: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+
+issue = 173, doc_stem = 'h03-toxiproxy-host-proof'
+ev_stem = 'h03-toxiproxy-host-proof-evidence'
+text = '# Toxiproxy host proof (issue #104 AC5)\n\nStatus: **not executed**. The host-only acceptance leg requires a disposab...-side degradation, verified recovery, and cleanup evidence without recording bearer credentials or customer traffic.\n'
+
+    def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
+        """The real proof-doc surface: executed marker, real axes, attribution."""
+>       assert _EXECUTED in text, (
+            f"#{issue}: {doc_stem}.md is not marked executed "
+            f"(missing {_EXECUTED!r})")
+E       AssertionError: #173: h03-toxiproxy-host-proof.md is not marked executed (missing 'Status: **executed**')
+E       assert 'Status: **executed**' in '# Toxiproxy host proof (issue #104 AC5)\n\nStatus: **not executed**. The host-only acceptance leg requires a disposab...-side degradation, verified recovery, and cleanup evidence without recording bearer credentials or customer traffic.\n'
+
+tests\unit\test_host_proof_evidence.py:147: AssertionError
 =========================== short test summary info ===========================
-FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[174]
-FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[175]
-FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[173]
-FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[176]
-FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[174]
-FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[175]
 FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[173]
+FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[175]
+FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[174]
 FAILED tests/unit/test_host_proof_evidence.py::test_evidence_json_is_executed_with_claims[176]
 FAILED tests/unit/test_host_proof_evidence.py::test_external_transcript_binds_to_evidence[174]
+FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[176]
 FAILED tests/unit/test_host_proof_evidence.py::test_external_transcript_binds_to_evidence[175]
-FAILED tests/unit/test_host_proof_evidence.py::test_external_transcript_binds_to_evidence[173]
+FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[175]
 FAILED tests/unit/test_host_proof_evidence.py::test_external_transcript_binds_to_evidence[176]
+FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[174]
 FAILED tests/unit/test_host_proof_evidence.py::test_no_bearer_credentials_in_any_artifact
+FAILED tests/unit/test_host_proof_evidence.py::test_external_transcript_binds_to_evidence[173]
 FAILED tests/unit/test_host_proof_evidence.py::test_capability_plan_census_executed_and_sufficient
+FAILED tests/unit/test_host_proof_evidence.py::test_proof_doc_is_executed_with_required_axes[173]

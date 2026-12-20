@@ -153,7 +153,7 @@ marker-only record. Any other is out of scope and noted.
 
 | check | file | scope | red at base | green after |
 |---|---|---|---|---|
-| C1 | tests/unit/test_host_proof_evidence.py | four proof docs + four evidence JSONs + secrets scan | 8 FAILED | 9 passed |
+| C1 | tests/unit/test_host_proof_evidence.py | four proof docs + four evidence JSONs + transcript binds + secrets scan + census | 14 FAILED | 16 passed |
 | h01 suite | tests/unit/test_h01_network_fault_profile.py | native bandwidth seam | pass | pass |
 | h02 suite | tests/unit/test_h02_netem_backend.py | netem seam | pass | pass |
 | h03 suite | tests/unit/test_h03_toxiproxy_backend.py | toxiproxy seam | pass | pass |

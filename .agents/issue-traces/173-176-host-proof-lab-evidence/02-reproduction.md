@@ -12,7 +12,7 @@ docs/validation/h04-windivert-host-proof.md:Status: **not executed**
 $ grep -n "status\|claims" docs/validation/capability-plan/h0*-evidence.json
 ... "status": "not_executed", ... "claims": []   (all four)
 $ C:/Python311/python.exe -m pytest tests/unit/test_host_proof_evidence.py -q
-8 failed, 1 passed
+14 failed, 2 passed
 ```
 
 ## Reproduction Verdict
@@ -20,8 +20,9 @@ $ C:/Python311/python.exe -m pytest tests/unit/test_host_proof_evidence.py -q
 REPRODUCED. The four host proofs are unexecuted and the four evidence JSONs
 carry `"status": "not_executed"` with empty `claims`. The frozen validator
 tests/unit/test_host_proof_evidence.py reproduces the absence: at base its four
-per-issue doc checks and four per-issue JSON checks fail (8 failures); its
-secrets scan passes. The capability is complete and wired; the missing artifact
+per-issue doc checks, four per-issue JSON checks, four transcript-bind checks,
+the secrets scan, and the capability census fail (14 failures); two structural
+checks pass. The capability is complete and wired; the missing artifact
 is the captured external state each NON-EXECUTABLE(HOST_ONLY) AC requires.
 
 - Exit code: 1
