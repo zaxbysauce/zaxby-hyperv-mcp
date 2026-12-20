@@ -59,11 +59,12 @@ def _ensure_tls_fixture() -> tuple[Path, Path]:
     for stale in (cert, key):
         if stale.exists():
             stale.unlink()
+    import datetime as _dt
+
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
-    import datetime as _dt
 
     TLS_DIR.mkdir(parents=True, exist_ok=True)
     key_obj = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -335,8 +336,8 @@ def proof_h03() -> dict:
 
 def proof_h01() -> dict:
     """Native Hyper-V bandwidth host proof — issue #174 / #102 AC7."""
-    from hyperv_mcp.networkfault import FaultRequest, NativeBandwidthHost
     from hyperv_mcp import pswindows
+    from hyperv_mcp.networkfault import FaultRequest, NativeBandwidthHost
 
     vm_name = os.environ.get("HOSTPROOF_NATIVE_VM", "Deployment Test 3")
     _assert_vm_allowed(vm_name)
@@ -451,6 +452,7 @@ def _read_cap_bits(vm_name: str) -> int:
     .BandwidthSetting.MaximumBandwidth. 0 means unlimited.
     """
     import json as _json
+
     from hyperv_mcp import pswindows
     script = ("Get-VMNetworkAdapter -VM (Get-VM -Id " + pswindows.ps_quote(vm_name) + " -ErrorAction Stop) | "
               "Select-Object -First 1 | "
@@ -751,11 +753,15 @@ def proof_h04() -> dict:
     import time as _time
     import urllib.request
 
-    from hyperv_mcp.config import Config
     from hyperv_mcp import statestore
+    from hyperv_mcp.config import Config
     from hyperv_mcp.networkfault import (
-        FaultRequest, NetworkFaultService, WinDivertAgentClient, WinDivertBackend,
-        WinDivertTemplate)
+        FaultRequest,
+        NetworkFaultService,
+        WinDivertAgentClient,
+        WinDivertBackend,
+        WinDivertTemplate,
+    )
 
     guest_id = "173-176-synthetic-guest"
     template_id = "loopback-tcp"
@@ -837,7 +843,6 @@ def proof_h04() -> dict:
     # guest leg is attempted and recorded as blocked; the capability measurement
     # below drives the SAME WinDivertAgentClient/WinDivertBackend command
     # contract against a real local guest-agent stand-in.
-    from hyperv_mcp.networkfault import build_service
     prod_cfg_dict = {
         "state_db_path": str(LAB / "state-h04-prod.sqlite"),
         "destructive": {"network_fault": True, "require_confirm": True},
@@ -923,10 +928,12 @@ def proof_h04() -> dict:
 
     # Fail closed: the fault must degrade the path, and clear must restore it.
     if degraded <= baseline:
-        echo.shutdown(); agent.shutdown()
+        echo.shutdown()
+        agent.shutdown()
         raise SystemExit(f"h04: fault did not degrade the path ({degraded:.2f} <= {baseline:.2f})")
     if abs(recovery - baseline) >= abs(degraded - baseline):
-        echo.shutdown(); agent.shutdown()
+        echo.shutdown()
+        agent.shutdown()
         raise SystemExit("h04: clear did not restore the path")
 
     echo.shutdown()

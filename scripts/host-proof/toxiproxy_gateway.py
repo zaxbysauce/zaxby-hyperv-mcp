@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading as _threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +35,6 @@ UPSTREAM_TOKEN = os.environ.get("TOXIPROXY_AUTH_TOKEN", "")
 
 # proxy_id -> live generation of the installed toxic. A remove whose generation
 # is older than the live one is a stale handover: refused, newer effect kept (PC-1).
-import threading as _threading
 _live_gen: dict[str, int] = {}
 _live_lock = _threading.Lock()
 

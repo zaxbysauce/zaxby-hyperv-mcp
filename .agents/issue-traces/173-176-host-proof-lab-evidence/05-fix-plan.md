@@ -184,4 +184,4 @@ are additive under scripts/host-proof/ and are disclosed here.
 <!-- GENERATED from checkpoint.manifest -->
 
 - C1 — C:/Python311/python.exe -m pytest tests/unit/test_host_proof_evidence.py -q
-  - tests/unit/test_host_proof_evidence.py (c57b44a172b78b4c3c3ce5643cddf6ec413c6683)
+  - tests/unit/test_host_proof_evidence.py (37b2e09f04e8b84129e444ee8d9b7ed3b7494c13)

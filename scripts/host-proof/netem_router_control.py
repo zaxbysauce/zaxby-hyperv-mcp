@@ -92,7 +92,7 @@ def _expiry_loop() -> None:
             for k in due:
                 del _expiry[k]
                 _live_gen.pop(k, None)
-        for path_id, direction in due:
+        for _, direction in due:
             iface = DIRECTION_IF.get(direction)
             if iface:
                 _del_qdisc(iface)
