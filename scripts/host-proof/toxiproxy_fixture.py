@@ -56,7 +56,7 @@ def client(port: int, requests: int, tls: bool, cert: str, key: str) -> None:
     for _ in range(requests):
         start = time.perf_counter()
         with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-            sock = ctx.wrap_socket(raw, server_hostname="synthdep") if tls else raw
+            sock = ctx.wrap_socket(raw, server_hostname="synthdep") if ctx is not None else raw
             try:
                 sock.sendall(b"ping")
                 sock.recv(4096)
