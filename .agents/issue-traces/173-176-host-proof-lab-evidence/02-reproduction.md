@@ -70,4 +70,4 @@ the acceptance table above is its semantic source.
 
 checkpoint-tree-id: 9ebba705ea014cc88720ea0d9f919eb946ea297a
 
-issue-tracer-checkpoint-v1 slug=173-176-host-proof-lab-evidence manifest=510af84d40cbcc37f15dbe5247f604d15149d9d9 semantics=019ff155478625fead962c2ac960987827bc9c07 tree=9ebba705ea014cc88720ea0d9f919eb946ea297a
+issue-tracer-checkpoint-v1 slug=173-176-host-proof-lab-evidence manifest=ea4d0ce1b8883a2a4ac55061151ae5c62f197f4c semantics=1887806ff3dd80e0e221689ab9661ab48a4e24ae tree=9ebba705ea014cc88720ea0d9f919eb946ea297a
