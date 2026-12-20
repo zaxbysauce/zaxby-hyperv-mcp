@@ -1,5 +1,13 @@
 # WinDivert guest host proof (issue #105 AC6)
 
+> **Physical guest leg not run.** The physical guest fixture requires a
+> PowerShell Direct guest credential that is not provisioned (the disposable
+> guest is firewalled), so the in-guest `netfault_agent.ps1` is stood in by a
+> real local guest-agent endpoint. The bounded control contract, attestation
+> gating, fenced apply, readback state and generation handover are exercised
+> end to end through the production path; see `guest_limitation` and
+> `physical_guest_leg` in the evidence JSON.
+
 Status: **executed**. The host-only acceptance leg was run through the real
 `NetworkFaultService` windivert backend — real `WinDivertAgentClient` over a real
 HTTP guest transport, real `WinDivertBackend`, real bounded-template validation,
