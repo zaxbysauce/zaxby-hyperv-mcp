@@ -1,0 +1,11 @@
+tls_fixture: generated cert=cert.pem key=key.pem (runtime, not committed)
+proxy_and_upstream: delete: HTTP404 {"error":"proxy not found","status":404} |  | create tls: {"name":"synthdep","listen":"[::]:15000","upstream":"127.0.0.1:16000","enabled":true,"Logger":{},"toxics":[]} | get: {"name":"synthdep","listen":"[::]:15000","upstream":"127.0.0.1:16000","enabled":true,"Logger":{},"toxics":[]}
+baseline_client: latencies_ms=14.50,3.71,5.23,3.23,3.34,3.07,3.39,4.35 | mean_ms=5.10 max_ms=14.50 n=8
+applied: state=applied path=toxiproxy:listener:synthdep gen=1 mode=tls_passthrough toxics=[{"attributes": {"jitter": 0, "latency": 500}, "name": "latency_downstream", "stream": "downstream", "toxicity": 1, "type": "latency"}]
+status_after_apply: [{"state": "applied", "path": "toxiproxy:listener:synthdep"}]
+degraded_client: latencies_ms=1008.41,1005.97,1006.01,1007.00,1005.54,1004.82,1006.83,1008.00 | mean_ms=1006.57 max_ms=1008.41 n=8
+stale_clear_refusal: generation=0 -> NetworkFaultConflict
+control_endpoint_stale_clear: http=409 body={"error": "stale_generation", "generation": 0, "live_generation": 1, "proxy_id": "synthdep"}
+control_endpoint_after_stale: toxics=[{"attributes": {"latency": 500, "jitter": 0}, "name": "latency_downstream", "type": "latency", "stream": "downstream", "toxicity": 1}]
+cleared: state=cleared toxics=[]
+recovery_client: latencies_ms=7.52,2.96,2.80,2.71,2.86,2.75,2.72,2.48 | mean_ms=3.35 max_ms=7.52 n=8

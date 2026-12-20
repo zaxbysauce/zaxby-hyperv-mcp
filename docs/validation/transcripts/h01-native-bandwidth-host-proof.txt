@@ -1,0 +1,8 @@
+vm=Deployment Test 3 guid=48c98eb7-9b41-4809-9eb2-be97798b33d7
+baseline: adapter=Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\E4DCD516-247D-47F2-8639-793AF78E92E9 recorded MaximumBandwidth=0 bits/s (0=unlimited)
+applied: path=native_hyperv_bandwidth:vm:48c98eb7-9b41-4809-9eb2-be97798b33d7:Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\E4DCD516-247D-47F2-8639-793AF78E92E9 gen=3
+degraded: recorded MaximumBandwidth=10000000 bits/s (cap 10000000)
+status_after_apply: [{"state": "applied", "path": "native_hyperv_bandwidth:vm:48c98eb7-9b41-4809-9eb2-be97798b33d7:Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\E4DCD516-247D-47F2-8639-793AF78E92E9"}]
+stale_clear_refusal: generation=2 -> NetworkFaultConflict; cap_preserved=True
+cleared: gen=3
+recovery: recorded MaximumBandwidth=0 bits/s

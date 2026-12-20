@@ -1,7 +1,42 @@
 {
-  "status": "not_executed",
+  "proof": "h01-native-bandwidth-host-proof",
+  "issue": 174,
   "criterion": "issue #102 AC7",
-  "reason": "Host-only evidence requires an approved disposable guest VM with a configured native bandwidth backend and an application routed through it; no such lab was available during implementation.",
-  "evidence_document": "docs/validation/h01-native-bandwidth-host-proof.md",
-  "claims": []
+  "status": "executed",
+  "evidence_document": "h01-native-bandwidth-host-proof.md",
+  "generation": 3,
+  "executed_at": "2026-12-20T03:32:52Z",
+  "host": "Tower (Windows, Hyper-V host); guest VM 'Deployment Test 3'",
+  "topology": "guest VM 'Deployment Test 3' network adapter Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\E4DCD516-247D-47F2-8639-793AF78E92E9 on the Default Switch; native Set/Get-VMNetworkAdapter -MaximumBandwidth",
+  "fixture": "scripts/host-proof/run_host_proof.py h01 driving NetworkFaultService native_hyperv_bandwidth backend (NativeBandwidthHost)",
+  "metric": "recorded MaximumBandwidth bits/s at the hypervisor via BandwidthSetting (0 = unlimited)",
+  "host_limitation": "This Hyper-V build exposes no top-level Get-VMNetworkAdapter.MaximumBandwidth; the recorded QoS cap is read from BandwidthSetting.MaximumBandwidth.",
+  "baseline_mean_ms": 0,
+  "degraded_mean_ms": 10000000,
+  "recovery_mean_ms": 0,
+  "stale_clear_refusal": "NetworkFaultConflict",
+  "claims": [
+    {
+      "fact": "A real native Hyper-V bandwidth cap was applied to the live guest VM's network adapter through the NetworkFaultService native backend (Set-VMNetworkAdapter -MaximumBandwidth), degrading the adapter from unlimited to a bounded cap.",
+      "observed": "apply path=native_hyperv_bandwidth:vm:48c98eb7-9b41-4809-9eb2-be97798b33d7:Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\E4DCD516-247D-47F2-8639-793AF78E92E9, generation=3; degraded recorded MaximumBandwidth=10000000 bits/s"
+    },
+    {
+      "fact": "The hypervisor's recorded QoS cap confirms the degraded fault is in effect.",
+      "observed": "BandwidthSetting.MaximumBandwidth=10000000 (degraded cap 10000000 bits/s = 10 Mbps)"
+    },
+    {
+      "fact": "Clear restored the adapter to its baseline (unlimited) bandwidth.",
+      "observed": "clear generation=3; recorded MaximumBandwidth=0 bits/s (baseline 0)"
+    }
+  ],
+  "transcript": [
+    "vm=Deployment Test 3 guid=48c98eb7-9b41-4809-9eb2-be97798b33d7",
+    "baseline: adapter=Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\E4DCD516-247D-47F2-8639-793AF78E92E9 recorded MaximumBandwidth=0 bits/s (0=unlimited)",
+    "applied: path=native_hyperv_bandwidth:vm:48c98eb7-9b41-4809-9eb2-be97798b33d7:Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\E4DCD516-247D-47F2-8639-793AF78E92E9 gen=3",
+    "degraded: recorded MaximumBandwidth=10000000 bits/s (cap 10000000)",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"native_hyperv_bandwidth:vm:48c98eb7-9b41-4809-9eb2-be97798b33d7:Microsoft:48C98EB7-9B41-4809-9EB2-BE97798B33D7\\\\E4DCD516-247D-47F2-8639-793AF78E92E9\"}]",
+    "stale_clear_refusal: generation=2 -> NetworkFaultConflict; cap_preserved=True",
+    "cleared: gen=3",
+    "recovery: recorded MaximumBandwidth=0 bits/s"
+  ]
 }

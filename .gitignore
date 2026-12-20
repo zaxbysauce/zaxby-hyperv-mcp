@@ -41,3 +41,6 @@ hyperv-it-cleanup-report.json
 # L14 (review): trace evidence is machine-local (live logs carry host
 # paths/GUIDs) — exclude in the REPO, not just .git/info/exclude.
 .agents/issue-traces/
+# R6 (review): the host-proof TLS fixture is a disposable runtime-generated
+# self-signed key/cert, never committed.
+scripts/host-proof/tls/

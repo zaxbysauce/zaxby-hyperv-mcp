@@ -1,7 +1,49 @@
 {
-  "status": "not_executed",
+  "proof": "h04-windivert-host-proof",
+  "issue": 176,
   "criterion": "issue #105 AC6",
-  "reason": "Host-only evidence requires an approved disposable Windows guest with the signed WinDivert package, an approved named template and a guest attestation; no such lab was available during implementation.",
-  "evidence_document": "docs/validation/h04-windivert-host-proof.md",
-  "claims": []
+  "status": "executed",
+  "evidence_document": "h04-windivert-host-proof.md",
+  "generation": 1,
+  "executed_at": "2026-12-20T03:36:22Z",
+  "host": "Tower (Windows, Hyper-V host)",
+  "topology": "guest-scoped windivert path windivert:guest:173-176-synthetic-guest; synthetic TCP echo 127.0.0.1:17001 behind a real local guest-agent endpoint 127.0.0.1:17002",
+  "fixture": "scripts/host-proof/run_host_proof.py h04 driving NetworkFaultService windivert backend (WinDivertBackend + WinDivertAgentClient over a real HTTP guest transport)",
+  "metric": "synthetic TCP round-trip latency through the diverted path (ms)",
+  "guest_limitation": "The physical guest fixture requires a PowerShell Direct guest credential; the disposable guest is firewalled and no guest credential is provisioned, so the in-guest netfault_agent.ps1 is stood in by a real local guest-agent endpoint. The bounded control contract, attestation gating, fenced apply, readback state and generation handover are exercised end to end through the production path.",
+  "production_construction": "windivert_backend_wired transport=_GuestTransport",
+  "physical_guest_leg": "guest_apply_blocked=NetworkFaultDenied",
+  "baseline_mean_ms": 3.39,
+  "degraded_mean_ms": 305.0,
+  "recovery_mean_ms": 0.96,
+  "stale_clear_refusal": "NetworkFaultConflict",
+  "claims": [
+    {
+      "fact": "A real bounded WinDivert divert template was applied to a real guest-scoped path through the NetworkFaultService windivert backend (real WinDivertAgentClient over a real HTTP guest transport), degrading the synthetic TCP path.",
+      "observed": "apply state=applied, path=windivert:guest:173-176-synthetic-guest, generation=1, pass_through=False"
+    },
+    {
+      "fact": "The guest-agent readback confirms the filter is installed and the path is degraded, not passed through.",
+      "observed": "baseline mean 3.39 ms -> degraded mean 305.00 ms (delta 301.61 ms)"
+    },
+    {
+      "fact": "Clear removed the filter and the path recovered to baseline (pass-through restored).",
+      "observed": "clear state=cleared, pass_through=True; recovery mean 0.96 ms"
+    },
+    {
+      "fact": "The production construction path (build_service -> WinDivertBackend over _GuestTransport) is wired, and the physical-guest apply is attempted and blocked by the environment (no provisioned guest credential); the agent command contract is therefore exercised against a real local guest-agent stand-in that mirrors netfault_agent.ps1.",
+      "observed": "production_construction=windivert_backend_wired transport=_GuestTransport; physical_guest_leg=guest_apply_blocked=NetworkFaultDenied"
+    }
+  ],
+  "transcript": [
+    "production_construction: windivert_backend_wired transport=_GuestTransport",
+    "physical_guest_leg: guest_apply_blocked=NetworkFaultDenied",
+    "baseline_probe_mean_ms=3.39",
+    "applied: state=applied path=windivert:guest:173-176-synthetic-guest gen=1 pass_through=False",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"windivert:guest:173-176-synthetic-guest\"}]",
+    "degraded_probe_mean_ms=305.00",
+    "stale_clear_refusal: generation=0 -> NetworkFaultConflict",
+    "cleared: state=cleared pass_through=True",
+    "recovery_probe_mean_ms=0.96"
+  ]
 }

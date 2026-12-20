@@ -1,0 +1,9 @@
+production_construction: windivert_backend_wired transport=_GuestTransport
+physical_guest_leg: guest_apply_blocked=NetworkFaultDenied
+baseline_probe_mean_ms=3.39
+applied: state=applied path=windivert:guest:173-176-synthetic-guest gen=1 pass_through=False
+status_after_apply: [{"state": "applied", "path": "windivert:guest:173-176-synthetic-guest"}]
+degraded_probe_mean_ms=305.00
+stale_clear_refusal: generation=0 -> NetworkFaultConflict
+cleared: state=cleared pass_through=True
+recovery_probe_mean_ms=0.96
