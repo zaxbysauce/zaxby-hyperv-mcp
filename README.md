@@ -250,6 +250,29 @@ definition stores no secrets: set the token variable once for the user
 (`setx HYPERV_MCP_HTTP_TOKEN the-token-value-you-generated` — available from the next logon; PowerShell rejects angle-bracket placeholders, so the line above is literally executable once you substitute your value) and
 the task-spawned controller reads it from the environment.
 
+## 0.28.0 changes
+
+- **Gen1 PS/2 console mouse selection (#79):** PowerShell non-positional mouse
+  operations now select `Msvm_SyntheticMouse` only when its documented
+  `EnabledState` is `2` (guest supports the synthetic mouse). If that device is
+  absent or reports `EnabledState=3` (guest does not support it), `button`,
+  `scroll` and click-at-current-position dispatch to the GUID-scoped
+  `Msvm_Ps2Mouse` before any input is sent, using PS/2's `ButtonState` argument
+  and a signed 8-bit scroll delta range. A null or unexpected state fails closed
+  without dispatching either device. There is no post-failure PS/2 replay: a
+  synthetic failure remains a structured error and is never retried through
+  another device.
+- Successful PowerShell mouse and `run_sequence` results disclose
+  `mouse_device` (`synthetic` or `ps2`), `mouse_fallback_reason`
+  (`synthetic_absent`, `synthetic_disabled`, or null) and
+  `synthetic_return_value` (0 for normal synthetic success, null for a
+  pre-dispatch PS/2 selection). Positional operations remain synthetic-only and
+  refuse a missing or unsupported synthetic mouse; absolute positioning is
+  never emulated with PS/2 relative moves.
+- Version bump: 0.27.0 -> 0.28.0.
+
+(0.28.0 today)
+
 ## 0.27.0 changes
 
 - **Evidence-run sealing and independent verification (#159):** an evidence run now
@@ -262,8 +285,6 @@ the task-spawned controller reads it from the environment.
   tool-schema titles and content serialization in ways the tool-schema freeze and the
   output contract do not accept yet; 2.4 support is a separate follow-up.
 - Version bump: 0.26.0 -> 0.27.0.
-
-(0.27.0 today)
 
 ## 0.26.0 changes
 
@@ -2974,10 +2995,16 @@ automatically per call:
   keyboard input keeps its chunks and pacing inside that process (typed text
   rides stdin as base64 lines), the screenshot fallback chain loops its
   de-duplicated size list inside it, and the mouse is selected with a
-  `SystemName` key filter — with an `Msvm_Ps2Mouse` fallback for button,
-  scroll and click-at-current-position on VMs that expose no synthetic mouse
-  (positional ops report the structured error: absolute positioning has no
-  PS/2 equivalent).
+  `SystemName` key filter before dispatch. `Msvm_SyntheticMouse.EnabledState=2`
+  means the guest supports the synthetic mouse and keeps the synthetic path;
+  absence or state `3` selects `Msvm_Ps2Mouse` for button, scroll and
+  click-at-current-position when available (`ButtonState`, and a signed 8-bit
+  scroll delta range), while null or unexpected states fail closed without
+  dispatching either device. A failed synthetic operation is never replayed
+  through PS/2. Positional ops require a supported synthetic mouse and report
+  the structured error because absolute positioning has no PS/2 equivalent.
+  Success results disclose `mouse_device`, `mouse_fallback_reason` and
+  `synthetic_return_value` for both single operations and `run_sequence`.
 
 Oversized input delivery (issue #81): Windows caps the spawned command line
 at 32766 spawnable characters (CreateProcess's 32767 ceiling includes the
