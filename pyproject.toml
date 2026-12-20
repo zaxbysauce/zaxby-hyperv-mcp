@@ -134,8 +134,10 @@ ignore = ["E501"]
 "tests/unit/test_b01_agent_identity.py" = ["I001"]
 # tests/unit/test_79_ps2_fallback_checks.py is the byte-locked acceptance-check
 # file of the issue-#79 red checkpoint (manifest blob 76db4499...): its bytes
-# are frozen by the trace protocol, so the author-era unused fixture-helper
-# import cannot be removed by the linter without invalidating the checkpoint.
+# are frozen by the trace protocol, so its unused Config import cannot be
+# removed by the linter without invalidating the checkpoint. Ruff's per-file
+# ignore is file-wide (it cannot target one import); new tests that exercise
+# this behavior must live in a separate, linted file.
 "tests/unit/test_79_ps2_fallback_checks.py" = ["F401"]
 
 [tool.mypy]

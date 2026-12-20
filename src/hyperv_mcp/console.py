@@ -844,7 +844,7 @@ _KEYBOARD_LOOKUP_SOFT = (
 # per-device association scan this replaces was O(#mice on host) WMI calls.
 _MOUSE_SYNTHETIC = (
     "$m = Get-CimInstance -Namespace '" + _WMI_NS + "' -ClassName Msvm_SyntheticMouse "
-    "-Filter \"SystemName='$vmTarget'\"\n"
+    "-Filter \"SystemName='$vmTarget'\" -EA Stop\n"
 )
 
 # PS/2 fallback (AC14): Msvm_Ps2Mouse supports SetButtonState, SetScrollPosition
@@ -852,7 +852,7 @@ _MOUSE_SYNTHETIC = (
 # only — positional ops raise the structured error instead of acting.
 _MOUSE_PS2 = (
     "$m = Get-CimInstance -Namespace '" + _WMI_NS + "' -ClassName Msvm_Ps2Mouse "
-    "-Filter \"SystemName='$vmTarget'\"\n"
+    "-Filter \"SystemName='$vmTarget'\" -EA Stop\n"
 )
 
 
@@ -1057,9 +1057,8 @@ def _folded_mouse_positional_script(
         _VM_LOOKUP,
         _MOUSE_SYNTHETIC,
         "$mouseStateProp = 'Enabled' + 'State'\n",
-        "if ((-not $m) -or ($m.$mouseStateProp -ne 2)) { throw 'no synthetic mouse device associated with the VM; "
-        "absolute positioning is unavailable (the PS/2 fallback supports button, "
-        "scroll and click-at-current-position only)' }",
+        "if (-not $m) { throw 'no synthetic mouse device associated with the VM' }",
+        "if ($m.$mouseStateProp -ne 2) { throw 'no synthetic mouse device usable by this guest' }",
         _VMID_EMIT_LINE,
         _HEAD_LOOKUP,
         # The guard rejects a head that reports no resolution as well as a head
@@ -4005,7 +4004,14 @@ def _mouse_op(
         "$mouseStateProp = 'Enabled' + 'State'\n",
         *_mouse_selection_lines(),
         _VMID_EMIT_LINE,
+        # Emit the selected device before the method call so a failure or
+        # timeout can name it, and mark dispatch only after the pre-dispatch
+        # guard succeeded. The ledger bump still runs under the input lock,
+        # but only for a call that reached dispatch (or whose outcome timed out).
+        "Write-Output ('MOUSE_DEVICE=' + $mouseDevice)",
+        "if ($mouseFallbackReason -ne '') { Write-Output ('MOUSE_FALLBACK_REASON=' + $mouseFallbackReason) }",
         ps2_guard.rstrip("\n") if ps2_guard else "",
+        "Write-Output 'MOUSE_DISPATCHED=1'",
         "if ($mouseDevice -eq 'ps2') {",
         "    $r = Invoke-CimMethod -InputObject $m -MethodName " + method
         + " -ErrorAction Stop -Arguments " + ps2_args,
@@ -4014,17 +4020,26 @@ def _mouse_op(
         + " -ErrorAction Stop -Arguments " + args_literal,
         "}",
         "if ($r.ReturnValue -ne 0) { throw ('" + method
-        + " failed with ReturnValue=' + $r.ReturnValue) }",
+        + " failed with ReturnValue=' + $r.ReturnValue + ' (device=' + $mouseDevice + ')') }",
         "Write-Output ('RC=' + $r.ReturnValue)",
-        "Write-Output ('MOUSE_DEVICE=' + $mouseDevice)",
-        "if ($mouseFallbackReason -ne '') { Write-Output ('MOUSE_FALLBACK_REASON=' + $mouseFallbackReason) }",
     ])
     with _input_lock(ref):
-        _bump_input(ref)
         result = _run(cfg, script, timeout_s=90, timing=timing)
-    _check_input_rc(result, f"console mouse {detail}", ref.name)
-    _validate_vmid_hint(result, ref.name)
+        dispatched = result.timed_out or any(
+            line.strip() == "MOUSE_DISPATCHED=1"
+            for line in (result.stdout or "").splitlines()
+        )
+        if dispatched:
+            _bump_input(ref)
     meta_lines, _payload, _all_values = _meta_lines(result)
+    try:
+        _check_input_rc(result, f"console mouse {detail}", ref.name)
+    except ConsoleError as exc:
+        device = meta_lines.get("MOUSE_DEVICE")
+        if device in ("synthetic", "ps2") and "device=" not in str(exc):
+            raise ConsoleError(f"{exc} (device={device})") from None
+        raise
+    _validate_vmid_hint(result, ref.name)
     device = meta_lines.get("MOUSE_DEVICE")
     out = {"ok": True, "operation": detail, "vm_name": ref.name}
     if device in ("synthetic", "ps2"):
@@ -5099,6 +5114,34 @@ def _reject_oversized_sequence_plan(cfg, script: str, plan: list[dict]) -> None:
             "reduce steps or per-step payload")
 
 
+def _sequence_ps2_scroll_preflight_lines(plan: list[dict]) -> list[str]:
+    """Reject an out-of-range PS/2 scroll before any earlier step dispatches.
+
+    The first-step case (index 0) keeps the existing per-step error shape so
+    the frozen C6 check remains green. When a bad scroll appears after an
+    earlier step, the plan exits before the step loop and reports every step
+    without calling a mouse method.
+    """
+    bad = next(
+        (i for i, s in enumerate(plan)
+         if s["action"] == "scroll" and (int(s["delta"]) < -128 or int(s["delta"]) > 127)),
+        None,
+    )
+    if bad is None or bad == 0:
+        return []
+    delta = int(plan[bad]["delta"])
+    msg = f"PS/2 scroll delta out of signed 8-bit range (-128..127): {delta}"
+    err_b64 = base64.b64encode(msg.encode("utf-8")).decode("ascii")
+    lines = ["if ($md -eq 'ps2') {", "Write-Output 'MOUSE_PREFLIGHT_REFUSAL=ps2_scroll_range'"]
+    for i in range(len(plan)):
+        if i == bad:
+            lines.append(f"Write-Output 'STEP={i} OK=0 ERR={err_b64}'")
+        else:
+            lines.append(f"Write-Output 'STEP={i} SKIPPED=1'")
+    lines += ["exit 0", "}"]
+    return lines
+
+
 def _sequence_script(
     cfg, prelude: str, plan: list[dict], expect_frame_hash: str,
     expect_boot_epoch: int | None, timeout_s: int, width: int, height: int,
@@ -5136,9 +5179,8 @@ def _sequence_script(
             parts.append("$msp = 'Enabled' + 'State'\n")
             if uses_positional:
                 parts += [
-                    "if ((-not $m) -or ($m.$msp -ne 2)) { throw 'no synthetic "
-                    "mouse device associated with the VM; absolute positioning is unavailable "
-                    "(the PS/2 fallback supports button, scroll and click-at-current-position only)' }",
+                    "if (-not $m) { throw 'no synthetic mouse device associated with the VM' }",
+                    "if ($m.$msp -ne 2) { throw 'no synthetic mouse device usable by this guest' }",
                     "$mousePos = $m",
                 ]
             if uses_nonpositional_mouse:
@@ -5205,6 +5247,7 @@ def _sequence_script(
                     + ", ".join(f"$__p{i}" for i in range(len(text_steps))) + ")")
             parts.append("$ti = 0")
         parts.append("$seqFailed = $false")
+        parts += _sequence_ps2_scroll_preflight_lines(plan)
         for i, step in enumerate(plan):
             parts += _sequence_step_block(
                 i, step, read_expr, width, height, compact_codes=i in compact)
@@ -5728,7 +5771,8 @@ def run_sequence(
         steps_out = _parse_sequence_steps(result.stdout or "")
         if not steps_out:
             steps_out = [{"index": i, "ok": True} for i in range(len(plan))]
-        _bump_if_input_plan()
+        if meta.get("MOUSE_PREFLIGHT_REFUSAL") != "ps2_scroll_range":
+            _bump_if_input_plan()
     # The ALLOW audit stays after the lock: it does not guard freshness.
     if guard_step is not None:
         # PRR-004: audit the guard's allow only now — the in-script
@@ -5748,7 +5792,15 @@ def run_sequence(
             mouse_fields["synthetic_return_value"] = None
         else:
             mouse_fields["mouse_fallback_reason"] = None
-            mouse_fields["synthetic_return_value"] = 0
+            mouse_indices = [
+                i for i, s in enumerate(plan)
+                if s["action"] in ("mouse_click_here", "button", "scroll", "mouse_positional")
+            ]
+            mouse_steps_ok = bool(mouse_indices) and all(
+                i < len(steps_out) and steps_out[i].get("ok") is True
+                for i in mouse_indices
+            )
+            mouse_fields["synthetic_return_value"] = 0 if mouse_steps_ok else None
     return {
         "ok": True, "vm_name": ref.name,
         **({"boot_epoch": boot_epoch} if boot_epoch is not None else {}),
