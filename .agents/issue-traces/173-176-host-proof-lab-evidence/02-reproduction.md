@@ -48,7 +48,8 @@ The four host-only ACs are NON-EXECUTABLE(HOST_ONLY); their substitute evidence
 is the captured external state (updated proof doc + evidence JSON per issue).
 The executable binding is one frozen validator over all eight artifacts. It is
 DISCRIMINATING: RED at base (all four docs `not executed`, all four JSONs
-`not_executed` with empty claims -> 8 failing assertions), GREEN after the four
+`not_executed` with empty claims, four transcript-bind checks, the secrets scan,
+and the capability census -> 14 failing assertions), GREEN after the four
 host proofs run and the artifacts are updated. It does not re-run the lab.
 
 | AC | class | check | argv | expect | pre-fix | post-fix | notes |
@@ -59,12 +60,12 @@ host proofs run and the artifacts are updated. It does not re-run the lab.
 
 Frozen at base `e037767b70f909fb182b9a68c1d64f8e9ab18c09` before any fix code
 existed. Check C1 (DISCRIMINATING) is RED at base: the base leg exits 1 with
-10 `FAILED tests/unit/test_host_proof_evidence.py` assertions (log
+14 `FAILED tests/unit/test_host_proof_evidence.py` assertions (log
 repro/C1.base.log). The checkpoint manifest is
-repro/checkpoint.manifest (v2, one CHECKPOINT row + five reasoned AMEND rows
+repro/checkpoint.manifest (v2, one CHECKPOINT row + nine reasoned AMEND rows
 for C1: the validator was strengthened from marker-only to a per-issue schema,
 the argv was moved to the repo venv interpreter, and a cluster census was added;
-the effective C1 blob is the latest AMEND, `3287069845d5d19c0079eabeae7e26f012eb2730`);
+the effective C1 blob is the latest AMEND, `37b2e09f04e8b84129e444ee8d9b7ed3b7494c13`);
 the acceptance table above is its semantic source.
 
 checkpoint-tree-id: 9ebba705ea014cc88720ea0d9f919eb946ea297a

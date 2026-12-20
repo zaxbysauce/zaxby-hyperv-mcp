@@ -37,7 +37,8 @@ proves the update.
 ## Executable binding
 
 - `tests/unit/test_host_proof_evidence.py` — the frozen validator (check C1).
-  RED at base (8 failing assertions over the four placeholder docs/JSONs);
+  RED at base (14 failing assertions: the four placeholder docs, four JSONs,
+  four transcript-bind checks, the secrets scan, and the capability census);
   GREEN only when each proof doc reads `Status: **executed**` with the six
   recorded axes and each evidence JSON reads `"status": "executed"` with
   non-empty, attributed, numerically coherent, secret-free claims.
