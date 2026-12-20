@@ -1,7 +1,68 @@
 {
-  "status": "not_executed",
+  "proof": "h03-toxiproxy-host-proof",
+  "issue": 173,
   "criterion": "issue #104 AC5",
-  "reason": "Host-only evidence requires a disposable real Toxiproxy deployment and a synthetic VB/Electron fixture; neither was available during implementation.",
-  "evidence_document": "docs/validation/h03-toxiproxy-host-proof.md",
-  "claims": []
+  "status": "executed",
+  "evidence_document": "h03-toxiproxy-host-proof.md",
+  "generation": 1,
+  "executed_at": "2026-12-20T03:36:12Z",
+  "host": "Tower (Windows, Hyper-V host), Docker 29.10.2",
+  "proxy_version": "2.13.0",
+  "fixture": "scripts/host-proof/toxiproxy_fixture.py (TLS echo backend + TLS latency-measuring client)",
+  "gateway": "scripts/host-proof/toxiproxy_gateway.py (authenticated control gateway)",
+  "topology": "synthdep listener 127.0.0.1:15000 -> upstream 127.0.0.1:16000, Docker container toxi-lab-173",
+  "metric": "synthetic client round-trip latency through the Toxiproxy proxy (ms)",
+  "tls_passthrough": true,
+  "tls_mode_readback": "tls_passthrough",
+  "control_endpoint_stale_clear_http": 409,
+  "tls_fixture": "real TLS handshake (self-signed synthdep cert); the latency toxic is applied to the encrypted stream, not a plain TCP ping",
+  "bypass_exclusions": [
+    "direct: traffic that does not traverse the synthdep proxy is not impaired",
+    "quic: UDP/QUIC is not proxied by this TCP Toxiproxy listener",
+    "main_process: the host MCP main process is not routed through the proxy",
+    "native: native Hyper-V paths are not affected by the proxy toxic"
+  ],
+  "baseline_mean_ms": 5.1,
+  "degraded_mean_ms": 1006.57,
+  "recovery_mean_ms": 3.35,
+  "stale_clear_refusal": "NetworkFaultConflict",
+  "claims": [
+    {
+      "fact": "A real Toxiproxy 2.13.0 proxy 'synthdep' (listener 127.0.0.1:15000 -> upstream 127.0.0.1:16000) was driven through the NetworkFaultService toxiproxy backend over an authenticated control gateway.",
+      "observed": "apply state=applied, path=toxiproxy:listener:synthdep, generation=1"
+    },
+    {
+      "fact": "A bounded latency toxic (500 ms, jitter 0) was applied and read back on the live proxy.",
+      "observed": "effective toxics=[{\"attributes\": {\"jitter\": 0, \"latency\": 500}, \"name\": \"latency_downstream\", \"stream\": \"downstream\", \"toxicity\": 1, \"type\": \"latency\"}]"
+    },
+    {
+      "fact": "The synthetic client observed client-side degradation under the toxic.",
+      "observed": "baseline mean 5.10 ms -> degraded mean 1006.57 ms (delta 1001.47 ms)"
+    },
+    {
+      "fact": "Clear removed the toxic and the client recovered to baseline.",
+      "observed": "clear state=cleared; recovery mean 3.35 ms"
+    },
+    {
+      "fact": "The session was a real TLS handshake through the proxy, so the toxic was applied to an encrypted stream (TLS passthrough), not a plain TCP ping.",
+      "observed": "TLS client mean 5.10 -> 1006.57 -> 3.35 ms; direct/QUIC/main-process/native paths excluded"
+    },
+    {
+      "fact": "The service configured and read back TLS passthrough mode, and the control gateway refused a stale-generation toxic removal while preserving the newer toxic.",
+      "observed": "readback mode=tls_passthrough; control_endpoint_stale_clear http=409"
+    }
+  ],
+  "transcript": [
+    "tls_fixture: generated cert=cert.pem key=key.pem (runtime, not committed)",
+    "proxy_and_upstream: delete: HTTP404 {\"error\":\"proxy not found\",\"status\":404} |  | create tls: {\"name\":\"synthdep\",\"listen\":\"[::]:15000\",\"upstream\":\"127.0.0.1:16000\",\"enabled\":true,\"Logger\":{},\"toxics\":[]} | get: {\"name\":\"synthdep\",\"listen\":\"[::]:15000\",\"upstream\":\"127.0.0.1:16000\",\"enabled\":true,\"Logger\":{},\"toxics\":[]}",
+    "baseline_client: latencies_ms=14.50,3.71,5.23,3.23,3.34,3.07,3.39,4.35 | mean_ms=5.10 max_ms=14.50 n=8",
+    "applied: state=applied path=toxiproxy:listener:synthdep gen=1 mode=tls_passthrough toxics=[{\"attributes\": {\"jitter\": 0, \"latency\": 500}, \"name\": \"latency_downstream\", \"stream\": \"downstream\", \"toxicity\": 1, \"type\": \"latency\"}]",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"toxiproxy:listener:synthdep\"}]",
+    "degraded_client: latencies_ms=1008.41,1005.97,1006.01,1007.00,1005.54,1004.82,1006.83,1008.00 | mean_ms=1006.57 max_ms=1008.41 n=8",
+    "stale_clear_refusal: generation=0 -> NetworkFaultConflict",
+    "control_endpoint_stale_clear: http=409 body={\"error\": \"stale_generation\", \"generation\": 0, \"live_generation\": 1, \"proxy_id\": \"synthdep\"}",
+    "control_endpoint_after_stale: toxics=[{\"attributes\": {\"latency\": 500, \"jitter\": 0}, \"name\": \"latency_downstream\", \"type\": \"latency\", \"stream\": \"downstream\", \"toxicity\": 1}]",
+    "cleared: state=cleared toxics=[]",
+    "recovery_client: latencies_ms=7.52,2.96,2.80,2.71,2.86,2.75,2.72,2.48 | mean_ms=3.35 max_ms=7.52 n=8"
+  ]
 }

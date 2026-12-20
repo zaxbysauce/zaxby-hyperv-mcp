@@ -1205,7 +1205,15 @@ class NativeBandwidthHost:
         return data if isinstance(data, list) else ([data] if data else [])
 
     def read_bandwidth(self, vm_key: str, adapter_id: str) -> dict:
-        script = "$vm = Get-VM -Id " + pswindows.ps_quote(vm_key) + " -ErrorAction Stop; $a = Get-VMNetworkAdapter -VM $vm | Where-Object { $_.Id -eq " + pswindows.ps_quote(adapter_id) + " }; [pscustomobject]@{bits_per_s=$a.MaximumBandwidth} | ConvertTo-Json -Compress"
+        # Review R1 (round 1): read the EFFECTIVE cap from BandwidthSetting, not
+        # the raw MaximumBandwidth property. Set-VMNetworkAdapter
+        # -MaximumBandwidth writes BandwidthSetting.MaximumBandwidth; the raw
+        # property reads back null after an apply, so a service-level clear could
+        # not observe the cap and never reset it. BandwidthSetting is the
+        # authoritative effective value and restores the clear path.
+        script = ("$vm = Get-VM -Id " + pswindows.ps_quote(vm_key) + " -ErrorAction Stop; "
+                  "$a = Get-VMNetworkAdapter -VM $vm | Where-Object { $_.Id -eq " + pswindows.ps_quote(adapter_id) + " }; "
+                  "[pscustomobject]@{bits_per_s=$a.BandwidthSetting.MaximumBandwidth} | ConvertTo-Json -Compress")
         return self._run(script)
 
     def write_bandwidth(self, vm_key: str, adapter_id: str, bits_per_s: int | None) -> dict:

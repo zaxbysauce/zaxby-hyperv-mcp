@@ -1,7 +1,63 @@
 {
-  "status": "not_executed",
+  "proof": "h02-netem-router-host-proof",
+  "issue": 175,
   "criterion": "issue #103 AC6",
-  "reason": "Host-only evidence requires an approved isolated-router lab with synthetic Windows traffic and a surviving management channel; no such lab was available during implementation.",
-  "evidence_document": "docs/validation/h02-netem-router-host-proof.md",
-  "claims": []
+  "status": "executed",
+  "evidence_document": "h02-netem-router-host-proof.md",
+  "generation": 1,
+  "executed_at": "2026-12-20T04:15:01Z",
+  "host": "Tower (Windows, Hyper-V host), Docker 29.10.2, netem router container netem-router-173 with iproute2 tc netem",
+  "topology": "Disposable router eth0/eth1 with ip_forward; synthetic client 10.10.10.3, server 10.10.20.3; authenticated control server http://127.0.0.1:19091; c2s on eth1 egress, s2c on eth0 egress",
+  "fixture": "scripts/host-proof/netem_router_control.py (tc netem control plane) + scripts/host-proof/netem_traffic.py (TCP latency probe through the router)",
+  "impairment": "delay 200 ms + loss 5% applied in both directions",
+  "metric": "synthetic client TCP round-trip latency through the netem router (ms)",
+  "baseline_mean_ms": 0.5,
+  "degraded_mean_ms": 1483.23,
+  "recovery_mean_ms": 0.55,
+  "stale_clear_refusal": "NetworkFaultConflict",
+  "control_endpoint_stale_clear_http": 409,
+  "management_channel_during_fault_http": 200,
+  "management_channel_after_expiry_http": 200,
+  "expiry_generation": 2,
+  "expiry_recovery_mean_ms": 0.64,
+  "expiry_restored_path": true,
+  "claims": [
+    {
+      "fact": "A real tc netem router was driven through the NetworkFaultService netem backend over an authenticated control server, degrading both directions.",
+      "observed": "apply state=applied, path=netem:vm:netem-lab-173:lab173, generation=1"
+    },
+    {
+      "fact": "Synthetic TCP traffic through the router degraded under delay 200 ms + loss 5% in both directions.",
+      "observed": "baseline mean 0.50 ms -> degraded mean 1483.23 ms (delta 1482.73 ms)"
+    },
+    {
+      "fact": "A stale clear (superseded generation) was refused, and the real clear restored the path.",
+      "observed": "stale_clear=NetworkFaultConflict; clear state=cleared; recovery mean 0.55 ms"
+    },
+    {
+      "fact": "The router control endpoint refused a stale-generation clear and preserved the newer qdisc, and the management channel survived the fault and a service-driven expiry.",
+      "observed": "control_endpoint_stale_clear http=409; management_during_fault http=200"
+    },
+    {
+      "fact": "The production expiry path (service.expire, the watchdog entry point) cleared the fault's qdisc once its profile TTL lapsed and restored the path while the management channel stayed up. The service write path does not arm the router's own TTL timer, so the removal is the service watchdog's, not the router timer's.",
+      "observed": "expiry_apply gen=2 ttl=3s; expiry_read_active=False; expiry_recovery mean 0.64 ms; management_after_expiry http=200"
+    }
+  ],
+  "transcript": [
+    "baseline_probe_mean_ms=0.50",
+    "applied: state=applied path=netem:vm:netem-lab-173:lab173 gen=1",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"netem:vm:netem-lab-173:lab173\"}]",
+    "degraded_probe_mean_ms=1483.23",
+    "stale_clear_refusal: generation=0 -> NetworkFaultConflict",
+    "control_endpoint_stale_clear: http=409 body={\"error\": \"stale_generation\", \"generation\": 0, \"live_generation\": 1, \"direction\": \"client_to_service\"}",
+    "control_endpoint_after_stale: active=True impairment={\"delay\": 200.0, \"loss\": 5.0}",
+    "management_channel_during_fault: http=200",
+    "cleared: state=cleared",
+    "recovery_probe_mean_ms=0.55",
+    "expiry_apply: state=applied gen=2 ttl=3s",
+    "expiry_expire: touched=1",
+    "expiry_read_after_expire: active=False",
+    "expiry_recovery_probe_mean_ms=0.64",
+    "management_channel_after_expiry: http=200"
+  ]
 }

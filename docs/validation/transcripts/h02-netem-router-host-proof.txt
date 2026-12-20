@@ -1,0 +1,15 @@
+baseline_probe_mean_ms=0.50
+applied: state=applied path=netem:vm:netem-lab-173:lab173 gen=1
+status_after_apply: [{"state": "applied", "path": "netem:vm:netem-lab-173:lab173"}]
+degraded_probe_mean_ms=1483.23
+stale_clear_refusal: generation=0 -> NetworkFaultConflict
+control_endpoint_stale_clear: http=409 body={"error": "stale_generation", "generation": 0, "live_generation": 1, "direction": "client_to_service"}
+control_endpoint_after_stale: active=True impairment={"delay": 200.0, "loss": 5.0}
+management_channel_during_fault: http=200
+cleared: state=cleared
+recovery_probe_mean_ms=0.55
+expiry_apply: state=applied gen=2 ttl=3s
+expiry_expire: touched=1
+expiry_read_after_expire: active=False
+expiry_recovery_probe_mean_ms=0.64
+management_channel_after_expiry: http=200

@@ -885,3 +885,36 @@ def test_vm_removal_clears_owned_profile_before_delete(tmp_path, monkeypatch):
         agent_isolation.reconcile_before_remove(cfg, OTHER_VM)
     finally:
         agent_isolation.clear_default_cleanup_provider(service)
+
+
+def test_read_bandwidth_reads_bandwidth_setting_maximum_bandwidth(
+        tmp_path, monkeypatch):
+    """R1 regression — the native host reads the EFFECTIVE cap from
+    ``BandwidthSetting.MaximumBandwidth``, not the raw ``MaximumBandwidth``
+    property.
+
+    ``Set-VMNetworkAdapter -MaximumBandwidth`` writes
+    ``BandwidthSetting.MaximumBandwidth``; the raw property reads back null
+    after an apply, so a service-level clear could not observe the cap and
+    never reset it. This check binds the read to the authoritative effective
+    value by capturing the generated PowerShell.
+    """
+    cfg = _cfg(tmp_path)
+    host = networkfault.NativeBandwidthHost(cfg)
+    captured: list[str] = []
+
+    def _fake_run(script):
+        captured.append(script)
+        return {"bits_per_s": BASELINE_CAP}
+
+    monkeypatch.setattr(host, "_run", _fake_run)
+    result = host.read_bandwidth(VM, "nic-a")
+
+    assert len(captured) == 1, (
+        f"read_bandwidth must run exactly one host script, got {captured}")
+    script = captured[0]
+    assert "$a.BandwidthSetting.MaximumBandwidth" in script, (
+        "read_bandwidth must read the effective cap from BandwidthSetting, "
+        f"got {script}")
+    assert result == {"bits_per_s": BASELINE_CAP}, (
+        f"read_bandwidth must return the host's answer, got {result}")

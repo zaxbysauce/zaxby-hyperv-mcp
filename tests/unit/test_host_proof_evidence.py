@@ -1,0 +1,367 @@
+"""Host-proof evidence validator — issues #173 #174 #175 #176.
+
+Each of the four NON-EXECUTABLE(HOST_ONLY) acceptance criteria of the collated
+#102+#103+#104+#105 network-fault bundle is closed by NAMED SUBSTITUTE EVIDENCE
+(CONTRIBUTING.md#L86): a captured external state. This validator is the
+executable binding over that captured state. It does NOT re-run the lab (the lab
+is not a CI resource); it asserts the captured evidence is present,
+well-formed, numerically coherent, correctly attributed, and free of secrets.
+
+RED at base: all four proof docs read ``Status: **not executed**`` and all four
+evidence JSONs read ``"status": "not_executed"`` with ``"claims": []``.
+GREEN only after the four host proofs run AND each artifact carries a complete,
+attributed, secret-free record. A marker-only or fabricated record fails.
+
+Per-issue checks (consolidated as C1 over four parameterized proof sets):
+  #174 / #102 AC7  native bandwidth  (h01)
+  #175 / #103 AC6  netem router      (h02)
+  #173 / #104 AC5  Toxiproxy         (h03)
+  #176 / #105 AC6  WinDivert guest   (h04)
+  shared: no bearer credentials or token material in any artifact.
+
+The per-issue assertion surface lives in ``_validate_doc`` / ``_validate_ev``.
+The parameterized tests and the marker-only / fabricated-record guardrails both
+call those same functions, so a guardrail cannot drift from the real check.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[2]
+_DOCS = _REPO / "docs" / "validation"
+_EVIDENCE = _DOCS / "capability-plan"
+_TRANSCRIPTS = _DOCS / "transcripts"
+
+# (issue, criterion, doc stem, evidence stem)
+_PROOFS = [
+    (174, "issue #102 AC7", "h01-native-bandwidth-host-proof",
+     "h01-native-bandwidth-host-proof-evidence"),
+    (175, "issue #103 AC6", "h02-netem-router-host-proof",
+     "h02-netem-router-host-proof-evidence"),
+    (173, "issue #104 AC5", "h03-toxiproxy-host-proof",
+     "h03-toxiproxy-host-proof-evidence"),
+    (176, "issue #105 AC6", "h04-windivert-host-proof",
+     "h04-windivert-host-proof-evidence"),
+]
+
+_EXECUTED = "Status: **executed**"
+_NOT_EXECUTED = "not executed"
+# Marker lines the executed proof doc must carry, each with a real value after
+# the colon (a bare heading is not enough).
+_REQUIRED_AXES = (
+    "Recorded host:",
+    "Recorded guest:",
+    "Recorded topology:",
+    "Recorded fixture:",
+    "Measured result:",
+    "Cleanup readback:",
+)
+# Evidence JSON fields every executed proof must carry, with a non-empty value.
+_REQUIRED_EVIDENCE_STR = ("host", "topology", "fixture", "evidence_document")
+# Numeric fields that must be present and coherent (degradation observed, then
+# recovery toward baseline).
+_REQUIRED_EVIDENCE_NUM = ("baseline_mean_ms", "degraded_mean_ms", "recovery_mean_ms")
+
+# Credential material that must never appear in an artifact. PC-5: the scan is
+# name-agnostic — a credential-profile password variable can be named anything
+# valid (config._set_profile_secret accepts any _ENV_NAME_RE name), so the scan
+# matches ANY upper-snake name carrying a credential keyword followed by an
+# assignment, not just the legacy *_PASSWORD_ENV suffix. It also covers GitHub
+# token shapes, Bearer assignments, the fixed backend/guest/host credential env
+# vars, and JSON credential keys.
+_SECRET_PAT = re.compile(
+    r"(gho_[A-Za-z0-9]+|ghp_[A-Za-z0-9]+|github_pat_"
+    r"|Bearer\s+[A-Za-z0-9._-]{8,}"
+    r"|HYPERV_MCP_(?:TOXIPROXY|NETEM|NETFAULT|HTTP)_TOKEN=\S+"
+    r"|HYPERV_GUEST(?:_VICTIM)?_PASSWORD=\S+"
+    r"|HYPERV_HOST_PASSWORD=\S+"
+    r"|\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|PW|SECRET|TOKEN|CREDENTIAL|APIKEY|API_KEY)[A-Z0-9_]*\s*[:=]\s*[^\s,;\"']+"
+    r"|\"(?:token|auth_token|password)\"\s*:\s*\"[^\"]+\""
+    # R6: a committed PEM private-key block is credential material even though it
+    # carries no token/assignment shape.
+    r"|-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)"
+)
+
+
+def _scan_secrets(text: str):
+    """Return the first credential-material match in ``text``, or None."""
+    return _SECRET_PAT.search(text)
+
+
+# Per-issue semantic requirements beyond the generic schema. Each proof declares
+# the unit of its numeric fields; the check proves the captured numbers are in
+# that unit and that the degradation/recovery direction is real, so a record
+# cannot pass by stuffing one unit's values into another unit's fields.
+_PER_ISSUE = {
+    174: {"unit": "bits/s", "integer": True},   # native bandwidth cap, bits/s
+    175: {"unit": "ms", "integer": False},       # netem latency, ms
+    173: {"unit": "ms", "integer": False},       # toxiproxy latency, ms
+    176: {"unit": "ms", "integer": False},       # windivert latency, ms
+}
+
+# R5 (review round 1): each proof must carry its recovery/cleanup legs, not just
+# the degradation. ``fields`` are evidence-JSON keys that must be present and
+# truthy; ``transcript`` substrings must appear in the captured transcript so a
+# record cannot pass by recording only the apply. h02 adds the production
+# expiry leg; h04 adds the blocked physical-guest leg.
+_REQUIRED_LEGS = {
+    174: {"fields": ["stale_clear_refusal"],
+          "transcript": ["stale_clear_refusal", "cleared"]},
+    175: {"fields": ["stale_clear_refusal", "expiry_restored_path"],
+          "transcript": ["stale_clear_refusal", "expiry", "cleared"]},
+    173: {"fields": ["stale_clear_refusal"],
+          "transcript": ["stale_clear_refusal", "cleared"]},
+    176: {"fields": ["stale_clear_refusal", "physical_guest_leg"],
+          "transcript": ["stale_clear_refusal", "cleared", "physical_guest_leg"]},
+}
+
+
+def _doc(issue: int, stem: str) -> str:
+    path = _DOCS / f"{stem}.md"
+    assert path.exists(), f"{stem}.md missing"
+    return path.read_text(encoding="utf-8")
+
+
+def _evidence(issue: int, stem: str) -> dict:
+    path = _EVIDENCE / f"{stem}.json"
+    assert path.exists(), f"{stem}.json missing"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _axis_value(text: str, axis: str) -> str:
+    """Return the text following an axis marker, or '' when absent/empty."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(axis):
+            return stripped[len(axis):].strip()
+    return ""
+
+
+def _validate_doc(issue: int, doc_stem: str, ev_stem: str, text: str) -> None:
+    """The real proof-doc surface: executed marker, real axes, attribution."""
+    assert _EXECUTED in text, (
+        f"#{issue}: {doc_stem}.md is not marked executed "
+        f"(missing {_EXECUTED!r})")
+    assert _NOT_EXECUTED not in text, (
+        f"#{issue}: {doc_stem}.md still says 'not executed'")
+    for axis in _REQUIRED_AXES:
+        value = _axis_value(text, axis)
+        assert value, f"#{issue}: {doc_stem}.md axis {axis!r} has no value"
+        assert len(value) >= 12, (
+            f"#{issue}: {doc_stem}.md axis {axis!r} value is too thin: {value!r}")
+    # Attribution: the doc must name its evidence JSON.
+    assert f"{ev_stem}.json" in text, (
+        f"#{issue}: {doc_stem}.md does not attribute {ev_stem}.json")
+
+
+def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
+    """The real evidence-JSON surface: schema, coherence, unit, claims, transcript."""
+    assert ev.get("status") == "executed", (
+        f"#{issue}: {ev_stem}.json status is {ev.get('status')!r}, not 'executed'")
+    assert ev.get("criterion") == criterion, (
+        f"#{issue}: {ev_stem}.json criterion is {ev.get('criterion')!r}, "
+        f"expected {criterion!r}")
+    for field in _REQUIRED_EVIDENCE_STR:
+        value = ev.get(field)
+        assert isinstance(value, str) and value.strip(), (
+            f"#{issue}: {ev_stem}.json field {field!r} missing or empty")
+    # Attribution back to the doc.
+    assert ev.get("evidence_document", "").endswith(".md") and ev_stem.split("-evidence")[0] in ev.get("evidence_document", ""), (
+        f"#{issue}: {ev_stem}.json evidence_document does not name {ev_stem}.md")
+    # Generation handover: the record must carry the profile generation.
+    gen = ev.get("generation")
+    assert isinstance(gen, int) and gen >= 1, (
+        f"#{issue}: {ev_stem}.json generation must be a positive int, got {gen!r}")
+    # Numeric coherence: degradation observed, then recovery toward baseline.
+    nums = {}
+    for field in _REQUIRED_EVIDENCE_NUM:
+        value = ev.get(field)
+        assert isinstance(value, (int, float)) and not isinstance(value, bool), (
+            f"#{issue}: {ev_stem}.json field {field!r} must be numeric, got {value!r}")
+        nums[field] = float(value)
+    # Direction-agnostic coherence: the fault changed the measurement, and
+    # recovery moved back toward baseline. Works for latency (degraded above
+    # baseline) and bandwidth/throughput (degraded below baseline).
+    assert nums["degraded_mean_ms"] != nums["baseline_mean_ms"], (
+        f"#{issue}: degraded {nums['degraded_mean_ms']} equals baseline "
+        f"{nums['baseline_mean_ms']} — no effect observed")
+    assert abs(nums["recovery_mean_ms"] - nums["baseline_mean_ms"]) < abs(
+        nums["degraded_mean_ms"] - nums["baseline_mean_ms"]), (
+        f"#{issue}: recovery {nums['recovery_mean_ms']} is not closer to "
+        f"baseline {nums['baseline_mean_ms']} than degraded "
+        f"{nums['degraded_mean_ms']} — path not restored")
+    # Per-issue semantic check: the record must declare its measurement unit and
+    # the numbers must be in that unit, so one unit's values cannot be stuffed
+    # into another unit's fields to fake coherence.
+    spec = _PER_ISSUE[issue]
+    metric = ev.get("metric")
+    assert isinstance(metric, str) and spec["unit"] in metric, (
+        f"#{issue}: evidence must declare a 'metric' in {spec['unit']!r}, got {metric!r}")
+    if spec["integer"]:
+        for field in _REQUIRED_EVIDENCE_NUM:
+            raw = ev.get(field)
+            assert isinstance(raw, int) and not isinstance(raw, bool), (
+                f"#{issue}: {field} must be an integer number of {spec['unit']!r}, "
+                f"got {raw!r}")
+    # The transcript must actually record the degradation observation.
+    tr_blob = " ".join(str(t) for t in ev.get("transcript", [])).lower()
+    assert "degrad" in tr_blob, (
+        f"#{issue}: transcript does not record a degradation observation")
+    # Claims: non-empty, each fact+observed, covering degradation and recovery.
+    claims = ev.get("claims")
+    assert isinstance(claims, list) and claims, (
+        f"#{issue}: {ev_stem}.json claims must be a non-empty list")
+    blob = " ".join(
+        f"{c.get('fact', '')} {c.get('observed', '')}" for c in claims).lower()
+    for i, claim in enumerate(claims):
+        assert isinstance(claim, dict), f"#{issue}: claim {i} is not an object"
+        assert claim.get("fact"), f"#{issue}: claim {i} has no 'fact'"
+        assert claim.get("observed"), f"#{issue}: claim {i} has no 'observed'"
+    assert "degrad" in blob, f"#{issue}: no claim records degradation"
+    assert ("recover" in blob or "clear" in blob or "restored" in blob), (
+        f"#{issue}: no claim records recovery/clear")
+    # Transcript: the captured command output must be present.
+    transcript = ev.get("transcript")
+    assert isinstance(transcript, list) and transcript, (
+        f"#{issue}: {ev_stem}.json transcript must be a non-empty list")
+    # R5: required recovery/cleanup/expiry/guest-block legs. The record must
+    # carry the per-issue leg fields and the transcript must record them, so a
+    # record that only shows the apply cannot pass.
+    legs = _REQUIRED_LEGS[issue]
+    for field in legs["fields"]:
+        assert field in ev and ev[field] not in (None, "", False), (
+            f"#{issue}: {ev_stem}.json is missing recovery/cleanup leg field {field!r}")
+    leg_blob = tr_blob + " " + blob
+    for sub in legs["transcript"]:
+        assert sub.lower() in leg_blob, (
+            f"#{issue}: transcript/claims do not record the {sub!r} leg")
+
+
+@pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                         ids=[p[0] for p in _PROOFS])
+def test_proof_doc_is_executed_with_required_axes(issue, criterion, doc_stem, ev_stem):
+    _validate_doc(issue, doc_stem, ev_stem, _doc(issue, doc_stem))
+
+
+@pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                         ids=[p[0] for p in _PROOFS])
+def test_evidence_json_is_executed_with_claims(issue, criterion, doc_stem, ev_stem):
+    _validate_ev(issue, ev_stem, _evidence(issue, ev_stem), criterion)
+
+
+@pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
+                         ids=[p[0] for p in _PROOFS])
+def test_external_transcript_binds_to_evidence(issue, criterion, doc_stem, ev_stem):
+    """R5: the captured external transcript file must bind to the evidence JSON.
+
+    The harness writes docs/validation/transcripts/<stem>.txt from the same
+    ``transcript`` list it stores in the evidence JSON. This check reads the
+    external file and requires every non-empty line to appear in the evidence
+    transcript, so the two captured artifacts cannot drift apart or one be
+    fabricated without the other.
+    """
+    tr_path = _TRANSCRIPTS / f"{doc_stem}.txt"
+    assert tr_path.exists(), f"#{issue}: external transcript {doc_stem}.txt missing"
+    external = [ln for ln in tr_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert external, f"#{issue}: external transcript {doc_stem}.txt is empty"
+    ev = _evidence(issue, ev_stem)
+    evidence_lines = {str(t) for t in ev.get("transcript", [])}
+    missing = [ln for ln in external if ln not in evidence_lines]
+    assert not missing, (
+        f"#{issue}: external transcript has {len(missing)} line(s) not in the "
+        f"evidence transcript, e.g. {missing[0]!r}")
+
+
+def test_no_bearer_credentials_in_any_artifact():
+    for _issue, _crit, doc_stem, ev_stem in _PROOFS:
+        paths = [_DOCS / f"{doc_stem}.md", _EVIDENCE / f"{ev_stem}.json"]
+        tr = _TRANSCRIPTS / f"{doc_stem}.txt"
+        assert tr.exists(), f"#{_issue}: captured transcript {doc_stem}.txt is missing"
+        paths.append(tr)
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            hit = _scan_secrets(text)
+            assert hit is None, (
+                f"{path.name} carries credential material: {hit.group(0)!r}")
+
+
+def test_credential_scan_catches_arbitrary_password_env_name():
+    """PC-5: a credential-profile password env named WITHOUT the _PASSWORD_ENV
+    suffix must still be caught, and a bare env-var name (no assignment) must
+    not be flagged."""
+    for sample in ("GUEST_PW=hunter2secret", "VICTIM_SECRET=abc123",
+                   "MY_TOKEN=notaghpbutstillsecret", "HOST_PASSWD=p%40ss",
+                   "-----BEGIN RSA PRIVATE KEY-----",
+                   "-----BEGIN OPENSSH PRIVATE KEY-----",
+                   "-----BEGIN EC PRIVATE KEY-----"):
+        assert _scan_secrets(sample) is not None, f"scan missed {sample!r}"
+    assert _scan_secrets("password_env: GUEST_PW") is None
+    assert _scan_secrets("Recorded guest: Deployment Test 3") is None
+    assert _scan_secrets("-----BEGIN CERTIFICATE-----") is None
+
+
+def test_marker_only_record_is_rejected():
+    """A record that flips the marker but carries no real observation must fail.
+
+    PC-3/PC-9 guardrail: the validator cannot be satisfied by ``status:
+    executed`` plus a heading. A marker-only doc and a claims-empty JSON are fed
+    through the SAME ``_validate_doc`` / ``_validate_ev`` surface the parameterized
+    tests use, so the guardrail cannot drift from the real check.
+    """
+    marker_doc = "\n".join(
+        ["# marker-only", _EXECUTED] + [f"{a} x" for a in _REQUIRED_AXES])
+    marker_ev = {
+        "status": "executed", "criterion": "issue #102 AC7",
+        "host": "h", "topology": "t", "fixture": "f",
+        "evidence_document": "h01-native-bandwidth-host-proof.md",
+        "generation": 1, "metric": "bits/s",
+        "baseline_mean_ms": 0, "degraded_mean_ms": 0, "recovery_mean_ms": 0,
+        "claims": [], "transcript": [],
+    }
+    # Real doc surface rejects the marker-only doc (thin axis values).
+    with pytest.raises(AssertionError):
+        _validate_doc(174, "h01-native-bandwidth-host-proof",
+                      "h01-native-bandwidth-host-proof-evidence", marker_doc)
+    # Real evidence surface rejects the marker-only record (no degradation, no
+    # claims, empty transcript).
+    with pytest.raises(AssertionError):
+        _validate_ev(174, "h01-native-bandwidth-host-proof-evidence",
+                     marker_ev, "issue #102 AC7")
+    # A fabricated per-issue value in the wrong unit fails the unit/integer
+    # check through the same surface.
+    wrong_unit = dict(marker_ev, degraded_mean_ms=502.40, baseline_mean_ms=1.08,
+                      recovery_mean_ms=1.31)
+    with pytest.raises(AssertionError):
+        _validate_ev(174, "h01-native-bandwidth-host-proof-evidence",
+                     wrong_unit, "issue #102 AC7")
+
+
+def test_capability_plan_census_executed_and_sufficient():
+    """PC-9: cluster census. Each of the four host proofs must be present on
+    disk, marked executed, and sufficient (real axes, coherent numbers, claims,
+    transcript). This catches an unexecuted record, an executed-but-insufficient
+    record, and a doc/evidence execution-status mismatch. The two pre-existing
+    non-cluster evidence records in the capability plan are out of scope."""
+    for issue, criterion, doc_stem, ev_stem in _PROOFS:
+        doc_path = _DOCS / f"{doc_stem}.md"
+        ev_path = _EVIDENCE / f"{ev_stem}.json"
+        tr_path = _TRANSCRIPTS / f"{doc_stem}.txt"
+        assert doc_path.exists() and ev_path.exists() and tr_path.exists(), (
+            f"#{issue}: census requires doc, evidence and transcript on disk")
+        text = doc_path.read_text(encoding="utf-8")
+        ev = json.loads(ev_path.read_text(encoding="utf-8"))
+        # Executed, not unexecuted, and doc/evidence must agree.
+        assert _EXECUTED in text and _NOT_EXECUTED not in text, (
+            f"#{issue}: census found a non-executed proof doc")
+        assert ev.get("status") == "executed", (
+            f"#{issue}: census found a non-executed evidence record")
+        assert (_EXECUTED in text) == (ev.get("status") == "executed"), (
+            f"#{issue}: doc/evidence execution-status mismatch")
+        # Sufficient, not marker-only — through the same real surface.
+        _validate_doc(issue, doc_stem, ev_stem, text)
+        _validate_ev(issue, ev_stem, ev, criterion)
