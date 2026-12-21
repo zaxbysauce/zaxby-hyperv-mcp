@@ -44,6 +44,7 @@ class _PSHarness:
         self.guid = guid
         self.subprocess_timeout_s = subprocess_timeout_s
         self.real_runner = real_runner
+        self.runner_timeouts: list[float] = []
         self.env = {
             "SYN_PRESENT": str(syn_present),
             "PS2_PRESENT": str(ps2_present),
@@ -123,11 +124,17 @@ class _PSHarness:
         ])
         full = preamble + "\n" + script
         if self.real_runner:
-            # Exercise the production job-object kill and bounded drain. The
-            # fixture budget covers startup and selection; the stub sleep then
-            # guarantees a timeout inside Invoke-CimMethod.
+            # Exercise the production job-object kill and bounded drain. Cap
+            # the caller's deadline (90 s in _mouse_op) to the fixture budget;
+            # startup and selection fit inside it, then the stub sleep times out.
+            effective_timeout = (
+                self.subprocess_timeout_s
+                if timeout_s is None
+                else min(timeout_s, self.subprocess_timeout_s)
+            )
+            self.runner_timeouts.append(effective_timeout)
             return _REAL_RUN_PS(
-                full, timeout_s=self.subprocess_timeout_s, stdin_b64=stdin_b64
+                full, timeout_s=effective_timeout, stdin_b64=stdin_b64
             )
         enc = base64.b64encode(full.encode("utf-16le")).decode("ascii")
         env = os.environ.copy()
@@ -512,3 +519,4 @@ def test_feedback_timeout_after_selection_names_device(monkeypatch, tmp_path, un
             console.mouse_button(unrestricted_cfg, "vm1", 1, True)
         assert harness.calls() == [
             ("ps2", "SetButtonState", "ButtonIndex=1,ButtonState=True")]
+        assert harness.runner_timeouts == [10.0]
