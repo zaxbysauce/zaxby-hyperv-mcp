@@ -19,6 +19,7 @@ import pytest
 from hyperv_mcp import console, pswindows, vmident
 
 PS = shutil.which("powershell.exe") or shutil.which("pwsh")
+_REAL_RUN_PS = pswindows.run_ps
 
 
 class _PSHarness:
@@ -35,10 +36,12 @@ class _PSHarness:
         syn_query_error: bool = False,
         method_sleep_s: int = 0,
         subprocess_timeout_s: float = 30.0,
+        real_runner: bool = False,
     ):
         self.tmp_path = tmp_path
         self.guid = guid
         self.subprocess_timeout_s = subprocess_timeout_s
+        self.real_runner = real_runner
         self.env = {
             "SYN_PRESENT": str(syn_present),
             "PS2_PRESENT": str(ps2_present),
@@ -54,6 +57,13 @@ class _PSHarness:
         self.log.parent.mkdir(parents=True, exist_ok=True)
         self.spawns = 0
         self.scripts: list[str] = []
+
+    def child_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.update(self.env)
+        env["CALL_LOG"] = str(self.log)
+        env["QUERY_LOG"] = str(self.query_log)
+        return env
 
     def __call__(self, script: str, timeout_s: float | None = None, stdin_b64: str | None = None):
         assert PS, "Windows PowerShell is required for PR #190 feedback checks"
@@ -110,6 +120,13 @@ class _PSHarness:
             "$vmTarget = '" + self.guid + "'",
         ])
         full = preamble + "\n" + script
+        if self.real_runner:
+            # Exercise the production job-object kill and bounded drain. The
+            # fixture budget covers startup and selection; the stub sleep then
+            # guarantees a timeout inside Invoke-CimMethod.
+            return _REAL_RUN_PS(
+                full, timeout_s=self.subprocess_timeout_s, stdin_b64=stdin_b64
+            )
         enc = base64.b64encode(full.encode("utf-16le")).decode("ascii")
         env = os.environ.copy()
         env.update(self.env)
@@ -151,10 +168,28 @@ class _PSHarness:
         return [tuple(line.split("|", 1)) for line in self.query_log.read_text(encoding="utf-8").splitlines()]
 
 
-def _install(monkeypatch, tmp_path: Path, **kw) -> _PSHarness:
+def _install(
+    monkeypatch, tmp_path: Path, cfg=None, real_runner: bool = False, **kw
+) -> _PSHarness:
     guid = str(uuid.uuid4())
     name = "feedback-" + guid[:8]
-    harness = _PSHarness(tmp_path, guid=guid, **kw)
+    harness = _PSHarness(
+        tmp_path, guid=guid, real_runner=real_runner, **kw
+    )
+    if real_runner:
+        from dataclasses import replace
+
+        from hyperv_mcp.config import Config
+
+        cfg = cfg or Config(unrestricted=True)
+        monkeypatch.setattr(pswindows, "_ps_path", PS)
+        monkeypatch.setattr(
+            pswindows,
+            "_config",
+            replace(cfg, ps_slot_dir=str(tmp_path / "ps-slots")),
+        )
+        monkeypatch.setattr(pswindows, "_redact", lambda text: text)
+        monkeypatch.setattr(pswindows, "child_env", harness.child_env)
     ref = vmident.VMRef(id=guid, name=name)
     monkeypatch.setattr(pswindows, "run_ps", harness)
     monkeypatch.setattr(
@@ -450,9 +485,9 @@ def test_feedback_ps2_failure_names_device(monkeypatch, tmp_path, unrestricted_c
 
 def test_feedback_timeout_after_selection_names_device(monkeypatch, tmp_path, unrestricted_cfg):
     harness = _install(
-        monkeypatch, tmp_path,
+        monkeypatch, tmp_path, cfg=unrestricted_cfg, real_runner=True,
         syn_present=0, ps2_present=1, syn_rc=0, ps2_rc=0,
-        method_sleep_s=5, subprocess_timeout_s=1.0,
+        method_sleep_s=30, subprocess_timeout_s=10.0,
     )
     with pytest.raises(console.ConsoleError, match=r"timed out.*device=ps2"):
         console.mouse_button(unrestricted_cfg, "vm1", 1, True)
