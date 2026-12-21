@@ -246,13 +246,15 @@ class AllocatorStore:
             self._conn.commit()
 
     # -- admission barrier -------------------------------------------------
-    def admit(self, alloc_id: str, generation: int, effect_id: str) -> None:
+    def admit(self, alloc_id: str, generation: int,
+              effect_id: str | None = None) -> None:
         """ONE serialized admission operation.
 
-        Under a single lock hold it validates state/generation/expiry AND
-        registers the in-flight effect, so no drain/regrant/queued-cancel can
-        interleave between validation and registration. Raises StaleGeneration
-        when the generation moved, AdmissionClosed when admission is closed.
+        Under a single lock hold it validates state/generation/expiry AND, when
+        an effect_id is given, registers the in-flight effect, so no
+        drain/regrant/queued-cancel can interleave between validation and
+        registration. Raises StaleGeneration when the generation moved,
+        AdmissionClosed when admission is closed or expired.
         """
         with self._lock:
             row = self._row(alloc_id)
@@ -262,20 +264,20 @@ class AllocatorStore:
                 raise AdmissionClosed(f"admission closed for {alloc_id}")
             if row["generation"] != generation:
                 raise StaleGeneration(f"generation moved for {alloc_id}")
-            inflight = row["in_flight"]
-            inflight.append(effect_id)
-            self._write_json(alloc_id, "in_flight_json", inflight)
+            if row["expires_at"] and row["expires_at"] < self._clock():
+                raise AdmissionClosed(f"allocation {alloc_id} expired")
+            if effect_id is not None:
+                inflight = row["in_flight"]
+                inflight.append(effect_id)
+                self._write_json(alloc_id, "in_flight_json", inflight)
 
     @contextmanager
     def barrier(self, alloc_id: str, generation: int) -> Iterator[Barrier]:
+        # Hold the admission lock across validation AND the yielded body: the
+        # lock is reentrant, so register_in_flight inside the body runs under the
+        # same hold, and a concurrent regrant/drain blocks until the barrier ends.
         with self._lock:
-            row = self._row(alloc_id)
-            if row is None:
-                raise AllocatorError(f"unknown allocation {alloc_id}")
-            if row["state"] in ("revoked", "quarantined"):
-                raise AdmissionClosed(f"admission closed for {alloc_id}")
-            if row["generation"] != generation:
-                raise StaleGeneration(f"generation moved for {alloc_id}")
+            self.admit(alloc_id, generation)
             yield Barrier(self, alloc_id, generation)
 
     # -- publication generation check --------------------------------------
