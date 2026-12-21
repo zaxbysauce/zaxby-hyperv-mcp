@@ -250,6 +250,35 @@ definition stores no secrets: set the token variable once for the user
 (`setx HYPERV_MCP_HTTP_TOKEN the-token-value-you-generated` — available from the next logon; PowerShell rejects angle-bracket placeholders, so the line above is literally executable once you substitute your value) and
 the task-spawned controller reads it from the environment.
 
+## 0.28.0 changes
+
+- **Gen1 PS/2 console mouse selection (#79):** PowerShell non-positional mouse
+  operations now select `Msvm_SyntheticMouse` only when its documented
+  `EnabledState` is `2` (guest supports the synthetic mouse). If that device is
+  absent or reports `EnabledState=3` (guest does not support it), `button`,
+  `scroll` and click-at-current-position dispatch to the GUID-scoped
+  `Msvm_Ps2Mouse` before any input is sent, using PS/2's `ButtonState` argument
+  and a signed 8-bit scroll delta range. A null or unexpected state fails closed
+  without dispatching either device. There is no post-failure PS/2 replay: a
+  synthetic failure remains a structured error and is never retried through
+  another device.
+- Successful PowerShell **non-positional** mouse and `run_sequence` results
+  disclose `mouse_device` (`synthetic` or `ps2`), `mouse_fallback_reason`
+  (`synthetic_absent`, `synthetic_disabled`, or null) and
+  `synthetic_return_value` (0 when the synthetic mouse call succeeded, or when
+  every synthetic mouse step in a sequence ran and returned OK; null for a
+  PS/2 selection or when a synthetic mouse step failed or was skipped).
+  Positional PowerShell mouse results, positional-only `run_sequence` results
+  and all in-process WMI mouse results omit these fields. Positional operations
+  remain synthetic-only and refuse a missing or unsupported synthetic mouse;
+  absolute positioning is never emulated with PS/2 relative moves. In-process
+  WMI mouse selection is unchanged for #79: it does not select PS/2 and does
+  not return these disclosure fields; WMI mouse selection remains out of scope
+  for this change.
+- Version bump: 0.27.0 -> 0.28.0.
+
+(0.28.0 today)
+
 ## 0.27.0 changes
 
 - **Evidence-run sealing and independent verification (#159):** an evidence run now
@@ -262,8 +291,6 @@ the task-spawned controller reads it from the environment.
   tool-schema titles and content serialization in ways the tool-schema freeze and the
   output contract do not accept yet; 2.4 support is a separate follow-up.
 - Version bump: 0.26.0 -> 0.27.0.
-
-(0.27.0 today)
 
 ## 0.26.0 changes
 
@@ -2729,9 +2756,9 @@ selectors fail with `ambiguous_selector` and up to 20 candidates.
 | `hyperv_console_key_combo` | `vm_name` or `vm_id`, `keys[]` — modifiers ctrl/alt/shift (incl. right- variants) and win/leftwin/rightwin; every other key name taps in order, e.g. `["win","r"]` | `{ok, scancodes_sent, chunks}` |
 | `hyperv_console_type_scancodes` | `vm_name` or `vm_id`, `scancodes[]` (0..255) | `{ok, scancodes_sent, chunks}` |
 | `hyperv_console_mouse_move` | `vm_name` or `vm_id`, `x`, `y`, `frame_width?`, `frame_height?` (both MAY be omitted when `frame_hash` is cited — they then default from the cited record's registered `frame_size`, and a record without one refuses naming the requirement), `frame_hash?` (issue #125 capture citation — see the mapping contract below) | `{ok, operation, head_x, head_y}` |
-| `hyperv_console_click` | `vm_name` or `vm_id`, `x?`/`y?` (null default — omit both to click at the current position; (0,0) is a real coordinate; x/y are REQUIRED when `commit_guard` is true), `frame_width?=0`, `frame_height?=0` (both MAY be omitted when a `frame_hash` citation or the commit guard's `verified_frame_hash` is given — they then default from the cited record's registered `frame_size`, and a record without one refuses naming the requirement), `button=1`, `frame_hash?` (issue #125 capture citation), `commit_guard=false`, `verified_frame_hash?` (issue #126 commit guard — both below), `verified_state_receipt?` (issue #140 receipt channel — mutually exclusive with `verified_frame_hash`; see the receipt channel below) | `{ok, operation, head_x?, head_y?}` |
-| `hyperv_console_button` | `vm_name` or `vm_id`, `button`, `is_down` | `{ok, operation}` |
-| `hyperv_console_scroll` | `vm_name` or `vm_id`, `delta` | `{ok, operation}` |
+| `hyperv_console_click` | `vm_name` or `vm_id`, `x?`/`y?` (null default — omit both to click at the current position; (0,0) is a real coordinate; x/y are REQUIRED when `commit_guard` is true), `frame_width?=0`, `frame_height?=0` (both MAY be omitted when a `frame_hash` citation or the commit guard's `verified_frame_hash` is given — they then default from the cited record's registered `frame_size`, and a record without one refuses naming the requirement), `button=1`, `frame_hash?` (issue #125 capture citation), `commit_guard=false`, `verified_frame_hash?` (issue #126 commit guard — both below), `verified_state_receipt?` (issue #140 receipt channel — mutually exclusive with `verified_frame_hash`; see the receipt channel below) | `{ok, operation, head_x?, head_y?, mouse_device?, mouse_fallback_reason?, synthetic_return_value?}` (the three mouse fields appear only for a coordinate-less PowerShell call; positional click and WMI omit them) |
+| `hyperv_console_button` | `vm_name` or `vm_id`, `button`, `is_down` | `{ok, operation, mouse_device?, mouse_fallback_reason?, synthetic_return_value?}` (the three mouse fields appear only on successful PowerShell non-positional calls) |
+| `hyperv_console_scroll` | `vm_name` or `vm_id`, `delta` | `{ok, operation, mouse_device?, mouse_fallback_reason?, synthetic_return_value?}` (the three mouse fields appear only on successful PowerShell non-positional calls) |
 | `hyperv_console_wait_frame_change` | `vm_name` or `vm_id`, `baseline_hash=""`, `width=640`, `height=480`, `timeout_s=60`, `interval_s=2` | list[ImageContent(image/png), TextContent({stop_reason: changed\|deadline, polls, elapsed_ms, frame_hash, head_resolution, content_rect, hash_domain})] — `head_resolution`/`content_rect` (issue #125) join a returned hash from the poll that produced it (keys absent when the head is unknown) — or deadline dict |
 | `hyperv_console_wait_frame_stable` | `vm_name` or `vm_id`, `stable_ms=1500` (>= 1 and < timeout_s*1000), `timeout_s=30` (>= 1), `interval_ms=250` (>= 100), `width=640`, `height=480`, `baseline_hash=""` | [ImageContent(image/png), TextContent({stop_reason: stable\|unchanged\|deadline, stable, polls, elapsed_ms, frame_hash, head_resolution, content_rect, stable_ms_measured, hash_domain})] — `head_resolution`/`content_rect` (issue #125) join a returned hash from the poll that produced it (keys absent when the head is unknown) — or meta-only dict with `stable=false` |
 | `hyperv_console_capture_sequence` | `vm_name` or `vm_id`, `count=3`, `interval_s=2`, `width=640`, `height=480` | [first Image, last Image (a single Image when count==1), meta_text(frames[] with per-frame vm_id + hash + changed_bytes_vs_previous + head_resolution/content_rect — issue #125 per-frame head provenance, keys absent when the head is unknown)] |
@@ -2974,10 +3001,22 @@ automatically per call:
   keyboard input keeps its chunks and pacing inside that process (typed text
   rides stdin as base64 lines), the screenshot fallback chain loops its
   de-duplicated size list inside it, and the mouse is selected with a
-  `SystemName` key filter — with an `Msvm_Ps2Mouse` fallback for button,
-  scroll and click-at-current-position on VMs that expose no synthetic mouse
-  (positional ops report the structured error: absolute positioning has no
-  PS/2 equivalent).
+  `SystemName` key filter before dispatch. `Msvm_SyntheticMouse.EnabledState=2`
+  means the guest supports the synthetic mouse and keeps the synthetic path;
+  absence or state `3` selects `Msvm_Ps2Mouse` for button, scroll and
+  click-at-current-position when available (`ButtonState`, and a signed 8-bit
+  scroll delta range), while null or unexpected states fail closed without
+  dispatching either device. A failed synthetic operation is never replayed
+  through PS/2. Positional ops require a supported synthetic mouse and report
+  the structured error because absolute positioning has no PS/2 equivalent.
+  Successful **PowerShell non-positional** mouse operations and `run_sequence`
+  results disclose `mouse_device`, `mouse_fallback_reason` and
+  `synthetic_return_value`; positional PowerShell results, positional-only
+  `run_sequence` results and all in-process WMI mouse results omit these
+  fields. The in-process WMI mouse path is unchanged for #79: it selects
+  `Msvm_SyntheticMouse` by presence only, does not select PS/2, and does not
+  return these disclosure fields; WMI mouse selection is out of scope for this
+  change.
 
 Oversized input delivery (issue #81): Windows caps the spawned command line
 at 32766 spawnable characters (CreateProcess's 32767 ceiling includes the
