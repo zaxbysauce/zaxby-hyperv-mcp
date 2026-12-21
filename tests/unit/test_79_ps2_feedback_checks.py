@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -167,6 +168,17 @@ class _PSHarness:
         if not self.query_log.exists():
             return []
         return [tuple(line.split("|", 1)) for line in self.query_log.read_text(encoding="utf-8").splitlines()]
+
+
+@contextmanager
+def _restore_ps_globals_on_exit():
+    names = ("_ps_path", "_config", "_redact", "_PS_POOL_STATE", "child_env")
+    saved = {name: getattr(pswindows, name) for name in names}
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(pswindows, name, value)
 
 
 def _install(
@@ -490,12 +502,13 @@ def test_feedback_ps2_failure_names_device(monkeypatch, tmp_path, unrestricted_c
 
 
 def test_feedback_timeout_after_selection_names_device(monkeypatch, tmp_path, unrestricted_cfg):
-    harness = _install(
-        monkeypatch, tmp_path, cfg=unrestricted_cfg, real_runner=True,
-        syn_present=0, ps2_present=1, syn_rc=0, ps2_rc=0,
-        method_sleep_s=30, subprocess_timeout_s=10.0,
-    )
-    with pytest.raises(console.ConsoleError, match=r"timed out.*device=ps2"):
-        console.mouse_button(unrestricted_cfg, "vm1", 1, True)
-    assert harness.calls() == [
-        ("ps2", "SetButtonState", "ButtonIndex=1,ButtonState=True")]
+    with _restore_ps_globals_on_exit():
+        harness = _install(
+            monkeypatch, tmp_path, cfg=unrestricted_cfg, real_runner=True,
+            syn_present=0, ps2_present=1, syn_rc=0, ps2_rc=0,
+            method_sleep_s=30, subprocess_timeout_s=10.0,
+        )
+        with pytest.raises(console.ConsoleError, match=r"timed out.*device=ps2"):
+            console.mouse_button(unrestricted_cfg, "vm1", 1, True)
+        assert harness.calls() == [
+            ("ps2", "SetButtonState", "ButtonIndex=1,ButtonState=True")]
