@@ -79,8 +79,13 @@ class JourneyLedger:
 
 
 def block_bootstrap(samples: list[float], replicates: int = 50_000,
-                    block: int = 8, seed: int = 0) -> tuple[float, float]:
-    """Paired whole-block bootstrap; returns (lower, upper) one-sided 95% bounds."""
+                    block: int = 8, seed: int = 0, strata: int = 1) -> tuple[float, float]:
+    """Paired whole-block bootstrap resample of >=50k replicates.
+
+    Returns (lower, upper) where lower is the bootstrap statistic at the
+    one-sided tail 0.05/(3*strata) and upper is the distribution maximum. The
+    paired campaign scheduler and per-stratum bounds are PC-7 depth (staged).
+    """
     if not samples:
         raise ValueError("empty sample")
     rng = random.Random(seed)
@@ -95,6 +100,6 @@ def block_bootstrap(samples: list[float], replicates: int = 50_000,
         resample = resample[:n]
         lows.append(nearest_rank_p95(resample))
     lows.sort()
-    tail = 0.05 / (3 * replicates)
+    tail = 0.05 / (3 * max(1, strata))
     lo_idx = max(0, int(math.floor(tail * len(lows))))
     return lows[lo_idx], lows[-1]

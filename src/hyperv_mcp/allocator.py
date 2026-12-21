@@ -158,6 +158,17 @@ class AllocatorStore:
 
     def acquire(self, vm_key: str, owner: str, quota: int, ttl_s: float) -> Allocation:
         with self._lock:
+            quota = max(1, int(quota))
+            ttl_s = max(1.0, float(ttl_s))
+            # Exclusivity: a vm_key is dedicated to one owner while an active
+            # allocation exists for it. A second client cannot acquire the same VM.
+            cur = self._conn.execute(
+                "SELECT alloc_id, owner FROM vm_allocations "
+                "WHERE vm_key=? AND state='active'", (vm_key,))
+            for _rid, rowner in cur.fetchall():
+                if rowner != owner:
+                    raise AllocatorError(
+                        f"vm_key {vm_key!r} is already dedicated to {rowner!r}")
             alloc_id = uuid.uuid4().hex
             now = self._clock()
             self._conn.execute(
@@ -175,6 +186,9 @@ class AllocatorStore:
                 raise AllocatorError(f"unknown allocation {alloc_id}")
             if row["owner"] != owner:
                 raise AllocatorError("foreign owner")
+            if row["state"] in ("released", "quarantined"):
+                raise AllocatorError(
+                    f"cannot renew a {row['state']} allocation {alloc_id}")
             self._conn.execute(
                 "UPDATE vm_allocations SET expires_at=?, updated_at=? WHERE alloc_id=?",
                 (self._clock() + ttl_s, self._clock(), alloc_id))
@@ -227,6 +241,9 @@ class AllocatorStore:
             row = self._row(alloc_id)
             if row is None:
                 raise AllocatorError(f"unknown allocation {alloc_id}")
+            if row["state"] == "quarantined":
+                raise AllocatorError(
+                    f"cannot regrant quarantined allocation {alloc_id}")
             new_gen = row["generation"] + 1
             self._conn.execute(
                 "UPDATE vm_allocations SET generation=?, state='active', updated_at=? "
@@ -260,10 +277,11 @@ class AllocatorStore:
             row = self._row(alloc_id)
             if row is None:
                 raise AllocatorError(f"unknown allocation {alloc_id}")
-            if row["state"] in ("revoked", "quarantined"):
-                raise AdmissionClosed(f"admission closed for {alloc_id}")
             if row["generation"] != generation:
                 raise StaleGeneration(f"generation moved for {alloc_id}")
+            if row["state"] != "active":
+                raise AdmissionClosed(
+                    f"admission closed for {alloc_id} (state={row['state']})")
             if row["expires_at"] and row["expires_at"] < self._clock():
                 raise AdmissionClosed(f"allocation {alloc_id} expired")
             if effect_id is not None:
@@ -332,3 +350,29 @@ class AllocatorStore:
                 (self._clock(), alloc_id))
             self._conn.commit()
             return True
+
+    def complete_in_flight(self, alloc_id: str, generation: int,
+                           effect_id: str) -> None:
+        """Remove a completed in-flight effect under the admission lock."""
+        with self._lock:
+            row = self._row(alloc_id)
+            if row is None:
+                raise AllocatorError(f"unknown allocation {alloc_id}")
+            if row["generation"] != generation:
+                raise StaleGeneration(f"generation moved for {alloc_id}")
+            inflight = [x for x in row["in_flight"] if x != effect_id]
+            self._write_json(alloc_id, "in_flight_json", inflight)
+
+
+_STORES: dict[str, AllocatorStore] = {}
+
+
+def get_store(path: str, clock: Any = None) -> AllocatorStore:
+    """Process-singleton store per path, so admission is serialized across calls
+    and threads that share a state-db path (FC-3)."""
+    key = str(path)
+    store = _STORES.get(key)
+    if store is None:
+        store = AllocatorStore(path, clock)
+        _STORES[key] = store
+    return store

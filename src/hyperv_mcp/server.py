@@ -5518,7 +5518,8 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
 
         from hyperv_mcp import allocator
         db = statestore.resolve_state_db_path(cfg)
-        return allocator.AllocatorStore(
+        # Process-singleton per path so admission is serialized across MCP calls.
+        return allocator.get_store(
             os.path.join(os.path.dirname(db), "vm-allocations.db"))
 
     def _alloc_err(exc: Exception) -> dict:

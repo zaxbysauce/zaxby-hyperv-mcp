@@ -1,7 +1,7 @@
 # hyperv-mcp (hardened fork)
 
 An MCP (Model Context Protocol) server for Hyper-V VM management and guest
-execution. Exposes 96 tools for VM lifecycle, checkpoint management, kernel
+execution. Exposes 101 tools for VM lifecycle, checkpoint management, kernel
 debug setup (KDNET/KDCOM), and guest file transfer/command execution via
 PowerShell Direct (no WinRM required).
 
@@ -2054,13 +2054,30 @@ become a published credential):
 
 ---
 
-## Available Tools (96 total)
+## Available Tools (101 total)
 
 Every registered tool in the tables below returns failures the same way:
 the one-envelope contract (`ok/error/error_class/retryable/retry_after_ms`,
 delivered with `isError: true`) applies to ALL of them — lifecycle,
 checkpoints, guest, console, VM/media, and orchestration alike. The
 detailed contract is documented under "Behavior changes" below.
+
+### Dedicated VM allocations (issue #160)
+
+A dedicated allocation is a quota'd, owner-bound, generation-stamped reservation
+of a warm Windows VM slot for one authenticated client. It is distinct from a
+lease (per-VM mutual exclusion): an allocation is a warm slot handed to one owner
+and admitted through a per-allocation generation barrier, so neither a regrant nor
+a machine reset can pass an in-flight effect. Ownership is the authenticated
+client_id; a `vm_key` is exclusive to its owner while an active allocation exists.
+
+- `hyperv_alloc_acquire(vm_key, quota, ttl_s)` — reserve a slot; returns
+  `alloc_id`, `generation`, `state`. Refused when the `vm_key` is already dedicated
+  to another owner.
+- `hyperv_alloc_renew(alloc_id, ttl_s)` — extend the TTL.
+- `hyperv_alloc_reattach(alloc_id)` — reattach after a controller restart.
+- `hyperv_alloc_release(alloc_id)` — release the slot.
+- `hyperv_alloc_quarantine(alloc_id, reason)` — quarantine on an unknown effect.
 
 ### VM identity: `vm_name` and `vm_id` (0.4.0)
 
@@ -3239,7 +3256,7 @@ commit-guarded click discipline, transient-versus-absent errors, and evidence
 capture. List it with your client's prompt listing and fetch it before a GUI
 session; the console click/type/screenshot tool descriptions also point at
 their element-level alternatives so the most capable path is discoverable
-among the 96 tools.
+among the 101 tools.
 
 ### MDT Deployment Playbook (agent-driven)
 
