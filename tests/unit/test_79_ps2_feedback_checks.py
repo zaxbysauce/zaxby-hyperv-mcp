@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -189,6 +190,11 @@ def _install(
             replace(cfg, ps_slot_dir=str(tmp_path / "ps-slots")),
         )
         monkeypatch.setattr(pswindows, "_redact", lambda text: text)
+        monkeypatch.setattr(
+            pswindows,
+            "_PS_POOL_STATE",
+            SimpleNamespace(warned=set(), marker_written=False),
+        )
         monkeypatch.setattr(pswindows, "child_env", harness.child_env)
     ref = vmident.VMRef(id=guid, name=name)
     monkeypatch.setattr(pswindows, "run_ps", harness)

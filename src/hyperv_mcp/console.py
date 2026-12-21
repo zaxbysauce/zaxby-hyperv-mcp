@@ -4008,11 +4008,7 @@ def _mouse_op(
         # timeout can name it, and mark dispatch only after the pre-dispatch
         # guard succeeded. The ledger bump still runs under the input lock,
         # but only for a call that reached dispatch (or whose outcome timed out).
-        # The marker is written straight to stdout and flushed: a dispatch that
-        # times out kills the process inside Invoke-CimMethod, and a buffered
-        # Write-Output line would be lost with the process's stdout buffer.
-        "[Console]::Out.WriteLine('MOUSE_DEVICE=' + $mouseDevice)",
-        "[Console]::Out.Flush()",
+        "Write-Output ('MOUSE_DEVICE=' + $mouseDevice)",
         "if ($mouseFallbackReason -ne '') { Write-Output ('MOUSE_FALLBACK_REASON=' + $mouseFallbackReason) }",
         ps2_guard.rstrip("\n") if ps2_guard else "",
         "Write-Output 'MOUSE_DISPATCHED=1'",
