@@ -5540,6 +5540,7 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         """
         try:
             cfg = _cfg()
+            policy.vm_allowed(cfg, vm_key)
             store = _alloc_store(cfg)
             a = store.acquire(vm_key=vm_key, owner=auditlog.current_agent_id() or "",
                               quota=quota, ttl_s=ttl_s)

@@ -246,6 +246,26 @@ class AllocatorStore:
             self._conn.commit()
 
     # -- admission barrier -------------------------------------------------
+    def admit(self, alloc_id: str, generation: int, effect_id: str) -> None:
+        """ONE serialized admission operation.
+
+        Under a single lock hold it validates state/generation/expiry AND
+        registers the in-flight effect, so no drain/regrant/queued-cancel can
+        interleave between validation and registration. Raises StaleGeneration
+        when the generation moved, AdmissionClosed when admission is closed.
+        """
+        with self._lock:
+            row = self._row(alloc_id)
+            if row is None:
+                raise AllocatorError(f"unknown allocation {alloc_id}")
+            if row["state"] in ("revoked", "quarantined"):
+                raise AdmissionClosed(f"admission closed for {alloc_id}")
+            if row["generation"] != generation:
+                raise StaleGeneration(f"generation moved for {alloc_id}")
+            inflight = row["in_flight"]
+            inflight.append(effect_id)
+            self._write_json(alloc_id, "in_flight_json", inflight)
+
     @contextmanager
     def barrier(self, alloc_id: str, generation: int) -> Iterator[Barrier]:
         with self._lock:

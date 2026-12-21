@@ -995,7 +995,7 @@ def test_tool_schemas_unchanged(fresh_server, tmp_path):
         f"tool inventory drifted: missing={sorted(expected_names - actual_names)} "
         f"unexpected={sorted(actual_names - expected_names)}")
     assert len(schemas) == 101, (
-        f"exactly 96 tools must be registered (88 frozen + eight new "
+        f"exactly 101 tools must be registered (88 frozen + eight new "
         f"tools including the three network-fault tools), got {len(schemas)}")
 
     drift = _schema_drift(schemas, FROZEN_SCHEMAS_DEFAULT_JSON)
@@ -1018,7 +1018,7 @@ def test_tool_schemas_unchanged(fresh_server, tmp_path):
         for t in asyncio.run(inline.list_tools())
     }
     assert set(inline_schemas) == expected_names, (
-        f"the inline-credentials variant registers the same 96 tools: "
+        f"the inline-credentials variant registers the same 101 tools: "
         f"missing={sorted(expected_names - set(inline_schemas))} "
         f"unexpected={sorted(set(inline_schemas) - expected_names)}")
     drift_inline = _schema_drift(inline_schemas, FROZEN_SCHEMAS_INLINE_JSON)
