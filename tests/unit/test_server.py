@@ -85,6 +85,9 @@ TOOL_NAMES = {
     "hyperv_ui_session_state", "hyperv_ui_helper_provision",
     "hyperv_ui_snapshot", "hyperv_ui_act",
     "hyperv_network_fault_apply", "hyperv_network_fault_status", "hyperv_network_fault_clear",
+    # issue #160: the dedicated VM allocation surface
+    "hyperv_alloc_acquire", "hyperv_alloc_renew", "hyperv_alloc_reattach",
+    "hyperv_alloc_release", "hyperv_alloc_quarantine",
 }
 CONFIRM_TOOLS = {
     "hyperv_guest_start_interactive",
@@ -133,8 +136,9 @@ def test_tool_inventory_registered(fresh_server):
     # Workstream G tools (vm_clone, vm_remove, deployment_status, harvest);
     # 84 with issue #137's hyperv_ui_snapshot + hyperv_ui_act; 88 with issue
     # #127's four hyperv_cdp_* tools; 91 with the three network-fault tools;
-    # 96 after five later tool additions.
-    assert len(schemas) == 96
+    # 96 after five later tool additions; 101 with issue #160's five
+    # hyperv_alloc_* dedicated-allocation tools.
+    assert len(schemas) == 101
 
 
 def test_every_vm_tool_schema_has_vm_id(fresh_server):

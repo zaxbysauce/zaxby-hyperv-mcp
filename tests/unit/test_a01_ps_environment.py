@@ -201,7 +201,7 @@ def test_server_info_tool_registered():
             f"hyperv_server_info is not registered; tool inventory has "
             f"{len(names)} tools, expected 96 including hyperv_server_info"
         )
-        assert len(names) == 96, (
+        assert len(names) == 101, (
             f"tool inventory is {len(names)} tools; expected exactly 96 "
             "(76 through issue #29's eight hyperv_ui_* tools, plus issue #112's "
             "four Workstream G tools, plus issue #130's lock_state + unlock, "

@@ -154,6 +154,8 @@ NEW_TOOL_NAMES = {
     "hyperv_cdp_targets", "hyperv_cdp_eval",
     "hyperv_cdp_input", "hyperv_cdp_snapshot",
     "hyperv_network_fault_apply", "hyperv_network_fault_status", "hyperv_network_fault_clear",
+    "hyperv_alloc_acquire", "hyperv_alloc_renew", "hyperv_alloc_reattach",
+    "hyperv_alloc_release", "hyperv_alloc_quarantine",
 }
 
 #: The console-input tools whose PUBLISHED descriptions must positively
@@ -987,12 +989,12 @@ def test_tool_schemas_unchanged(fresh_server, tmp_path):
                for t in tools}
 
     expected_names = set(FROZEN_SCHEMAS_DEFAULT_JSON) | NEW_TOOL_NAMES
-    assert len(expected_names) == 96
+    assert len(expected_names) == 101
     actual_names = set(schemas)
     assert actual_names == expected_names, (
         f"tool inventory drifted: missing={sorted(expected_names - actual_names)} "
         f"unexpected={sorted(actual_names - expected_names)}")
-    assert len(schemas) == 96, (
+    assert len(schemas) == 101, (
         f"exactly 96 tools must be registered (88 frozen + eight new "
         f"tools including the three network-fault tools), got {len(schemas)}")
 
