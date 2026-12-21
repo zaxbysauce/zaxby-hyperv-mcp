@@ -375,6 +375,7 @@ class AllocatorStore:
 
 
 _STORES: dict[str, AllocatorStore] = {}
+_STORES_LOCK = threading.Lock()
 
 
 def get_store(path: str, clock: Any = None) -> AllocatorStore:
@@ -383,6 +384,9 @@ def get_store(path: str, clock: Any = None) -> AllocatorStore:
     key = str(path)
     store = _STORES.get(key)
     if store is None:
-        store = AllocatorStore(path, clock)
-        _STORES[key] = store
+        with _STORES_LOCK:
+            store = _STORES.get(key)
+            if store is None:
+                store = AllocatorStore(path, clock)
+                _STORES[key] = store
     return store

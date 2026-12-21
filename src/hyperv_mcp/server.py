@@ -1,7 +1,7 @@
 """
 hyperv_mcp.server -- MCP server for Hyper-V VM management (hardened fork).
 
-Exposes 96 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
+Exposes 101 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
 guest execution and file transfer via PowerShell Direct, guest access
 diagnostics/repair and managed guest jobs, reboot recovery verification,
 host-to-guest HTTP relay, console observation and input (WMI), evidence
@@ -5522,9 +5522,11 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
         return allocator.get_store(
             os.path.join(os.path.dirname(db), "vm-allocations.db"))
 
-    def _alloc_err(exc: Exception) -> dict:
-        return {"ok": False, "error_class": "invalid", "retryable": False,
-                "retry_after_ms": 0, "error": f"{type(exc).__name__}: {exc}"}
+    def _alloc_err(exc: Exception):
+        # Deliver the failure through the shared envelope so is_error is set at
+        # the protocol level and the class comes from errors.classify (policy
+        # for PolicyDenied, invalid for AllocatorError), not a bare ok:false dict.
+        return errors.failure_result(errors.envelope(exc))
 
     @mcp.tool()
     def hyperv_alloc_acquire(vm_key: str, quota: int = 1, ttl_s: int = 300) -> dict:
