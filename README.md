@@ -3131,7 +3131,7 @@ UAC's secure desktop — by asking an EXTERNAL model where a named target sits
 in a captured console frame.
 
 The backend is **off by default and the tools are absent from the schema
-unless it is configured**, so the tool count above stays 96 on a default
+unless it is configured**, so the tool count above stays 101 on a default
 installation.
 
 ```json

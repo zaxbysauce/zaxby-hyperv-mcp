@@ -160,17 +160,27 @@ class AllocatorStore:
         with self._lock:
             quota = max(1, int(quota))
             ttl_s = max(1.0, float(ttl_s))
-            # Exclusivity: a vm_key is dedicated to one owner while an active
-            # allocation exists for it. A second client cannot acquire the same VM.
-            cur = self._conn.execute(
-                "SELECT alloc_id, owner FROM vm_allocations "
-                "WHERE vm_key=? AND state='active'", (vm_key,))
-            for _rid, rowner in cur.fetchall():
-                if rowner != owner:
-                    raise AllocatorError(
-                        f"vm_key {vm_key!r} is already dedicated to {rowner!r}")
-            alloc_id = uuid.uuid4().hex
+            # Exclusivity: a vm_key is dedicated to one owner while an active OR
+            # quarantined allocation exists for it. A lapsed active row with no
+            # in-flight effects is expired in place and stops blocking.
             now = self._clock()
+            cur = self._conn.execute(
+                "SELECT alloc_id, owner, state, in_flight_json, expires_at "
+                "FROM vm_allocations WHERE vm_key=? AND state IN ('active','quarantined')",
+                (vm_key,))
+            for rid, rowner, rstate, ifjson, exp in cur.fetchall():
+                if rowner == owner:
+                    continue
+                if rstate == "active" and exp and exp < now:
+                    inflight = json.loads(ifjson) if ifjson else []
+                    if not inflight:
+                        self._conn.execute(
+                            "UPDATE vm_allocations SET state='expired', updated_at=? "
+                            "WHERE alloc_id=?", (now, rid))
+                        continue
+                raise AllocatorError(
+                    f"vm_key {vm_key!r} is already dedicated to {rowner!r}")
+            alloc_id = uuid.uuid4().hex
             self._conn.execute(
                 "INSERT INTO vm_allocations (alloc_id,owner,vm_key,generation,state,"
                 "quota,in_flight_json,fixtures_json,processes_json,expires_at,"
