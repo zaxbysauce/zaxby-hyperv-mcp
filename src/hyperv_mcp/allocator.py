@@ -164,29 +164,37 @@ class AllocatorStore:
             # quarantined allocation exists for it. A lapsed active row with no
             # in-flight effects is expired in place and stops blocking.
             now = self._clock()
-            cur = self._conn.execute(
-                "SELECT alloc_id, owner, state, in_flight_json, expires_at "
-                "FROM vm_allocations WHERE vm_key=? AND state IN ('active','quarantined')",
-                (vm_key,))
-            for rid, rowner, rstate, ifjson, exp in cur.fetchall():
-                if rowner == owner:
-                    continue
-                if rstate == "active" and exp and exp < now:
-                    inflight = json.loads(ifjson) if ifjson else []
-                    if not inflight:
-                        self._conn.execute(
-                            "UPDATE vm_allocations SET state='expired', updated_at=? "
-                            "WHERE alloc_id=?", (now, rid))
+            # BEGIN IMMEDIATE takes the write lock up front so the exclusivity
+            # check and the insert are one atomic transaction across processes
+            # (the RLock only serializes threads within one process).
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "SELECT alloc_id, owner, state, in_flight_json, expires_at "
+                    "FROM vm_allocations WHERE vm_key=? AND state IN ('active','quarantined')",
+                    (vm_key,))
+                for rid, rowner, rstate, ifjson, exp in cur.fetchall():
+                    if rowner == owner:
                         continue
-                raise AllocatorError(
-                    f"vm_key {vm_key!r} is already dedicated to {rowner!r}")
-            alloc_id = uuid.uuid4().hex
-            self._conn.execute(
-                "INSERT INTO vm_allocations (alloc_id,owner,vm_key,generation,state,"
-                "quota,in_flight_json,fixtures_json,processes_json,expires_at,"
-                "created_at,updated_at) VALUES (?,?,?,1,'active',?,'[]','[]','[]',?,?,?)",
-                (alloc_id, owner, vm_key, quota, now + ttl_s, now, now))
-            self._conn.commit()
+                    if rstate == "active" and exp and exp < now:
+                        inflight = json.loads(ifjson) if ifjson else []
+                        if not inflight:
+                            self._conn.execute(
+                                "UPDATE vm_allocations SET state='expired', updated_at=? "
+                                "WHERE alloc_id=?", (now, rid))
+                            continue
+                    raise AllocatorError(
+                        f"vm_key {vm_key!r} is already dedicated to {rowner!r}")
+                alloc_id = uuid.uuid4().hex
+                self._conn.execute(
+                    "INSERT INTO vm_allocations (alloc_id,owner,vm_key,generation,state,"
+                    "quota,in_flight_json,fixtures_json,processes_json,expires_at,"
+                    "created_at,updated_at) VALUES (?,?,?,1,'active',?,'[]','[]','[]',?,?,?)",
+                    (alloc_id, owner, vm_key, quota, now + ttl_s, now, now))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
             return Allocation(alloc_id, owner, vm_key, 1, "active", quota, [], now + ttl_s)
 
     def renew(self, alloc_id: str, owner: str, ttl_s: float = 300.0) -> None:
