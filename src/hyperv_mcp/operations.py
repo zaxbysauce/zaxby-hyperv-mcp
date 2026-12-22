@@ -2122,8 +2122,17 @@ def tasks_extension(
             # bind its own journal token at entry so gate/preflight/slot
             # refusals, reattach, and accepted-start all resolve exactly
             # one line (begin no-ops with no runs open).
-            jtok = (evidencejournal.begin(params.name, arguments)
-                    if evidencejournal.has_any_open_run() else None)
+            try:
+                jtok = (evidencejournal.begin(params.name, arguments)
+                        if evidencejournal.has_any_open_run() else None)
+            except evidencejournal.JournalReservationRefused as exc:
+                return errors.failure_result({
+                    "ok": False,
+                    "error": f"evidence admission refused: {exc}",
+                    "error_class": "evidence_admission_refused",
+                    "retryable": True,
+                    "retry_after_ms": 1000,
+                })
             if jtok is not None and jtok.refusal:
                 # Issue #159: refuse before the gate, operation rows,
                 # send-intent or the body when the durable admission record
