@@ -19,6 +19,8 @@ on:
 # a shared group, a newer queued main push would still REPLACE an older pending
 # one (GitHub holds at most one pending run per group), which is what would
 # leave a middle commit untested.
+permissions:
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -37,8 +39,11 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -62,7 +67,12 @@ jobs:
           # the artifact dies with the runner, and the CI-only failure the
           # capture exists for would still leave no evidence.
           HYPERV_MCP_10038_DIAG_DIR: ${{ runner.temp }}/socket-10038-diagnosis
-        run: pytest tests/unit
+        run: |
+          if ($env:HYPERV_MCP_CI_CONTAINER) { throw 'Expected a native Windows run' }
+          $junit = Join-Path $env:RUNNER_TEMP 'native-junit.xml'
+          pytest tests/unit --junitxml="$junit"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/windows-container/Assert-UnitReceipt.ps1 -Path $junit
 
       - name: Retain the socket-10038 diagnosis
         # ALWAYS, not only on failure: the capture exists for a SWALLOWED
@@ -73,7 +83,7 @@ jobs:
         # implementation reviewer's finding). `if-no-files-found: ignore`
         # permits the run that produced no diagnosis at all.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           # upload-artifact@v4 artifacts are immutable and a duplicate name
           # in the same run is a conflict: a re-run attempt keeps its matrix
@@ -94,8 +104,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - name: Install at the declared Pillow floor
