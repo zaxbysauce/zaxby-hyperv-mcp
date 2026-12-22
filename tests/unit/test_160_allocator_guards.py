@@ -95,3 +95,71 @@ def test_renew_refuses_released(tmp_path):
 def test_get_store_singleton(tmp_path):
     p = str(tmp_path / "alloc.db")
     assert get_store(p) is get_store(p)
+
+
+def test_barrier_holds_lock_across_registration(tmp_path):
+    # FB-002: the barrier holds the admission lock across the yielded body, so a
+    # regrant on another thread cannot advance the generation before the effect
+    # registers. On a lock-released-at-yield mutant, registration raises
+    # StaleGeneration and out["reg"] != "ok".
+    import threading
+
+    s = _store(tmp_path)
+    a = s.acquire("vm-a", owner="a", quota=1, ttl_s=300)
+    in_body = threading.Event()
+    out: dict = {}
+
+    def body():
+        with s.barrier(a.alloc_id, a.generation) as bar:
+            in_body.set()
+            try:
+                bar.register_in_flight("w")
+                out["reg"] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                out["reg"] = type(exc).__name__
+
+    t = threading.Thread(target=body)
+    t.start()
+    assert in_body.wait(timeout=5)
+    # Regrant here blocks until the barrier body releases the lock (HEAD holds it).
+    s.regrant(a.alloc_id)
+    t.join(timeout=5)
+    assert out["reg"] == "ok"
+
+
+def test_cross_process_exclusivity(tmp_path):
+    # FB-014: two independent processes claiming the same vm_key produce exactly
+    # one winner; BEGIN IMMEDIATE serializes the check-and-insert across processes.
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    db = tmp_path / "alloc.db"
+    gate = tmp_path / "gate"
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    template = (
+        "import os, sys, time\n"
+        f"sys.path.insert(0, {src!r})\n"
+        "from hyperv_mcp.allocator import AllocatorStore, AllocatorError\n"
+        f"s = AllocatorStore({str(db)!r})\n"
+        f"while not os.path.exists({str(gate)!r}): time.sleep(0.005)\n"
+        "try:\n"
+        "    s.acquire('vm-a', owner=OWNER, quota=1, ttl_s=300)\n"
+        "    print('OK')\n"
+        "except AllocatorError:\n"
+        "    print('REFUSED')\n"
+    )
+    procs = []
+    for owner in ("a", "b"):
+        script = tmp_path / f"child_{owner}.py"
+        script.write_text(template.replace("OWNER", repr(owner)), encoding="utf-8")
+        procs.append(subprocess.Popen(
+            [sys.executable, str(script)], stdout=subprocess.PIPE, text=True))
+    gate.write_text("go", encoding="utf-8")
+    outs = [p.communicate(timeout=30)[0].strip() for p in procs]
+    assert sorted(outs) == ["OK", "REFUSED"], outs
+    from hyperv_mcp.allocator import AllocatorStore
+    s = AllocatorStore(str(db))
+    active = s._conn.execute(
+        "SELECT alloc_id FROM vm_allocations WHERE state='active'").fetchall()
+    assert len(active) == 1

@@ -350,6 +350,34 @@ def test_failure_sets_is_error(fresh_server, tmp_path, monkeypatch):
     assert structured == env
 
 
+def test_alloc_acquire_deny_all_sets_is_error(fresh_server, tmp_path, monkeypatch):
+    # FB-013: an allocator refusal under deny-all is a protocol failure (is_error
+    # True) with error_class "policy", delivered through the shared envelope — not
+    # a bare ok:false dict that reads as a success.
+    mod = _boot(fresh_server, tmp_path,
+                {"audit_log_path": str(tmp_path / "audit.jsonl")})
+    mcp = mod.get_mcp()
+
+    async def _call():
+        async with InMemoryTransport(mcp) as streams:
+            async with ClientSession(*streams) as client:
+                await client.initialize()
+                return await client.call_tool(
+                    "hyperv_alloc_acquire", {"vm_key": "probe-vm"}
+                )
+
+    result = asyncio.run(_call())
+    is_error = getattr(result, "is_error", None)
+    if is_error is None:
+        is_error = getattr(result, "isError", None)
+    assert is_error is True
+    text_blocks = [c for c in result.content if getattr(c, "type", "") == "text"]
+    assert text_blocks, "expected a text envelope block"
+    env = json.loads(text_blocks[0].text)
+    assert env["ok"] is False
+    assert env["error_class"] == "policy"
+
+
 # ---------------------------------------------------------------------------
 # 8. unknown arguments are rejected (invalid) and never reach the tool body
 # ---------------------------------------------------------------------------
