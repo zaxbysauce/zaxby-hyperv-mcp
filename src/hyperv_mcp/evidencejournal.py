@@ -181,6 +181,9 @@ def _vm_ids_from_arguments(arguments: dict, cfg: Any = None) -> set[str]:
     def collect(values: dict) -> None:
         name = values.get("vm_name")
         vm_id = values.get("vm_id")
+        if ((name is not None and not isinstance(name, str))
+                or (vm_id is not None and not isinstance(vm_id, str))):
+            raise JournalReservationRefused("VM identity values must be strings")
         name = name.strip() if isinstance(name, str) else ""
         vm_id = vm_id.strip() if isinstance(vm_id, str) else ""
         if name or vm_id:
@@ -243,6 +246,9 @@ def _identity_guard(function):
                     _get_config(), run.run_dir, run.root_identity):
                 return function(*args, **kwargs)
         except Exception:
+            if (isinstance(token, JournalToken)
+                    and function.__name__ == "finish" and token.dispatched):
+                run.append_failed = True
             if isinstance(token, JournalToken) and token.counted:
                 with run.lock:
                     run.inflight -= 1
@@ -749,19 +755,24 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
         return {"ok": False, "error": "run_dir is required", "error_class": "invalid"}
     # host-write gate on the run root (policy.check_host_write is enforced by
     # the console capture seam too; validate up front so start fails closed).
-    from . import policy, vmident
+    from . import guestexec, policy, vmident
 
     try:
         canonical = policy.check_host_write(cfg, run_dir)
         root = Path(str(canonical.exists_prefix_resolved or run_dir))
         resolved_vms = []
         for vm in vms or []:
-            if isinstance(vm, str) and vm.strip():
-                ref = vmident.resolve(cfg, vm_name=vm.strip())
-                vm_id = str(getattr(ref, "id", "") or "").strip()
-                if not vm_id:
-                    raise ValueError(f"VM identity {vm!r} resolved without a GUID")
-                resolved_vms.append(vm_id)
+            if not isinstance(vm, str) or not vm.strip():
+                raise ValueError("VM identities must be non-empty strings")
+            raw = vm.strip()
+            if guestexec.GUID_RE.fullmatch(raw):
+                ref = vmident.resolve(cfg, vm_id=raw)
+            else:
+                ref = vmident.resolve(cfg, vm_name=raw)
+            vm_id = str(getattr(ref, "id", "") or "").strip()
+            if not vm_id:
+                raise ValueError(f"VM identity {vm!r} resolved without a GUID")
+            resolved_vms.append(vm_id)
     except Exception as exc:  # noqa: BLE001 — classify, don't crash
         return {"ok": False, "error": f"run_dir or VM identity refused: {exc}",
                 "error_class": "invalid"}
@@ -1259,7 +1270,6 @@ def _recover_pending_leased(cfg: Any, doc: dict, agent: str | None,
                 "error": f"evidence recovery failed: {exc}",
                 "error_class": "evidence_finalize_failed", "retryable": True}
     finally:
-        lease.validate()
         heartbeat.stop()
         evidenceverify.release_close_claim(cfg, run_id, token)
 

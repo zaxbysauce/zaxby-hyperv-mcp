@@ -33,6 +33,21 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
     ]
 
 
+def _windows_handle_identity(handle: int) -> tuple[str, str]:
+    """Read identity from a retained Windows directory handle."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_info = kernel32.GetFileInformationByHandle
+    get_info.argtypes = [ctypes.c_void_p,
+                         ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    get_info.restype = ctypes.c_int
+    info = _BY_HANDLE_FILE_INFORMATION()
+    if not get_info(handle, ctypes.byref(info)):
+        raise OSError(ctypes.get_last_error(), "cannot read evidence root identity")
+    volume = f"{info.dwVolumeSerialNumber:08x}"
+    file_id = f"{(info.nFileIndexHigh << 32) | info.nFileIndexLow:016x}"
+    return volume, file_id
+
+
 def _windows_directory_handle(path: str) -> tuple[int, tuple[str, str]]:
     """Open a directory without delete sharing and return its handle identity."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -42,10 +57,6 @@ def _windows_directory_handle(path: str) -> tuple[int, tuple[str, str]]:
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
     ]
     create_file.restype = ctypes.c_void_p
-    get_info = kernel32.GetFileInformationByHandle
-    get_info.argtypes = [ctypes.c_void_p,
-                         ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
-    get_info.restype = ctypes.c_int
     close_handle = kernel32.CloseHandle
     close_handle.argtypes = [ctypes.c_void_p]
     close_handle.restype = ctypes.c_int
@@ -56,14 +67,22 @@ def _windows_directory_handle(path: str) -> tuple[int, tuple[str, str]]:
     )
     if handle is None or handle == ctypes.c_void_p(-1).value:
         raise OSError(ctypes.get_last_error(), "cannot open evidence root")
-    info = _BY_HANDLE_FILE_INFORMATION()
-    if not get_info(handle, ctypes.byref(info)):
-        error = ctypes.get_last_error()
+    try:
+        identity = _windows_handle_identity(int(handle))
+    except BaseException:
         close_handle(handle)
-        raise OSError(error, "cannot read evidence root identity")
-    volume = f"{info.dwVolumeSerialNumber:08x}"
-    file_id = f"{(info.nFileIndexHigh << 32) | info.nFileIndexLow:016x}"
-    return int(handle), (volume, file_id)
+        raise
+    return int(handle), identity
+
+
+def _handle_identity(handle: Any) -> tuple[str, str]:
+    """Re-read identity from the handle retained by an operation lease."""
+    if os.name == "nt":
+        return _windows_handle_identity(handle)
+    info = os.fstat(handle)
+    if not info.st_ino or not info.st_dev:
+        raise IdentityError("filesystem returned an incomplete root identity")
+    return str(info.st_dev), str(info.st_ino)
 
 
 def root_identity(path: str | os.PathLike[str]) -> tuple[str, str]:
@@ -71,11 +90,10 @@ def root_identity(path: str | os.PathLike[str]) -> tuple[str, str]:
     target = os.fspath(path)
     if os.name == "nt":
         handle, identity = _windows_directory_handle(target)
-        closed = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(
-            ctypes.c_void_p(handle))
-        if not closed:
-            raise OSError(ctypes.get_last_error(), "cannot close evidence root")
-        return identity
+        try:
+            return identity
+        finally:
+            _close_root(handle)
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fd = os.open(target, flags)
     try:
@@ -169,17 +187,19 @@ class IdentityLease:
             self.handle, actual = _open_root(self.root)
             from . import evidenceverify
 
-            # The module attribute is an intentional test seam and must remain
-            # late-bound. The retained handle still pins the opened object.
-            observed = evidenceverify.root_identity(self.root)
+            # Production reads identity from the retained handle. Tests replace
+            # the pathname provider explicitly, so that seam remains usable.
+            if (evidenceverify.root_identity is
+                    evidenceverify._DEFAULT_ROOT_IDENTITY):
+                observed = actual
+            else:
+                observed = evidenceverify.root_identity(self.root)
             if (not isinstance(observed, tuple) or len(observed) != 2
                     or not all(str(part) for part in observed)):
                 raise IdentityError("filesystem root identity is incomplete")
             identity = (str(observed[0]), str(observed[1]))
             if self.expected is not None and identity != self.expected:
                 raise IdentityError("evidence root identity changed")
-            if actual != identity and evidenceverify.root_identity is root_identity:
-                raise IdentityError("evidence root identity changed while opening")
             self.identity = identity
             store = evidenceverify.verifier_root(self.cfg)
             store.mkdir(parents=True, exist_ok=True)
@@ -203,7 +223,17 @@ class IdentityLease:
         if self.identity is None:
             raise IdentityError("evidence root identity lease is not active")
         try:
-            current = evidenceverify.root_identity(self.root)
+            if (evidenceverify.root_identity is
+                    evidenceverify._DEFAULT_ROOT_IDENTITY):
+                current = _handle_identity(self.handle)
+                pathname = evidenceverify.root_identity(self.root)
+                if (not isinstance(pathname, tuple) or len(pathname) != 2
+                        or (str(pathname[0]), str(pathname[1])) != self.identity):
+                    raise IdentityError("evidence root pathname identity changed")
+            else:
+                current = evidenceverify.root_identity(self.root)
+        except IdentityError:
+            raise
         except Exception as exc:
             raise IdentityError(f"evidence root identity unavailable: {exc}") from exc
         if (not isinstance(current, tuple) or len(current) != 2

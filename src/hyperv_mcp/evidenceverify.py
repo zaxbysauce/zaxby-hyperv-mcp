@@ -328,6 +328,10 @@ def root_identity(path: str | Path) -> tuple[str, str]:
     return fsidentity.root_identity(path)
 
 
+# Keep the production provider identifiable when tests replace this seam.
+_DEFAULT_ROOT_IDENTITY = root_identity
+
+
 def _recorded_identity(document: dict[str, Any]) -> tuple[str, str] | None:
     volume = str(document.get("volume_serial_number") or "")
     file_id = str(document.get("directory_file_id") or "")
@@ -399,7 +403,7 @@ def _root_claim_path(cfg: Any, run_dir: str | Path) -> Path:
 
 def _identity_claim_path(cfg: Any, identity: tuple[str, str]) -> Path:
     key = hashlib.sha256(
-        (str(identity[0]) + "\\0" + str(identity[1])).encode("utf-8")
+        (str(identity[0]) + "\0" + str(identity[1])).encode("utf-8")
     ).hexdigest()
     return verifier_root(cfg) / "roots" / f"identity-{key}.claim"
 
