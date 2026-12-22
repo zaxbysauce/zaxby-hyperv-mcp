@@ -114,9 +114,21 @@ class AllocatorStore:
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(_SCHEMA)
-        self._conn.commit()
+        # Concurrent opens of a fresh DB can collide on the WAL switch and the
+        # schema DDL. A busy timeout plus a bounded retry keeps setup from
+        # crashing with a raw sqlite3.OperationalError (FC-10).
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        for _ in range(100):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute(_SCHEMA)
+                self._conn.commit()
+                break
+            except sqlite3.OperationalError:
+                time.sleep(0.05)
+        else:
+            raise AllocatorError(
+                f"could not initialise allocator store at {self._path}")
 
     # -- internals ---------------------------------------------------------
     def _row(self, alloc_id: str) -> dict[str, Any] | None:
