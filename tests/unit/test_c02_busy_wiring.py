@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -404,10 +406,11 @@ def test_failing_kill_helper_does_not_mask_propagating_exception(monkeypatch, tm
         raise subprocess.TimeoutExpired(cmd="taskkill", timeout=15)
 
     monkeypatch.setattr(pswindows, "_taskkill_tree", exploding_taskkill)
-    monkeypatch.setattr(
-        pswindows.ctypes.windll.kernel32, "TerminateJobObject",
-        lambda job, code: (_ for _ in ()).throw(RuntimeError("job machinery down")),
-    )
+    # The fake job must never reach the real CloseHandle: its numeric
+    # value can alias an unrelated live handle in the pytest process.
+    kernel32 = Mock(spec=["TerminateJobObject", "CloseHandle"])
+    kernel32.TerminateJobObject.side_effect = RuntimeError("job machinery down")
+    monkeypatch.setattr(pswindows, "ctypes", SimpleNamespace(windll=SimpleNamespace(kernel32=kernel32)))
     released: list[int] = []
     real_release = pswindows._release_ps_slot
 
@@ -419,6 +422,8 @@ def test_failing_kill_helper_does_not_mask_propagating_exception(monkeypatch, tm
 
     with pytest.raises(RuntimeError, match="non-timeout unwind"):
         pswindows.run_ps("# probe")
+    kernel32.TerminateJobObject.assert_called_once_with(1234, 1)
+    kernel32.CloseHandle.assert_called_once_with(1234)
     assert released, "the slot was not released when the kill helper raised"
 
 

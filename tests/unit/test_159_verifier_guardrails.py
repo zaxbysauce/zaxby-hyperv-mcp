@@ -343,9 +343,12 @@ def test_close_claim_is_an_exclusive_os_lock(tmp_path):
     evidenceverify.release_close_claim(cfg, run_id, "token-2")
 
 
-def test_event_reasons_bind_identity_and_content(tmp_path):
+def test_event_reasons_bind_identity_and_content(tmp_path, monkeypatch):
     """F-005: the witnesses compare tool, sequence, VM identity and the full
     line content, not just the outcome word."""
+    # Wait for stop without periodic close.claim replacements racing the
+    # verifier's stat/open pair. Keep the real lock and both token checks.
+    monkeypatch.setattr(evidenceverify, "CLAIM_HEARTBEAT_S", None)
     cfg, run_dir, run_id, _stopped = _seal_run(tmp_path, "witness-run")
     lines = evidenceverify.journal_lines(run_dir)
     assert len(lines) == 1
