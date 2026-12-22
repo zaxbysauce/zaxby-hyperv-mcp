@@ -1,7 +1,7 @@
 """
 hyperv_mcp.server -- MCP server for Hyper-V VM management (hardened fork).
 
-Exposes 96 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
+Exposes 101 tools: VM lifecycle, checkpoints, kernel debug setup (KDNET/KDCOM),
 guest execution and file transfer via PowerShell Direct, guest access
 diagnostics/repair and managed guest jobs, reboot recovery verification,
 host-to-guest HTTP relay, console observation and input (WMI), evidence
@@ -5511,6 +5511,109 @@ def _register_tools(cfg: Config, mcp: MCPServer) -> None:
             audit_vm_name=lambda: relay.peek_vm_name(
                 relay_id, _cfg(), owner=auditlog.current_agent_id()),
         )
+
+    # ---- issue #160: the dedicated VM allocation surface ------------------
+    def _alloc_store(cfg):
+        import os
+
+        from hyperv_mcp import allocator
+        db = statestore.resolve_state_db_path(cfg)
+        # Process-singleton per path so admission is serialized across MCP calls.
+        return allocator.get_store(
+            os.path.join(os.path.dirname(db), "vm-allocations.db"))
+
+    def _alloc_err(exc: Exception):
+        # Deliver the failure through the shared envelope so is_error is set at
+        # the protocol level and the class comes from errors.classify (policy
+        # for PolicyDenied, invalid for AllocatorError), not a bare ok:false dict.
+        return errors.failure_result(errors.envelope(exc))
+
+    @mcp.tool()
+    def hyperv_alloc_acquire(vm_key: str, quota: int = 1, ttl_s: int = 300) -> dict:
+        """Acquire a dedicated Windows VM allocation for the calling agent.
+
+        A dedicated allocation is a quota'd, owner-bound, generation-stamped
+        reservation of a warm VM slot. Ownership is the authenticated client_id.
+        Returns alloc_id, generation and state.
+
+        Args:
+            vm_key: Resource identity of the VM slot to reserve
+            quota: Number of concurrent slots reserved for this owner
+            ttl_s: Allocation time-to-live in seconds before expiry
+        """
+        try:
+            cfg = _cfg()
+            policy.vm_allowed(cfg, vm_key)
+            store = _alloc_store(cfg)
+            a = store.acquire(vm_key=vm_key, owner=auditlog.current_agent_id() or "",
+                              quota=quota, ttl_s=ttl_s)
+            return {"ok": True, "alloc_id": a.alloc_id, "generation": a.generation,
+                    "state": a.state}
+        except Exception as exc:
+            return _alloc_err(exc)
+
+    @mcp.tool()
+    def hyperv_alloc_renew(alloc_id: str, ttl_s: int = 300) -> dict:
+        """Renew the calling agent's dedicated allocation.
+
+        Args:
+            alloc_id: Allocation id returned by hyperv_alloc_acquire
+            ttl_s: New time-to-live in seconds after renewal
+        """
+        try:
+            cfg = _cfg()
+            store = _alloc_store(cfg)
+            store.renew(alloc_id, auditlog.current_agent_id() or "", ttl_s)
+            return {"ok": True}
+        except Exception as exc:
+            return _alloc_err(exc)
+
+    @mcp.tool()
+    def hyperv_alloc_reattach(alloc_id: str) -> dict:
+        """Reattach the calling agent's dedicated allocation.
+
+        Args:
+            alloc_id: Allocation id returned by hyperv_alloc_acquire
+        """
+        try:
+            cfg = _cfg()
+            store = _alloc_store(cfg)
+            a = store.reattach(alloc_id, auditlog.current_agent_id() or "")
+            return {"ok": True, "alloc_id": a.alloc_id, "generation": a.generation,
+                    "state": a.state}
+        except Exception as exc:
+            return _alloc_err(exc)
+
+    @mcp.tool()
+    def hyperv_alloc_release(alloc_id: str) -> dict:
+        """Release the calling agent's dedicated allocation.
+
+        Args:
+            alloc_id: Allocation id returned by hyperv_alloc_acquire
+        """
+        try:
+            cfg = _cfg()
+            store = _alloc_store(cfg)
+            store.release(alloc_id, auditlog.current_agent_id() or "")
+            return {"ok": True}
+        except Exception as exc:
+            return _alloc_err(exc)
+
+    @mcp.tool()
+    def hyperv_alloc_quarantine(alloc_id: str, reason: str = "") -> dict:
+        """Quarantine the calling agent's dedicated allocation (unknown effect).
+
+        Args:
+            alloc_id: Allocation id returned by hyperv_alloc_acquire
+            reason: Why the allocation is quarantined (unknown effect, etc.)
+        """
+        try:
+            cfg = _cfg()
+            store = _alloc_store(cfg)
+            store.quarantine(alloc_id, auditlog.current_agent_id() or "", reason)
+            return {"ok": True}
+        except Exception as exc:
+            return _alloc_err(exc)
 
     # ---- issue #23: the lease surface -------------------------------------
     @mcp.tool()

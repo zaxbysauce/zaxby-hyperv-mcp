@@ -132,6 +132,11 @@ def classify(exc: BaseException) -> str:
         return "invalid"
     if isinstance(exc, TimeoutError):
         return "timeout"
+    from hyperv_mcp import allocator as _alloc  # noqa: PLC0415
+    if isinstance(exc, _alloc.AllocatorError):
+        # Issue #160: a dedicated-allocation fault is a caller/state fault,
+        # not transport — matches the shipped envelope contract.
+        return "invalid"
     return "transport"
 
 
