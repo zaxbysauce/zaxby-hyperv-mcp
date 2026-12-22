@@ -33,6 +33,7 @@ jobs:
           powershell.exe -NoProfile -NonInteractive -File scripts/ci/windows-container/Test-ColdDocker.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prove a cold local Windows container store
+        timeout-minutes: 15
         shell: powershell
         run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage '${{ matrix.image }}'
       - name: Build the test image
@@ -67,7 +68,7 @@ jobs:
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'hyperv-suite.log'
           $junit = Join-Path $env:RUNNER_TEMP 'hyperv-junit.xml'
-          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--name',"hyperv-tests-${{ matrix.python }}",'--isolation','process','-e','HYPERV_MCP_10038_DIAG_DIR','-e','HYPERV_MCP_CI_CONTAINER=1','-e','GIT_CONFIG_COUNT=1','-e','GIT_CONFIG_KEY_0=safe.directory','-e','GIT_CONFIG_VALUE_0=C:/src',"hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }}",'C:\venv\Scripts\python.exe','-m','pytest','tests/unit','--junitxml=C:\src\hyperv-junit.xml','-p','no:cacheprovider') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          $proc = Start-Process -FilePath 'docker' -ArgumentList @('run','--name',"hyperv-tests-${{ matrix.python }}",'--isolation','process','-e','HYPERV_MCP_10038_DIAG_DIR','-e','HYPERV_MCP_CI_CONTAINER=1','-e','GIT_CONFIG_COUNT=1','-e','GIT_CONFIG_KEY_0=safe.directory','-e','GIT_CONFIG_VALUE_0=C:/src',"hyperv-mcp-ci:${{ github.run_id }}-${{ matrix.python }}",'C:\venv\Scripts\python.exe','-m','pytest','tests/unit','-rxXs','--junitxml=C:\src\hyperv-junit.xml','-p','no:cacheprovider') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
           $code = $proc.ExitCode
           if (Test-Path $log) { Get-Content $log }
           if (Test-Path "$log.err") { Get-Content "$log.err" }
@@ -85,6 +86,14 @@ jobs:
           Write-Host "pytest_total=$tot floor=2660"
           if ($tot -lt 2660) { throw "test count floor violated: $tot < 2660" }
           ./scripts/ci/windows-container/Assert-UnitReceipt.ps1 -Path $junit
+      - name: Retain unit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hyperv-${{ matrix.python }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hyperv-junit.xml
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload pytest temp tree on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -107,6 +116,7 @@ jobs:
           powershell.exe -NoProfile -NonInteractive -File scripts/ci/windows-container/Test-ColdDocker.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prove a cold local Windows container store
+        timeout-minutes: 15
         shell: powershell
         run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
       - name: Build the dependency-floor image

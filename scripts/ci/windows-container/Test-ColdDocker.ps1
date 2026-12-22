@@ -45,7 +45,7 @@ function docker {
                 '--context default image ls -aq' {}
                 '--context default system df' { if ($case -eq 'dirty') { 'Build Cache 1' } else { 'Build Cache  0  0  0B  0B' } }
                 'logout' {}
-                "--context default pull $base" { if ($case -eq 'cached') { 'foo: Already exists' }; 'abc: Pull complete' }
+                "--context default pull $base" { if ($case -eq 'cachedRetry' -and $state.ops.Count -eq 7) { $global:LASTEXITCODE = 1; 'foo: Already exists' }; if ($case -eq 'cached') { 'foo: Already exists' }; 'abc: Pull complete' }
                 default { throw "Unexpected Docker command: $cmd" }
             }
         }
@@ -74,6 +74,7 @@ function Check($case, $misses, $probes, $start = $false, $status = 'Stopped', $k
         'prune' { $ops = $ops[0..1] }
         'dirty' { $ops = $ops[0..4] }
         'cached' {}
+        'cachedRetry' {}
         default { if ($errorText) { $ops = @() } }
     }
     if (($state.context -join ',') -cne $expectedContext -or $state.probes -ne $probes -or ($state.starts -join ',') -cne $expectedStart -or
@@ -107,3 +108,4 @@ Check occupied 0 1 -errorText 'existing containers'
 Check prune 0 1 -errorText 'Build cache cleanup failed'
 Check dirty 0 1 -errorText 'Cannot prove build cache is empty'
 Check cached 0 1 -errorText 'found cached content'
+Check cachedRetry 0 1 -errorText 'found cached content'

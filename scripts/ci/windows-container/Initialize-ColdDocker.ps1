@@ -56,11 +56,13 @@ $ErrorActionPreference = 'Continue'
 docker logout 2>$null | Out-Null
 $allOutput = @()
 $pullExit = 1
-$attempts = 0
 for ($try = 1; $try -le 4; $try++) {
-    $attempts = $try
     $output = @(docker --context default pull $BaseImage 2>&1)
     $pullExit = $LASTEXITCODE
+    if ($try -eq 1 -and $output -match 'Already exists|Already present|up to date') {
+        $ErrorActionPreference = $savedErrorActionPreference
+        throw 'Expected fresh base layers, found cached content'
+    }
     $allOutput += $output
     if ($pullExit -eq 0) { break }
     Write-Host "Pinned base pull attempt $try failed (exit $pullExit); backing off before retry"
@@ -76,4 +78,3 @@ if ($pullExit -ne 0) { throw 'Pinned base pull did not complete' }
 # result falsifies the cold proof; judging the final attempt alone would make
 # a valid retry fail the cold-proof check with a false RED.
 if (@($allOutput -match '^\w+: Pull complete\s*$').Count -lt 1) { throw 'Expected at least one freshly downloaded base layer' }
-if ($attempts -eq 1 -and $allOutput -match 'Already exists|Already present|up to date') { throw 'Expected fresh base layers, found cached content' }

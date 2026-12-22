@@ -70,10 +70,18 @@ jobs:
         run: |
           if ($env:HYPERV_MCP_CI_CONTAINER) { throw 'Expected a native Windows run' }
           $junit = Join-Path $env:RUNNER_TEMP 'native-junit.xml'
-          pytest tests/unit --junitxml="$junit"
+          pytest tests/unit -rxXs --junitxml="$junit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/ci/windows-container/Assert-UnitReceipt.ps1 -Path $junit
 
+      - name: Retain unit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.python-version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-junit.xml
+          if-no-files-found: error
+          retention-days: 7
       - name: Retain the socket-10038 diagnosis
         # ALWAYS, not only on failure: the capture exists for a SWALLOWED
         # WinError 10038 - the socket family catches the error before any
