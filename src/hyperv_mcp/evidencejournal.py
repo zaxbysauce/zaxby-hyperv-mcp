@@ -786,14 +786,18 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                           "elsewhere"),
                 "error_class": "invalid"}
     # Serialize parent/name creation before the registry and artifact checks.
-    with fsidentity.creation_lock(cfg, root):
+    with fsidentity.creation_lock(cfg, root) as creation:
         created_root = not root.exists()
         if created_root:
             try:
                 root.parent.mkdir(parents=True, exist_ok=True)
                 root.mkdir(exist_ok=False)
+                creation.retain(root)
             except OSError as exc:
                 return {"ok": False, "error": f"run_dir refused: {exc}",
+                        "error_class": "invalid"}
+            except Exception as exc:
+                return {"ok": False, "error": f"run_dir identity refused: {exc}",
                         "error_class": "invalid"}
         with _RUNS_LOCK:
             open_count = sum(
@@ -801,8 +805,6 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                 if r.state in ("open", "closing", "initializing")
                 and (r.agent == ag))
             if open_count >= _MAX_OPEN_RUNS:
-                if created_root:
-                    root.rmdir()
                 return {
                     "ok": False,
                     "error": (
@@ -814,8 +816,6 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
             for r in _RUNS.values():
                 if (r.state in ("open", "closing", "initializing")
                         and r.run_dir == root):
-                    if created_root:
-                        root.rmdir()
                     return {
                         "ok": False,
                         "error": f"run_dir identity refused: already in use by run {r.run_id[:8]}",
@@ -861,11 +861,6 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                         "filesystem root identity was unstable")
                 existing = sorted(p.name for p in root.iterdir())
                 if existing:
-                    if created_root:
-                        try:
-                            root.rmdir()
-                        except OSError:
-                            pass
                     return {"ok": False,
                             "error": "run_dir refused: already contains run artifacts: "
                                      + ", ".join(existing),
@@ -879,21 +874,11 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                 claimed, holder = evidenceverify.claim_root(
                     cfg, root, run_id, identity)
                 if not claimed:
-                    if created_root:
-                        try:
-                            root.rmdir()
-                        except OSError:
-                            pass
                     return {"ok": False,
                             "error": f"run_dir refused: claimed by {holder} (identity conflict)",
                             "error_class": "invalid"}
         except Exception as exc:
             discard_claims()
-            if created_root:
-                try:
-                    root.rmdir()
-                except OSError:
-                    pass
             return {"ok": False, "error": f"run_dir identity refused: {exc}",
                     "error_class": "invalid"}
         with _RUNS_LOCK:
@@ -912,12 +897,6 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
             discard_claims()
             with _RUNS_LOCK:
                 _RUNS.pop(run_id, None)
-            if created_root:
-                try:
-                    if not any(root.iterdir()):
-                        root.rmdir()
-                except OSError:
-                    pass
             return {"ok": False, "error": f"cannot create run dir: {exc}",
                     "error_class": "invalid"}
         with _RUNS_LOCK:
@@ -1262,8 +1241,8 @@ def _recover_pending(cfg: Any, doc: dict, agent: str | None) -> dict:
 def _recover_pending_leased(cfg: Any, doc: dict, agent: str | None,
                             run_id: str, run_dir: Path, token: str,
                             lease: fsidentity.IdentityLease) -> dict:
-    if not evidenceverify.take_close_claim(cfg, run_id, token):
-        final = evidenceverify.wait_for_final(cfg, run_id, timeout=10.0)
+    if not evidenceverify.take_close_claim_leased(cfg, run_id, token):
+        final = evidenceverify.wait_for_final_leased(cfg, run_id, timeout=10.0)
         if final is not None:
             verdict = evidenceverify.verify_sealed(
                 cfg, {"run_id": run_id, "run_dir": str(run_dir)})
@@ -1273,7 +1252,7 @@ def _recover_pending_leased(cfg: Any, doc: dict, agent: str | None,
         return {"ok": False, "error": "another finalizer is active",
                 "error_class": "finalize_in_progress", "retryable": True,
                 "retry_after_ms": 1000}
-    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token, leased=True)
     heartbeat.start()
     try:
         result = _seal_and_publish(run_id, run_dir, token)
@@ -1296,6 +1275,25 @@ def _recover_pending_leased(cfg: Any, doc: dict, agent: str | None,
         evidenceverify.release_close_claim(cfg, run_id, token)
 
 
+def _stop_refusal_envelope(function):
+    """Keep identity and legacy-record failures inside the stop API contract."""
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        run_id = args[0] if args else kwargs.get("run_id", "")
+        try:
+            return function(*args, **kwargs)
+        except fsidentity.IdentityError as exc:
+            return {"ok": False, "verified": False, "run_id": run_id,
+                    "error": f"run_dir identity refused: {exc}",
+                    "error_class": "invalid"}
+        except ValueError as exc:
+            return {"ok": False, "verified": False, "run_id": run_id,
+                    "error": f"evidence finalization refused: {exc}",
+                    "error_class": "invalid"}
+    return wrapped
+
+
+@_stop_refusal_envelope
 def stop_run(run_id: str, *, agent: str | None = None) -> dict:
     """Close an evidence run through ONE durable finalizer.
 
@@ -1341,13 +1339,13 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
     cfg = _get_config()
     token = uuid.uuid4().hex
     try:
-        claimed = evidenceverify.take_close_claim(cfg, run_id, token)
+        claimed = evidenceverify.take_close_claim_leased(cfg, run_id, token)
     except OSError:
         # A competing finalizer holds the identity lease; use the existing
         # wait path rather than writing a close claim without one.
         claimed = False
     if not claimed:
-        final = evidenceverify.wait_for_final(cfg, run_id)
+        final = evidenceverify.wait_for_final_leased(cfg, run_id)
         if final is not None:
             with _RUNS_LOCK:
                 _RUNS.pop(run_id, None)
@@ -1365,7 +1363,7 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         return {"ok": False, "error": "another finalizer is active",
                 "error_class": "finalize_in_progress", "retryable": True,
                 "retry_after_ms": 1000}
-    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token, leased=True)
     heartbeat.start()
     try:
         with fsidentity.acquire_identity(cfg, run.run_dir, run.root_identity) as lease:

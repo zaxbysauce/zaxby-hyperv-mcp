@@ -159,7 +159,12 @@ def retained_identity(path: str | os.PathLike[str]):
 
             if (evidenceverify.root_identity is
                     evidenceverify._DEFAULT_ROOT_IDENTITY):
-                return _handle_identity(handle)
+                handle_identity = _handle_identity(handle)
+                pathname = evidenceverify.root_identity(path)
+                if (not isinstance(pathname, tuple) or len(pathname) != 2
+                        or (str(pathname[0]), str(pathname[1])) != handle_identity):
+                    raise IdentityError("filesystem root pathname identity changed")
+                return handle_identity
             return evidenceverify.root_identity(path)
 
         yield handle, identity, current
@@ -328,9 +333,56 @@ def acquire_identity(cfg: Any, root: str | os.PathLike[str],
         lease.close()
 
 
+class CreationContext:
+    """Retained handles and identity-checked cleanup for one creation lock."""
+
+    def __init__(self) -> None:
+        self._cleanups: list[tuple[Path, Any, tuple[str, str]]] = []
+
+    def retain(self, path: str | os.PathLike[str]) -> tuple[str, str]:
+        handle, identity = _open_identity(path)
+        self._cleanups.append((Path(path), handle, identity))
+        return identity
+
+    @staticmethod
+    def _matches(path: Path, handle: Any, identity: tuple[str, str]) -> bool:
+        from . import evidenceverify
+
+        if (evidenceverify.root_identity is
+                evidenceverify._DEFAULT_ROOT_IDENTITY):
+            if _handle_identity(handle) != identity:
+                return False
+        pathname = evidenceverify.root_identity(path)
+        return (isinstance(pathname, tuple) and len(pathname) == 2
+                and (str(pathname[0]), str(pathname[1])) == identity)
+
+    def cleanup(self) -> None:
+        for path, handle, identity in self._cleanups:
+            try:
+                if not self._matches(path, handle, identity):
+                    continue
+                if any(path.iterdir()):
+                    continue
+                # Revalidate both object and pathname immediately before rmdir.
+                if not self._matches(path, handle, identity):
+                    continue
+                path.rmdir()
+            except Exception:
+                # A replacement, an unsupported handle operation, or a cleanup
+                # error leaves the directory in place. It never authorizes a
+                # later run to treat that residue as a fresh root.
+                pass
+            finally:
+                try:
+                    _close_root(handle)
+                except OSError:
+                    pass
+        self._cleanups.clear()
+
+
 @contextmanager
-def creation_lock(cfg: Any, root: str | os.PathLike[str]) -> Iterator[None]:
-    """Serialize atomic creation for a canonical parent/name pair."""
+def creation_lock(cfg: Any, root: str | os.PathLike[str]) -> Iterator[CreationContext]:
+    """Serialize atomic creation and clean only retained, matching roots."""
     from . import evidenceverify
 
     canonical = os.path.normcase(os.path.realpath(os.fspath(root)))
@@ -338,11 +390,15 @@ def creation_lock(cfg: Any, root: str | os.PathLike[str]) -> Iterator[None]:
     path = evidenceverify.verifier_root(cfg) / "root-creations" / (key + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+    context = CreationContext()
     try:
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"0")
         _lock_fd(fd)
-        yield
+        try:
+            yield context
+        finally:
+            context.cleanup()
     except OSError as exc:
         raise IdentityError(f"evidence root creation identity conflict: {exc}") from exc
     finally:

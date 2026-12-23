@@ -896,6 +896,17 @@ def _with_run_identity_lease(function):
     return wrapped
 
 
+def _require_run_identity(function):
+    """Refuse production close-claim writes without a durable identity."""
+    @functools.wraps(function)
+    def wrapped(cfg: Any, run_id: str, *args, **kwargs):
+        document = find_run(cfg, run_id)
+        if _recorded_identity(document or {}) is None:
+            raise ValueError("legacy or missing evidence root identity record")
+        return function(cfg, run_id, *args, **kwargs)
+    return wrapped
+
+
 @_with_run_identity_lease
 def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
     """Become the one finalizer, or report that a live one already owns it.
@@ -928,6 +939,12 @@ def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
     return True
 
 
+@_require_run_identity
+def take_close_claim_leased(cfg: Any, run_id: str, token: str) -> bool:
+    """Production close-claim entry point; missing identity is a refusal."""
+    return take_close_claim(cfg, run_id, token)
+
+
 @_with_run_identity_lease
 def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
     """Rewrite the observability claim record.
@@ -941,6 +958,12 @@ def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
         _json_bytes({"token": token, "pid": os.getpid(),
                      "heartbeat_at": time.time()}),
     )
+
+
+@_require_run_identity
+def refresh_close_claim_leased(cfg: Any, run_id: str, token: str) -> None:
+    """Production heartbeat entry point with mandatory identity validation."""
+    refresh_close_claim(cfg, run_id, token)
 
 
 def claim_is_current(cfg: Any, run_id: str, token: str) -> bool:
@@ -971,10 +994,12 @@ class ClaimHeartbeat:
     the beats (review F-004); the next tick retries.
     """
 
-    def __init__(self, cfg: Any, run_id: str, token: str) -> None:
+    def __init__(self, cfg: Any, run_id: str, token: str,
+                 leased: bool = False) -> None:
         self._cfg = cfg
         self._run_id = run_id
         self._token = token
+        self._leased = leased
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._beat, name="evidence-close-claim", daemon=True
@@ -983,7 +1008,9 @@ class ClaimHeartbeat:
     def _beat(self) -> None:
         while not self._stop.wait(CLAIM_HEARTBEAT_S):
             try:
-                refresh_close_claim(self._cfg, self._run_id, self._token)
+                refresh = (refresh_close_claim_leased if self._leased
+                           else refresh_close_claim)
+                refresh(self._cfg, self._run_id, self._token)
             except Exception:  # noqa: BLE001 - retried on the next tick
                 continue
 
@@ -995,13 +1022,8 @@ class ClaimHeartbeat:
         self._thread.join(timeout=2.0)
 
 
-def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
-    """Wait for the owning finalizer's result.
-
-    Returns None on timeout, or as soon as the close lock is free again: a
-    committed seal without a final result is not an answer, but a free lock
-    means the owner is gone and the caller may take over.
-    """
+def _wait_for_final_impl(cfg: Any, run_id: str, timeout: float,
+                         claim) -> dict[str, Any] | None:
     deadline = time.monotonic() + timeout
     next_probe = time.monotonic() + 0.5
     while True:
@@ -1015,7 +1037,7 @@ def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[
             next_probe = now + 0.5
             probe = uuid.uuid4().hex
             try:
-                claimed = take_close_claim(cfg, run_id, probe)
+                claimed = claim(cfg, run_id, probe)
             except OSError:
                 # Another finalizer holds the identity lease. Keep waiting;
                 # identity-change errors remain explicit refusals.
@@ -1024,6 +1046,18 @@ def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[
                 release_close_claim(cfg, run_id, probe)
                 return read_final(cfg, run_id)
         time.sleep(0.05)
+
+
+def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
+    """Legacy direct-helper wait; production uses the leased wrapper below."""
+    return _wait_for_final_impl(cfg, run_id, timeout, take_close_claim)
+
+
+@_require_run_identity
+def wait_for_final_leased(cfg: Any, run_id: str,
+                          timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
+    """Wait for a finalizer only with a durable identity-bearing run record."""
+    return _wait_for_final_impl(cfg, run_id, timeout, take_close_claim_leased)
 
 
 # ---- reading and verifying the bundle -------------------------------------
