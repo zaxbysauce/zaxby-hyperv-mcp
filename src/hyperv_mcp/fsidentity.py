@@ -129,6 +129,44 @@ def _close_root(handle: Any) -> None:
         os.close(handle)
 
 
+def _open_identity(path: str | os.PathLike[str]) -> tuple[Any, tuple[str, str]]:
+    """Open a root and derive identity without closing the retained handle."""
+    handle, actual = _open_root(path)
+    try:
+        from . import evidenceverify
+
+        if (evidenceverify.root_identity is
+                evidenceverify._DEFAULT_ROOT_IDENTITY):
+            observed = actual
+        else:
+            observed = evidenceverify.root_identity(path)
+        if (not isinstance(observed, tuple) or len(observed) != 2
+                or not all(str(part) for part in observed)):
+            raise IdentityError("filesystem root identity is incomplete")
+        return handle, (str(observed[0]), str(observed[1]))
+    except BaseException:
+        _close_root(handle)
+        raise
+
+
+@contextmanager
+def retained_identity(path: str | os.PathLike[str]):
+    """Retain a root handle through identity claim commit and rollback."""
+    handle, identity = _open_identity(path)
+    try:
+        def current():
+            from . import evidenceverify
+
+            if (evidenceverify.root_identity is
+                    evidenceverify._DEFAULT_ROOT_IDENTITY):
+                return _handle_identity(handle)
+            return evidenceverify.root_identity(path)
+
+        yield handle, identity, current
+    finally:
+        _close_root(handle)
+
+
 def _lock_fd(fd: int) -> None:
     if os.name == "nt":
         import msvcrt
@@ -184,20 +222,7 @@ class IdentityLease:
 
     def __enter__(self) -> "IdentityLease":
         try:
-            self.handle, actual = _open_root(self.root)
-            from . import evidenceverify
-
-            # Production reads identity from the retained handle. Tests replace
-            # the pathname provider explicitly, so that seam remains usable.
-            if (evidenceverify.root_identity is
-                    evidenceverify._DEFAULT_ROOT_IDENTITY):
-                observed = actual
-            else:
-                observed = evidenceverify.root_identity(self.root)
-            if (not isinstance(observed, tuple) or len(observed) != 2
-                    or not all(str(part) for part in observed)):
-                raise IdentityError("filesystem root identity is incomplete")
-            identity = (str(observed[0]), str(observed[1]))
+            self.handle, identity = _open_identity(self.root)
             if self.expected is not None and identity != self.expected:
                 raise IdentityError("evidence root identity changed")
             self.identity = identity

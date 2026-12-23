@@ -35,6 +35,7 @@ cannot prove it owns.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -170,6 +171,8 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     if lease is not None:
         lease.validate()
     path.parent.mkdir(parents=True, exist_ok=True)
+    if lease is not None:
+        lease.validate()
     tmp = _temp_path(path)
     fd = os.open(
         tmp,
@@ -182,6 +185,8 @@ def _atomic_write(path: Path, payload: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if lease is not None:
+            lease.validate()
         os.replace(tmp, path)
         if lease is not None:
             lease.validate()
@@ -206,34 +211,53 @@ def _exclusive_write(path: Path, payload: bytes) -> bool:
     if lease is not None:
         lease.validate()
     path.parent.mkdir(parents=True, exist_ok=True)
+    if lease is not None:
+        lease.validate()
     tmp = _temp_path(path)
     fd = os.open(
         tmp,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
         0o600,
     )
+    linked = False
     try:
         try:
             os.write(fd, payload)
             os.fsync(fd)
         finally:
             os.close(fd)
+        if lease is not None:
+            lease.validate()
         try:
-            if lease is not None:
-                lease.validate()
             os.link(tmp, path)
+            linked = True
         except FileExistsError:
             return False
         if lease is not None:
             lease.validate()
         return True
+    except BaseException:
+        if linked:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
     finally:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         if lease is not None:
-            lease.validate()
+            try:
+                lease.validate()
+            except BaseException:
+                if linked:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                raise
 
 
 def _read_bytes_bounded(path: Path, limit: int) -> bytes:
@@ -414,6 +438,18 @@ def identity_claim_holder(cfg: Any, identity: tuple[str, str]) -> str:
     return str(claim.get("run_id") or "")
 
 
+def _claim_belongs(document: dict[str, Any] | None, run_id: str,
+                   identity: tuple[str, str]) -> bool:
+    return (document is not None and document.get("run_id") == run_id
+            and _recorded_identity(document) == identity)
+
+
+def _rollback_identity_claim(path: Path, run_id: str,
+                             identity: tuple[str, str]) -> None:
+    if _claim_belongs(_read_json(path), run_id, identity):
+        os.unlink(path)
+
+
 def claim_root(cfg: Any, run_dir: str | Path, run_id: str,
                identity: tuple[str, str] | None = None) -> tuple[bool, str]:
     identity = identity or root_identity(run_dir)
@@ -424,22 +460,29 @@ def claim_root(cfg: Any, run_dir: str | Path, run_id: str,
     existing = _read_json(path)
     if existing is not None and _recorded_identity(existing) is None:
         return False, str(existing.get("run_id") or "legacy path-only claim")
+    identity_path = _identity_claim_path(cfg, identity)
     payload = _json_bytes({
         "run_id": run_id, "run_dir": str(run_dir),
         "volume_serial_number": str(identity[0]),
         "directory_file_id": str(identity[1]), "claimed_at": _now(),
     })
-    if not _exclusive_write(path, payload):
-        previous = _read_json(path) or {}
-        return False, str(previous.get("run_id") or "another run")
-    identity_path = _identity_claim_path(cfg, identity)
+    # The identity claim is the atomic commit record. A crash after this write
+    # leaves a fail-closed claim; the path claim is only a lookup aid.
     if not _exclusive_write(identity_path, payload):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
         previous = _read_json(identity_path) or {}
         return False, str(previous.get("run_id") or "another run")
+    try:
+        if not _exclusive_write(path, payload):
+            previous = _read_json(path) or {}
+            _rollback_identity_claim(identity_path, run_id, identity)
+            return False, str(previous.get("run_id") or "another run")
+    except Exception:
+        try:
+            _rollback_identity_claim(identity_path, run_id, identity)
+        finally:
+            if _claim_belongs(_read_json(path), run_id, identity):
+                os.unlink(path)
+        raise
     return True, ""
 
 
@@ -454,17 +497,18 @@ def release_root(cfg: Any, run_dir: str | Path, run_id: str) -> None:
 
     with fsidentity.acquire_identity(cfg, run_dir, identity) as lease:
         path = _root_claim_path(cfg, run_dir)
-        doc = _read_json(path)
-        if doc is None or doc.get("run_id") != run_id:
+        identity_path = _identity_claim_path(cfg, identity)
+        path_doc = _read_json(path)
+        identity_doc = _read_json(identity_path)
+        if not _claim_belongs(path_doc, run_id, identity):
+            raise ValueError("evidence root path claim does not match")
+        if not _claim_belongs(identity_doc, run_id, identity):
             raise ValueError("evidence root identity claim does not match")
-        if _recorded_identity(doc) != identity:
-            raise ValueError("evidence root identity claim changed")
         lease.validate()
-        for claim in (path, _identity_claim_path(cfg, identity)):
-            try:
-                os.unlink(claim)
-            except OSError:
-                pass
+        # Leave the identity claim in place if the second unlink fails. That
+        # partial release fails closed instead of authorizing another run.
+        os.unlink(path)
+        os.unlink(identity_path)
         lease.validate()
 
 
@@ -820,6 +864,39 @@ def _claim_path(cfg: Any, run_id: str) -> Path:
     return _run_dir(cfg, run_id) / "close.claim"
 
 
+def _with_run_identity_lease(function):
+    """Lease close-claim writes when a durable identity record exists."""
+    @functools.wraps(function)
+    def wrapped(cfg: Any, run_id: str, *args, **kwargs):
+        from . import fsidentity
+
+        document = find_run(cfg, run_id)
+        identity = _recorded_identity(document or {})
+        active = fsidentity._ACTIVE_LEASE.get()
+        if active is not None:
+            active.validate()
+            if identity is not None and active.identity != identity:
+                raise ValueError("evidence root identity lease does not match the run")
+            token = fsidentity._ACTIVE_LEASE.set(active)
+            try:
+                return function(cfg, run_id, *args, **kwargs)
+            finally:
+                fsidentity._ACTIVE_LEASE.reset(token)
+        if identity is None:
+            # Compatibility for direct legacy helper callers without a run
+            # record. Production stop/recovery paths always have this record.
+            return function(cfg, run_id, *args, **kwargs)
+        with fsidentity.acquire_identity(
+                cfg, document["run_dir"], identity) as lease:
+            token = fsidentity._ACTIVE_LEASE.set(lease)
+            try:
+                return function(cfg, run_id, *args, **kwargs)
+            finally:
+                fsidentity._ACTIVE_LEASE.reset(token)
+    return wrapped
+
+
+@_with_run_identity_lease
 def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
     """Become the one finalizer, or report that a live one already owns it.
 
@@ -851,6 +928,7 @@ def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
     return True
 
 
+@_with_run_identity_lease
 def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
     """Rewrite the observability claim record.
 
@@ -936,7 +1014,13 @@ def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[
         if now >= next_probe:
             next_probe = now + 0.5
             probe = uuid.uuid4().hex
-            if take_close_claim(cfg, run_id, probe):
+            try:
+                claimed = take_close_claim(cfg, run_id, probe)
+            except OSError:
+                # Another finalizer holds the identity lease. Keep waiting;
+                # identity-change errors remain explicit refusals.
+                claimed = False
+            if claimed:
                 release_close_claim(cfg, run_id, probe)
                 return read_final(cfg, run_id)
         time.sleep(0.05)

@@ -822,27 +822,73 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                         "error_class": "invalid",
                     }
         # Refuse any interrupted residue; never overwrite old artifacts.
+        claim_attempted = False
+        run_id = ""
+        identity = None
+
+        def discard_claims():
+            if not claim_attempted or identity is None:
+                return
+            for claim in (evidenceverify._root_claim_path(cfg, root),
+                          evidenceverify._identity_claim_path(cfg, identity)):
+                try:
+                    document = evidenceverify._read_json(claim)
+                    if evidenceverify._claim_belongs(document, run_id, identity):
+                        claim.unlink()
+                except OSError:
+                    pass
+
         try:
-            path_claim = evidenceverify.find_run_by_dir(cfg, root)
-            if path_claim is not None:
-                raise fsidentity.IdentityError(
-                    f"evidence root identity has an existing path claim for {path_claim.get('run_id', 'another run')}")
-            probe_identity = evidenceverify.root_identity(root)
-            if (not isinstance(probe_identity, tuple) or len(probe_identity) != 2
-                    or not all(str(part) for part in probe_identity)):
-                raise fsidentity.IdentityError("filesystem root identity is incomplete")
-            holder = evidenceverify.identity_claim_holder(cfg, probe_identity)
-            if holder:
-                raise fsidentity.IdentityError(
-                    f"run root identity is already claimed by {holder}")
-            root_identity = probe_identity
-            if (not isinstance(root_identity, tuple) or len(root_identity) != 2
-                    or not all(str(part) for part in root_identity)):
-                raise fsidentity.IdentityError("filesystem root identity is incomplete")
-            if evidenceverify.root_identity(root) != root_identity:
-                raise fsidentity.IdentityError("filesystem root identity was unstable")
-            existing = sorted(p.name for p in root.iterdir())
+            with fsidentity.retained_identity(
+                    root) as (_handle, probe_identity, revalidate):
+                path_claim = evidenceverify.find_run_by_dir(cfg, root)
+                if path_claim is not None:
+                    raise fsidentity.IdentityError(
+                        f"evidence root identity has an existing path claim for {path_claim.get('run_id', 'another run')}")
+                if (not isinstance(probe_identity, tuple)
+                        or len(probe_identity) != 2
+                        or not all(str(part) for part in probe_identity)):
+                    raise fsidentity.IdentityError(
+                        "filesystem root identity is incomplete")
+                holder = evidenceverify.identity_claim_holder(
+                    cfg, probe_identity)
+                if holder:
+                    raise fsidentity.IdentityError(
+                        f"run root identity is already claimed by {holder}")
+                root_identity = probe_identity
+                if revalidate() != root_identity:
+                    raise fsidentity.IdentityError(
+                        "filesystem root identity was unstable")
+                existing = sorted(p.name for p in root.iterdir())
+                if existing:
+                    if created_root:
+                        try:
+                            root.rmdir()
+                        except OSError:
+                            pass
+                    return {"ok": False,
+                            "error": "run_dir refused: already contains run artifacts: "
+                                     + ", ".join(existing),
+                            "error_class": "invalid"}
+                run_id = uuid.uuid4().hex
+                identity = (str(root_identity[0]), str(root_identity[1]))
+                run = _Run(run_id, root, ag, list(resolved_vms),
+                           bool(video), identity)
+                run.state = "initializing"
+                claim_attempted = True
+                claimed, holder = evidenceverify.claim_root(
+                    cfg, root, run_id, identity)
+                if not claimed:
+                    if created_root:
+                        try:
+                            root.rmdir()
+                        except OSError:
+                            pass
+                    return {"ok": False,
+                            "error": f"run_dir refused: claimed by {holder} (identity conflict)",
+                            "error_class": "invalid"}
         except Exception as exc:
+            discard_claims()
             if created_root:
                 try:
                     root.rmdir()
@@ -850,34 +896,11 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                     pass
             return {"ok": False, "error": f"run_dir identity refused: {exc}",
                     "error_class": "invalid"}
-        if existing:
-            if created_root:
-                try:
-                    root.rmdir()
-                except OSError:
-                    pass
-            return {"ok": False,
-                    "error": "run_dir refused: already contains run artifacts: "
-                             + ", ".join(existing),
-                    "error_class": "invalid"}
-        run_id = uuid.uuid4().hex
-        identity = (str(root_identity[0]), str(root_identity[1]))
-        run = _Run(run_id, root, ag, list(resolved_vms), bool(video), identity)
-        run.state = "initializing"
-        claimed, holder = evidenceverify.claim_root(cfg, root, run_id, identity)
-        if not claimed:
-            if created_root:
-                try:
-                    root.rmdir()
-                except OSError:
-                    pass
-            return {"ok": False,
-                    "error": f"run_dir refused: claimed by {holder} (identity conflict)",
-                    "error_class": "invalid"}
         with _RUNS_LOCK:
             _RUNS[run_id] = run
         try:
             with fsidentity.acquire_identity(cfg, root, identity) as lease:
+                lease.validate()
                 (root / "frames").mkdir(exist_ok=False)
                 lease.validate()
                 evidenceverify.create_run(
@@ -886,12 +909,7 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                     identity=identity)
                 lease.validate()
         except Exception as exc:
-            for claim in (evidenceverify._root_claim_path(cfg, root),
-                          evidenceverify._identity_claim_path(cfg, identity)):
-                try:
-                    claim.unlink()
-                except OSError:
-                    pass
+            discard_claims()
             with _RUNS_LOCK:
                 _RUNS.pop(run_id, None)
             if created_root:
@@ -953,6 +971,8 @@ def _maybe_video(run: _Run) -> dict | None:
                for s, r, t, p in sorted(run.frames)]
     marker_doc = json.dumps({"markers": markers}, ensure_ascii=False)
     marker_path = run.run_dir / "markers.json"
+    if lease is not None:
+        lease.validate()
     marker_path.write_text(marker_doc, encoding="utf-8")
     if lease is not None:
         lease.validate()
@@ -981,6 +1001,8 @@ def _maybe_video(run: _Run) -> dict | None:
     # Popen + explicit tree kill on timeout (review F-008): subprocess.run's
     # timeout kills only the direct ffmpeg child; filter chains can leave
     # grandchildren writing the output file, so taskkill /T takes the tree.
+    if lease is not None:
+        lease.validate()
     try:
         from . import pswindows
 
@@ -1318,7 +1340,13 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
             run.state = "closing"
     cfg = _get_config()
     token = uuid.uuid4().hex
-    if not evidenceverify.take_close_claim(cfg, run_id, token):
+    try:
+        claimed = evidenceverify.take_close_claim(cfg, run_id, token)
+    except OSError:
+        # A competing finalizer holds the identity lease; use the existing
+        # wait path rather than writing a close claim without one.
+        claimed = False
+    if not claimed:
         final = evidenceverify.wait_for_final(cfg, run_id)
         if final is not None:
             with _RUNS_LOCK:
