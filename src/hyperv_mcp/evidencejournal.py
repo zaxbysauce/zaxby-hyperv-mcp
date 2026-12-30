@@ -1189,14 +1189,16 @@ def _maybe_video(run: _Run) -> dict | None:
         from . import pswindows
 
         popen_options: dict[str, Any] = {"stdout": subprocess.DEVNULL,
-                                         "stderr": subprocess.DEVNULL,
-                                         "env": pswindows.child_env()}
+                                         "stderr": subprocess.DEVNULL}
         if os.name == "nt":
             popen_options["cwd"] = lease.operation_path(run.run_dir)
             popen_options["close_fds"] = False
         if child_fds:
             popen_options["pass_fds"] = child_fds
-        proc = subprocess.Popen(argv, **popen_options)
+        # The spawn-site census requires the literal env=pswindows.child_env()
+        # at the call, so env stays out of the options dict.
+        proc = subprocess.Popen(argv, env=pswindows.child_env(),
+                                **popen_options)
     except OSError:
         if out_fd is not None:
             os.close(out_fd)

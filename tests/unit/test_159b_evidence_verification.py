@@ -51,6 +51,22 @@ import hyperv_mcp.server as server_module
 from hyperv_mcp import evidencejournal as ej
 from hyperv_mcp.config import Config
 
+
+@pytest.fixture(autouse=True)
+def _vm_resolve_host_free(monkeypatch):
+    """start_run resolves VM names to GUIDs via vmident.resolve (pswindows
+    leg). Keep host-free: fixed GUID, as test_evidence_run_start_race does."""
+    from types import SimpleNamespace
+
+    from hyperv_mcp import vmident
+
+    monkeypatch.setattr(
+        vmident, "resolve",
+        lambda cfg, vm_name="", vm_id="": SimpleNamespace(
+            id=vm_id or "00000000-0000-0000-0000-000000000001",
+            name=vm_name or "test-vm"))
+
+
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -290,8 +306,17 @@ def test_c5_manifest_digest_committed_to_separate_store(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _restore(run_dir: Path, backup: Path) -> None:
-    shutil.rmtree(run_dir)
-    shutil.copytree(backup, run_dir)
+    # Replace CONTENTS but keep the run_dir directory object, so its
+    # filesystem root identity is unchanged. rmtree+copytree would recreate
+    # the root and change its identity, which the issue-159 root-identity
+    # guard then (correctly) refuses; a restart must not look like a
+    # replaced root.
+    for child in run_dir.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    shutil.copytree(backup, run_dir, dirs_exist_ok=True)
 
 
 def _swap_two_digests(path: Path) -> None:
@@ -606,9 +631,11 @@ def test_c6_fresh_reader_accepts_intact_rejects_tampered(tmp_path):
 
         # reopen after restart: a fresh module instance must still accept
         _restore(run_dir, backup)
-        for name in [n for n in list(sys.modules)
+        _ev_names = [n for n in list(sys.modules)
                      if n == "hyperv_mcp.evidenceverify"
-                     or n.startswith("hyperv_mcp.evidenceverify.")]:
+                     or n.startswith("hyperv_mcp.evidenceverify.")]
+        _ev_saved = {n: sys.modules[n] for n in _ev_names}
+        for name in _ev_names:
             del sys.modules[name]
         importlib.reload(server_module)
         fresh_verify = server_module.hyperv_evidence_run_verify
@@ -619,6 +646,16 @@ def test_c6_fresh_reader_accepts_intact_rejects_tampered(tmp_path):
         assert fresh.get("manifest_digest") == good.get("manifest_digest"), (
             "the reopened reader must report the same committed digest; "
             f"before={good.get('manifest_digest')} after={fresh.get('manifest_digest')}")
+        # Put the ORIGINAL verifier modules back so later tests in other files
+        # keep the module objects they imported at collection time; the reload
+        # above would otherwise leave a fresh evidenceverify that stale
+        # references (e.g. monkeypatch.setattr in test_evidence_run_start_race)
+        # no longer reach.
+        for name in [n for n in list(sys.modules)
+                     if n == "hyperv_mcp.evidenceverify"
+                     or n.startswith("hyperv_mcp.evidenceverify.")]:
+            del sys.modules[name]
+        sys.modules.update(_ev_saved)
     finally:
         _restore(run_dir, backup)
 

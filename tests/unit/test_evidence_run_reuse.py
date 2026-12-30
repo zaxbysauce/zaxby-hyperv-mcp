@@ -30,6 +30,21 @@ import pytest
 from hyperv_mcp import evidencejournal as ej
 from hyperv_mcp.config import Config
 
+
+@pytest.fixture(autouse=True)
+def _vm_resolve_host_free(monkeypatch):
+    """start_run resolves VM names to GUIDs via vmident.resolve (pswindows
+    leg). Keep host-free: fixed GUID, as test_evidence_run_start_race does."""
+    from types import SimpleNamespace
+
+    from hyperv_mcp import vmident
+
+    monkeypatch.setattr(
+        vmident, "resolve",
+        lambda cfg, vm_name="", vm_id="": SimpleNamespace(
+            id=vm_id or "00000000-0000-0000-0000-000000000001",
+            name=vm_name or "test-vm"))
+
 # A minimal valid-enough mp4 header: the guard checks existence, not bytes.
 _MP4_HEAD = b"\x00\x00\x00\x18ftypmp42"
 
