@@ -68,10 +68,7 @@ from types import SimpleNamespace
 import pytest
 
 from hyperv_mcp import evidencejournal as ej
-from hyperv_mcp import evidenceverify
-from hyperv_mcp import fsidentity
-from hyperv_mcp import policy
-from hyperv_mcp import vmident
+from hyperv_mcp import evidenceverify, fsidentity, policy, vmident
 from hyperv_mcp.config import Config
 
 
@@ -1283,7 +1280,7 @@ def test_durable_run_with_unprovable_child_cleanup_keeps_barrier_and_aborted_rec
         raise fsidentity.IdentityError("injected unprovable child cleanup")
 
     def create_then_fail(*args, **kwargs):
-        result = real_create(*args, **kwargs)
+        real_create(*args, **kwargs)
         raise OSError("injected failure after durable run record")
 
     monkeypatch.setattr(fsidentity, "_remove_bound_empty_child",

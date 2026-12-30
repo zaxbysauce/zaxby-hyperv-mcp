@@ -19,9 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from hyperv_mcp import evidencejournal as ej
-from hyperv_mcp import evidenceverify
-from hyperv_mcp import fsidentity
-from hyperv_mcp import vmident
+from hyperv_mcp import evidenceverify, fsidentity, vmident
 from hyperv_mcp.config import Config
 
 
@@ -1102,7 +1100,7 @@ def test_successful_run_after_aborted_creation_is_discoverable_and_verifies(
         for directory, error in ((evidenceverify.verifier_root(cfg) / "roots",
                                   "injected sync failure"),
                                  (transitions, "commit uncertain")):
-            def fail_selected(path):
+            def fail_selected(path, directory=directory):
                 if path == directory:
                     fail_sync(path)
                 sync(path)

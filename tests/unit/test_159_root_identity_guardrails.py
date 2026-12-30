@@ -337,7 +337,7 @@ def test_ac5_concurrent_alias_creation_has_one_identity_claim(
     loser_attempts = [a for a in attempts if a[1] != winner_root]
     assert loser_attempts == [], (
         f"AC5 root identity refusal required: loser artifact attempts {loser_attempts}")
-    for root, started, _error in results:
+    for _root, started, _error in results:
         if isinstance(started, dict) and started.get("ok") is True:
             continue
         _assert_ac5_refusal(started)

@@ -10,9 +10,10 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 
 class IdentityError(RuntimeError):
@@ -491,7 +492,7 @@ class IdentityLease:
         self.identity: tuple[str, str] | None = None
         self._path_key = os.path.normcase(os.path.realpath(os.fspath(root)))
 
-    def __enter__(self) -> "IdentityLease":
+    def __enter__(self) -> IdentityLease:
         from . import evidenceverify
 
         try:

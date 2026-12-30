@@ -250,7 +250,7 @@ def _identity_guard(function):
                     with fsidentity.acquire_identity(
                             _get_config(), run.run_dir, run.root_identity):
                         return function(*args, **kwargs)
-                except fsidentity.LockContention:
+                except fsidentity.LockContention as exc:
                     # A reserved event must be resolved even when a live lease
                     # holder never releases the root.
                     if (isinstance(token, JournalToken)
@@ -295,7 +295,7 @@ def _identity_guard(function):
                                  "error": "identity lease contention"},
                                 outcome="refusal")
                             raise JournalReservationRefused(
-                                "could not acquire evidence root lease")
+                                "could not acquire evidence root lease") from exc
                     raise
                 except fsidentity.IdentityError as exc:
                     # The root identity changed during a contention retry.
@@ -1122,7 +1122,7 @@ def _maybe_video(run: _Run) -> dict | None:
         except OSError:
             raise
         if existing_marker != marker_doc:
-            raise OSError("markers.json already exists with different content")
+            raise OSError("markers.json already exists with different content") from None
     if marker_fd is not None:
         try:
             with os.fdopen(marker_fd, "w", encoding="utf-8", closefd=False) as marker_file:
@@ -1555,7 +1555,7 @@ def _recover_pending_claimed(cfg: Any, doc: dict, agent: str | None,
     heartbeat.start()
     try:
         with fsidentity.acquire_identity(cfg, run_dir,
-                                         evidenceverify._recorded_identity(doc)) as lease:
+                                         evidenceverify._recorded_identity(doc)):
             # A pre-seal failure can leave the video marker and frames on disk
             # without a seal. Re-assemble the video on retry so the public stop
             # retry does not silently drop it (review R22).
