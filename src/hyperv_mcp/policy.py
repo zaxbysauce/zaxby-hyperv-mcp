@@ -127,6 +127,34 @@ def _root_cmp_form(root: str, *, resolve: bool = True) -> str | None:
 
 
 def _check_roots(cfg: Config, key: str, category: str, path: str, *, resolve: bool = True) -> CanonicalPath:
+    # Native POSIX host writes only. Guest paths retain Windows semantics.
+    if os.name == "posix" and key == "host_write_roots" and path.startswith("/") and not path.startswith("//"):
+        def native(value: str) -> str:
+            if "\\" in value or ".." in value.split("/"):
+                raise PolicyDenied(category, "ambiguous native path")
+            try:
+                return os.path.realpath(value, strict=True)
+            except FileNotFoundError:
+                parent, name = os.path.split(value.rstrip("/"))
+                if not name or os.path.lexists(value.rstrip("/")):
+                    raise PolicyDenied(category, "unresolved native path") from None
+                return os.path.join(native(parent), name)
+            except (OSError, ValueError) as exc:
+                raise PolicyDenied(category, "unresolved native path") from exc
+
+        target = native(path)
+        cp = CanonicalPath(path, os.path.normpath(path), target)
+        if cfg.unrestricted:
+            return cp
+        for root in cfg.host_write_roots:
+            if root.startswith("/") and not root.startswith("//"):
+                try:
+                    allowed = native(root)
+                except PolicyDenied:
+                    continue
+                if os.path.commonpath((allowed, target)) == allowed:
+                    return cp
+        raise PolicyDenied(category, f"path outside configured {key}")
     cp = canonicalize_windows_path(path, resolve=resolve)
     if cfg.unrestricted:
         return cp
