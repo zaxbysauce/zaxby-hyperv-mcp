@@ -256,7 +256,8 @@ def _identity_guard(function):
                     if (isinstance(token, JournalToken)
                             and token.counted and token.event_id):
                         if function.__name__ == "finish":
-                            if time.monotonic() < finish_deadline:
+                            if (finish_deadline is not None
+                                    and time.monotonic() < finish_deadline):
                                 time.sleep(min(0.01, max(
                                     0.0, finish_deadline - time.monotonic())))
                                 continue
@@ -275,12 +276,12 @@ def _identity_guard(function):
                                         else:
                                             kwargs["result"] = refusal_result
                                     return function(*args, **kwargs)
-                            except fsidentity.IdentityError as exc:
+                            except fsidentity.IdentityError as lease_exc:
                                 run.append_failed = True
                                 try:
                                     evidenceverify.record_failure(
                                         _get_config(), run.run_id, token.event_id,
-                                        f"identity lease contention: {exc}")
+                                        f"identity lease contention: {lease_exc}")
                                 except Exception:
                                     pass
                                 with run.lock:
@@ -1159,7 +1160,7 @@ def _maybe_video(run: _Run) -> dict | None:
         argv += ["-r", "2", "-filter_complex", chain, "-map", "[outv]"]
     argv += ["-metadata", f"comment=action-markers:{marker_doc}", str(out)]
     out_fd = None
-    child_fds = ()
+    child_fds: tuple[int, ...] = ()
     if os.name == "nt":
         # The retained lease denies root deletion; use relative child paths so
         # the process resolves them from its root-bound current directory.
@@ -1187,9 +1188,9 @@ def _maybe_video(run: _Run) -> dict | None:
     try:
         from . import pswindows
 
-        popen_options = {"stdout": subprocess.DEVNULL,
-                         "stderr": subprocess.DEVNULL,
-                         "env": pswindows.child_env()}
+        popen_options: dict[str, Any] = {"stdout": subprocess.DEVNULL,
+                                         "stderr": subprocess.DEVNULL,
+                                         "env": pswindows.child_env()}
         if os.name == "nt":
             popen_options["cwd"] = lease.operation_path(run.run_dir)
             popen_options["close_fds"] = False

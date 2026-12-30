@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 class IdentityError(RuntimeError):
@@ -382,7 +382,7 @@ def _open_identity(
                 evidenceverify._DEFAULT_ROOT_IDENTITY):
             observed = actual
         else:
-            observed = evidenceverify.root_identity(path)
+            observed = evidenceverify.root_identity(os.fspath(path))
         if (not isinstance(observed, tuple) or len(observed) != 2
                 or any(not isinstance(part, str) or not part
                        for part in observed)):
@@ -407,14 +407,14 @@ def retained_identity(path: str | os.PathLike[str]):
             if (evidenceverify.root_identity is
                     evidenceverify._DEFAULT_ROOT_IDENTITY):
                 observed = _handle_identity(handle)
-                pathname = evidenceverify.root_identity(path)
+                pathname = evidenceverify.root_identity(os.fspath(path))
                 if (not isinstance(pathname, tuple) or len(pathname) != 2
                         or any(not isinstance(part, str) or not part
                                for part in pathname)
                         or pathname != observed):
                     raise IdentityError("filesystem root pathname identity changed")
             else:
-                observed = evidenceverify.root_identity(path)
+                observed = evidenceverify.root_identity(os.fspath(path))
             if (not isinstance(observed, tuple) or len(observed) != 2
                     or any(not isinstance(part, str) or not part
                            for part in observed)):
@@ -439,7 +439,7 @@ def _lock_fd(fd: int, *, timeout: float = 5.0) -> None:
             else:
                 import fcntl
 
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
             return
         except OSError as exc:
             if not _is_lock_busy(exc):
@@ -462,7 +462,7 @@ def _unlock_fd(fd: int) -> None:
         import fcntl
 
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]
         except OSError:
             pass
 
@@ -594,7 +594,7 @@ class IdentityLease:
                 pass
             self.handle = None
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Literal[False]:
         try:
             if exc_type is None:
                 self.validate()
@@ -801,7 +801,7 @@ def find_aborted_run_dirs(cfg: Any) -> set[str]:
 
 
 def _sync_recovery_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)  # type: ignore[attr-defined]
     try:
         os.fsync(fd)
     finally:

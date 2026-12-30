@@ -630,7 +630,7 @@ def reserve_event(cfg: Any, run_id: str, *, tool: str,
     rdir = _run_dir(cfg, run_id)
     run = find_run(cfg, run_id)
     expected = _recorded_identity(run or {})
-    if expected is None:
+    if expected is None or run is None:
         raise ValueError("legacy path-only evidence root identity record")
     from . import fsidentity
 
@@ -1460,6 +1460,7 @@ def verify_sealed(cfg: Any, run: dict[str, Any], *,
                 or _canonical(requested_dir) != _canonical(durable_dir)):
             return _verdict(False, run_id, "", [
                 "evidence root identity record does not match the durable run directory"])
+        assert isinstance(durable, dict)
         run = durable
         identity = durable_identity
     run_dir = Path(str(run.get("run_dir") or ""))
