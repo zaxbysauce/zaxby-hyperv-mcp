@@ -37,11 +37,12 @@ import re
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import hyperv_mcp.server as server_module
-from hyperv_mcp import console, pswindows
+from hyperv_mcp import console, pswindows, vmident
 from hyperv_mcp import evidencejournal as ej
 from hyperv_mcp.config import Config
 
@@ -61,6 +62,17 @@ def _seams_and_registry():
     ej._get_config, ej._is_mutating, ej._screenshot = saved
     with ej._RUNS_LOCK:
         ej._RUNS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _stub_vm_resolve(monkeypatch):
+    """start_run resolves VM names to GUIDs via vmident.resolve (pswindows
+    leg). Keep the run host-free: return a fixed GUID, as the sibling
+    test_evidence_run_start_race does."""
+    monkeypatch.setattr(
+        vmident, "resolve",
+        lambda cfg, vm_name="", vm_id="": SimpleNamespace(
+            id=vm_id or "00000000-0000-0000-0000-000000000001"))
 
 
 def _install(cfg: Config) -> None:

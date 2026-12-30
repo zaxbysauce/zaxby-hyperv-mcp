@@ -6658,8 +6658,17 @@ def _harden_tools(mcp: MCPServer) -> None:
             # dispatch point (before admission), so EVERY terminal outcome of
             # a mutating call — body, refusal, replay, cancel — resolves
             # exactly one journal line. No-op (None) when no run is open.
-            jtok = (evidencejournal.begin(name, arguments or {})
-                    if evidencejournal.has_any_open_run() else None)
+            try:
+                jtok = (evidencejournal.begin(name, arguments or {})
+                        if evidencejournal.has_any_open_run() else None)
+            except evidencejournal.JournalReservationRefused as exc:
+                return errors.failure_result({
+                    "ok": False,
+                    "error": f"evidence admission refused: {exc}",
+                    "error_class": "evidence_admission_refused",
+                    "retryable": True,
+                    "retry_after_ms": 1000,
+                })
             if jtok is not None and jtok.refusal:
                 # Issue #159: no durable admission record could be reserved.
                 # Refuse BEFORE admission, operation rows, send-intent or the

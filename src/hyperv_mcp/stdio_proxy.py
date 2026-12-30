@@ -732,7 +732,9 @@ async def _run_proxy(
             tg.cancel_scope.cancel()
 
         async with anyio.create_task_group() as tg:
-            tg.start_soon(read_client)
+            # anyio 4.17 types start_soon with Unpack[PosArgsT]; mypy collapses
+            # the zero-arg callable to a single-Any arg. The call is correct.
+            tg.start_soon(read_client)  # type: ignore[arg-type]
             try:
                 # httpx2 is the SDK's own HTTP stack (mcp 2.x); its client is
                 # what streamable_http_client speaks.
@@ -883,4 +885,6 @@ async def _fail_outstanding(
 def run_proxy(url: str, token: str | None, token_env_name: str) -> int:
     """Run the stdio <-> streamable-HTTP bridge until the client disconnects
     (exit 0) or the upstream fails (error replies, exit 1)."""
-    return anyio.run(_run_proxy, url, token, token_env_name)
+    # anyio 4.17 types run with Unpack[PosArgsT]; mypy collapses the variadic
+    # args to a single-Any arg. The call is correct.
+    return anyio.run(_run_proxy, url, token, token_env_name)  # type: ignore[arg-type]

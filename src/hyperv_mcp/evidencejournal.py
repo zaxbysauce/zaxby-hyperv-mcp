@@ -45,8 +45,10 @@ predicate, the config getter, and the screenshot function at bootstrap.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -56,7 +58,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import evidenceverify
+from . import evidenceverify, fsidentity
 
 # Argument keys whose string values are typed text / executable content: these
 # are recorded by LENGTH, never verbatim (AC2), and their values are collected
@@ -113,12 +115,13 @@ def install(*, get_config: Callable[[], Any],
 
 class _Run:
     def __init__(self, run_id: str, run_dir: Path, agent: str | None,
-                 vms: list[str], video: bool) -> None:
+                 vms: list[str], video: bool,
+                 root_identity: tuple[str, str]) -> None:
         self.run_id = run_id
         self.run_dir = run_dir
+        self.root_identity = root_identity
         self.agent = agent
-        # normalized (casefolded) VM identity strings this run covers; empty
-        # means every VM the calling agent touches.
+        # normalized canonical VM GUIDs this run covers; empty means all VMs.
         self.vms = {v.strip().casefold() for v in vms if v and v.strip()}
         self.video = video
         self.frames_dir = run_dir / "frames"
@@ -140,24 +143,7 @@ class _Run:
             return False
         if not self.vms:
             return True
-        # Expand BOTH sides through the hint map so a run stored under a name
-        # matches calls carrying that VM's GUID and vice versa (review F-004).
-        try:
-            from . import console as _console
-
-            expanded = set(self.vms)
-            for v in self.vms:
-                hint = _console._NAME_GUID_HINTS.get(v)
-                if hint:
-                    expanded.add(hint)
-            called = set(vm_ids)
-            for v in vm_ids:
-                hint = _console._NAME_GUID_HINTS.get(v)
-                if hint:
-                    called.add(hint)
-            return bool(expanded & called)
-        except Exception:  # noqa: BLE001 — fall back to literal intersection
-            return bool(self.vms & vm_ids)
+        return bool(self.vms & vm_ids)
 
 
 _RUNS: dict[str, _Run] = {}
@@ -188,42 +174,44 @@ def shutdown() -> None:
     _screenshot = None
 
 
-def _vm_ids_from_arguments(arguments: dict) -> set[str]:
-    """Every identity spelling a call may address its VM under: the literal
-    casefolded name/id values plus the hint-resolved GUID for each name
-    (issue #152 review F-004 — a run scoped by name must cover by-GUID calls
-    for the same VM and vice versa)."""
+def _vm_ids_from_arguments(arguments: dict, cfg: Any = None) -> set[str]:
+    """Resolve every supplied VM identity before evidence coverage is tested."""
     ids: set[str] = set()
-    raw_names: list[str] = []
-    for key in ("vm_name", "vm_id"):
-        v = arguments.get(key)
-        if isinstance(v, str) and v.strip():
-            ids.add(v.strip().casefold())
-            if key == "vm_name":
-                raw_names.append(v.strip())
-    # multi-VM plans carry per-plan vm identities
+    references: list[tuple[str, str]] = []
+
+    def collect(values: dict) -> None:
+        name = values.get("vm_name")
+        vm_id = values.get("vm_id")
+        if ((name is not None and not isinstance(name, str))
+                or (vm_id is not None and not isinstance(vm_id, str))):
+            raise JournalReservationRefused("VM identity values must be strings")
+        name = name.strip() if isinstance(name, str) else ""
+        vm_id = vm_id.strip() if isinstance(vm_id, str) else ""
+        if name or vm_id:
+            references.append((name, vm_id))
+
+    collect(arguments)
     plans = arguments.get("plans")
     if isinstance(plans, list):
         for plan in plans:
             if isinstance(plan, dict):
-                for key in ("vm_name", "vm_id"):
-                    v = plan.get(key)
-                    if isinstance(v, str) and v.strip():
-                        ids.add(v.strip().casefold())
-                        if key == "vm_name":
-                            raw_names.append(v.strip())
-    # Expand each caller-supplied name with its hint-resolved GUID (the
-    # console ledger's identity map); a GUID learned later still matches the
-    # run's stored name spelling through _Run.covers' own expansion below.
-    try:
-        from . import console as _console
+                collect(plan)
+    from . import vmident
 
-        for name in raw_names:
-            hint = _console._NAME_GUID_HINTS.get(name.casefold())
-            if hint:
-                ids.add(hint)
-    except Exception:  # noqa: BLE001 — identity hints are best-effort; the
-        pass           # literal spellings still apply
+    config = cfg if cfg is not None else _get_config()
+    for name, vm_id in references:
+        if not name and not vm_id:
+            continue
+        try:
+            resolved = vmident.resolve(config, vm_name=name, vm_id=vm_id)
+        except Exception as exc:
+            raise JournalReservationRefused(
+                f"VM identity resolution refused: {exc}") from exc
+        resolved_id = str(getattr(resolved, "id", "") or "").strip()
+        if not resolved_id:
+            raise JournalReservationRefused(
+                "VM identity resolution returned no canonical VM id")
+        ids.add(resolved_id.casefold())
     return ids
 
 
@@ -239,6 +227,108 @@ def current_agent() -> str | None:
     from . import auditlog
 
     return auditlog.current_agent_id()
+
+
+# ---- operation-scoped identity enforcement ---------------------------------
+
+
+def _identity_guard(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        token = args[0] if args else None
+        if isinstance(token, JournalToken):
+            run = token.run
+        elif args and isinstance(args[0], _Run):
+            run = args[0]
+        else:
+            return function(*args, **kwargs)
+        try:
+            finish_deadline = (time.monotonic() + 5.0
+                               if function.__name__ == "finish" else None)
+            while True:
+                try:
+                    with fsidentity.acquire_identity(
+                            _get_config(), run.run_dir, run.root_identity):
+                        return function(*args, **kwargs)
+                except fsidentity.LockContention as exc:
+                    # A reserved event must be resolved even when a live lease
+                    # holder never releases the root.
+                    if (isinstance(token, JournalToken)
+                            and token.counted and token.event_id):
+                        if function.__name__ == "finish":
+                            if (finish_deadline is not None
+                                    and time.monotonic() < finish_deadline):
+                                time.sleep(min(0.01, max(
+                                    0.0, finish_deadline - time.monotonic())))
+                                continue
+                            try:
+                                with fsidentity.acquire_identity_unlocked(
+                                        _get_config(), run.run_dir,
+                                        run.root_identity):
+                                    if not token.dispatched:
+                                        kwargs["outcome"] = "refusal"
+                                        refusal_result = {
+                                            "ok": False,
+                                            "error": "identity lease contention",
+                                        }
+                                        if args and args[0] is token:
+                                            args = (token, refusal_result, *args[2:])
+                                        else:
+                                            kwargs["result"] = refusal_result
+                                    return function(*args, **kwargs)
+                            except fsidentity.IdentityError as lease_exc:
+                                run.append_failed = True
+                                try:
+                                    evidenceverify.record_failure(
+                                        _get_config(), run.run_id, token.event_id,
+                                        f"identity lease contention: {lease_exc}")
+                                except Exception:
+                                    pass
+                                with run.lock:
+                                    if token.counted:
+                                        run.inflight -= 1
+                                        token.counted = False
+                                token.finished = True
+                                raise
+                        if function.__name__ == "arm_pre":
+                            token.finish(
+                                {"ok": False,
+                                 "error": "identity lease contention"},
+                                outcome="refusal")
+                            raise JournalReservationRefused(
+                                "could not acquire evidence root lease") from exc
+                    raise
+                except fsidentity.IdentityError as exc:
+                    # The root identity changed during a contention retry.
+                    # Record a durable failure instead of writing through a
+                    # stale path or leaving the reserved event unresolved.
+                    if not (isinstance(token, JournalToken)
+                            and token.counted and token.event_id):
+                        raise
+                    run.append_failed = True
+                    try:
+                        evidenceverify.record_failure(
+                            _get_config(), run.run_id, token.event_id,
+                            f"identity lease contention: {exc}")
+                    except Exception:
+                        pass
+                    with run.lock:
+                        if token.counted:
+                            run.inflight -= 1
+                            token.counted = False
+                    token.finished = True
+                    raise
+        except Exception:
+            if (isinstance(token, JournalToken)
+                    and function.__name__ == "finish" and token.dispatched):
+                run.append_failed = True
+            if isinstance(token, JournalToken) and token.counted:
+                with run.lock:
+                    run.inflight -= 1
+                    token.counted = False
+                token.finished = True
+            raise
+    return wrapped
 
 
 # ---- argument/result sanitization ------------------------------------------
@@ -381,24 +471,41 @@ def _capture_frame(run: _Run, token: JournalToken, role: str) -> None:
         seq = run.seq
         run.seq += 1
     fname = f"{seq:06d}-{token.call_id}-{role}.png"
-    save_path = run.frames_dir / fname
+    frame_path = Path("frames") / fname
+    save_path = run.run_dir / frame_path
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if lease is not None:
+        try:
+            save_path = lease.operation_path(save_path)
+        except fsidentity.IdentityError:
+            return
     try:
+        lease = fsidentity._ACTIVE_LEASE.get()
+        if lease is not None:
+            lease.validate()
         meta = _screenshot(
             _get_config(), vm_name=token.vm_name, vm_id=token.vm_id,
             save_path=str(save_path), width=token.width, height=token.height,
         ) or {}
+        if lease is not None:
+            lease.validate()
         h = meta.get("frame_hash")
-        sp = meta.get("saved_path") or (str(save_path) if save_path.is_file() else None)
+        saved_path = meta.get("saved_path") or (
+            str(save_path) if save_path.is_file() else None)
+        if saved_path:
+            logical_root = (lease.operation_path(lease.root)
+                            if lease is not None else run.run_dir)
+            saved_path = Path(saved_path).relative_to(logical_root).as_posix()
         if h and _HEX64.fullmatch(str(h)):
             if role == "pre":
                 token.pre_frame_hash = h
-                token.pre_frame_path = sp
+                token.pre_frame_path = saved_path
             else:
                 token.post_frame_hash = h
-                token.post_frame_path = sp
-            if sp:
+                token.post_frame_path = saved_path
+            if saved_path:
                 with run.lock:
-                    run.frames.append((seq, role, token.tool, Path(sp)))
+                    run.frames.append((seq, role, token.tool, Path(saved_path)))
     except Exception:  # noqa: BLE001 — a capture hiccup must never fail the call
         return
 
@@ -456,6 +563,7 @@ class JournalToken:
         self.vm_ids: list[str] = []
         self.t_start = time.monotonic()
 
+    @_identity_guard
     def arm_pre(self) -> None:
         """Called immediately before the body dispatches input: capture the
         pre-frame. The inflight slot was already reserved at bind() time
@@ -477,7 +585,11 @@ class JournalToken:
         except Exception:  # noqa: BLE001 - verifier records are best effort;
             pass           # a missing record makes the run incomplete later
         _capture_frame(self.run, self, "pre")
+        lease = fsidentity._ACTIVE_LEASE.get()
+        if lease is not None:
+            lease.validate()
 
+    @_identity_guard
     def finish(self, result: Any = None, *, outcome: str = "body") -> None:
         """Append the single journal line and close the token. ``outcome`` is
         informational (body / refusal / reattach / cancel / exception)."""
@@ -487,8 +599,18 @@ class JournalToken:
         run = self.run
         if self.result is None:
             self.result = _normalize_result(result)
-        if self.dispatched:
-            _capture_frame(run, self, "post")
+        try:
+            if self.dispatched:
+                _capture_frame(run, self, "post")
+            lease = fsidentity._ACTIVE_LEASE.get()
+            if lease is not None:
+                lease.validate()
+        except Exception:
+            with run.lock:
+                if self.counted:
+                    run.inflight -= 1
+                    self.counted = False
+            raise
         # Decrement inflight ONLY after the journal append (below): the stop
         # drain waits for this counter, so decrementing early lets stop
         # manifest a run before its final journal line exists (review F2).
@@ -518,10 +640,16 @@ class JournalToken:
         appended = False
         error_text = ""
         payload = ""
+        if lease is not None:
+            lease.validate()
         try:
             with run.lock:
                 try:
-                    with open(run.journal_path, "a", encoding="utf-8") as fh:
+                    if lease is not None:
+                        lease.validate()
+                    journal_path = (lease.operation_path(run.journal_path)
+                                    if lease is not None else run.journal_path)
+                    with open(journal_path, "a", encoding="utf-8") as fh:
                         try:
                             payload = json.dumps(line, ensure_ascii=False,
                                                  default=str, allow_nan=False)
@@ -532,13 +660,15 @@ class JournalToken:
                         fh.write(payload + "\n")
                         fh.flush()
                     appended = True
+                    if lease is not None:
+                        lease.validate()
                 finally:
                     # The counter is released ONLY after the journal append
                     # and its outcome witness are done (below), under the same
                     # lock the stop drain reads - no manifest before the final
                     # line (review F2) and none before the witness (F-002).
                     pass
-        except OSError as exc:
+        except (OSError, fsidentity.IdentityError) as exc:
             error_text = str(exc)
         # Issue #159: a lost line is a RECORDED failure, not a silent one. It
         # is never retried here - replaying the application action to recover
@@ -550,6 +680,8 @@ class JournalToken:
         # scan the admission set before this record is durable. A transient
         # write failure is recorded, not swallowed, and a bounded repair at
         # close reconstructs it from the existing journal line.
+        if self.event_id and lease is not None:
+            lease.validate()
         if self.event_id:
             cfg = _get_config()
             canonical: dict | None = None
@@ -605,7 +737,7 @@ def begin(tool: str, arguments: dict, *, agent: str | None = None) -> JournalTok
     """
     if not _is_mutating(tool):
         return None
-    vm_ids = _vm_ids_from_arguments(arguments or {})
+    vm_ids = _vm_ids_from_arguments(arguments or {}, _get_config())
     ag = agent if agent is not None else current_agent()
     with _RUNS_LOCK:
         run = next((r for r in _RUNS.values()
@@ -625,14 +757,31 @@ def begin(tool: str, arguments: dict, *, agent: str | None = None) -> JournalTok
     # dispatched. On failure the token carries a refusal; arm() raises it
     # before every route's body.
     token.vm_ids = sorted(vm_ids)
+    if run.root_identity is None or not all(run.root_identity):
+        with run.lock:
+            if token.counted:
+                run.inflight -= 1
+                token.counted = False
+        raise JournalReservationRefused(
+            "legacy or incomplete evidence root identity claim")
     try:
-        record = evidenceverify.reserve_event(
-            _get_config(), run.run_id, tool=tool, vm_ids=vm_ids)
+        with fsidentity.acquire_identity(
+                _get_config(), run.run_dir, run.root_identity):
+            record = evidenceverify.reserve_event(
+                _get_config(), run.run_id, tool=tool, vm_ids=vm_ids)
+    except fsidentity.IdentityError as exc:
+        with run.lock:
+            if token.counted:
+                run.inflight -= 1
+                token.counted = False
+        raise JournalReservationRefused(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - converted to an explicit refusal
         with run.lock:
             if token.counted:
                 run.inflight -= 1
                 token.counted = False
+        if isinstance(exc, JournalReservationRefused):
+            raise
         token.refusal = f"could not reserve a durable evidence event: {exc}"
         return token
     token.event_id = str(record.get("event_id") or "")
@@ -693,13 +842,26 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
         return {"ok": False, "error": "run_dir is required", "error_class": "invalid"}
     # host-write gate on the run root (policy.check_host_write is enforced by
     # the console capture seam too; validate up front so start fails closed).
-    from . import policy
+    from . import guestexec, policy, vmident
 
     try:
         canonical = policy.check_host_write(cfg, run_dir)
         root = Path(str(canonical.exists_prefix_resolved or run_dir))
+        resolved_vms = []
+        for vm in vms or []:
+            if not isinstance(vm, str) or not vm.strip():
+                raise ValueError("VM identities must be non-empty strings")
+            raw = vm.strip()
+            if guestexec.GUID_RE.fullmatch(raw):
+                ref = vmident.resolve(cfg, vm_id=raw)
+            else:
+                ref = vmident.resolve(cfg, vm_name=raw)
+            vm_id = str(getattr(ref, "id", "") or "").strip()
+            if not vm_id:
+                raise ValueError(f"VM identity {vm!r} resolved without a GUID")
+            resolved_vms.append(vm_id)
     except Exception as exc:  # noqa: BLE001 — classify, don't crash
-        return {"ok": False, "error": f"run_dir refused: {exc}",
+        return {"ok": False, "error": f"run_dir or VM identity refused: {exc}",
                 "error_class": "invalid"}
     ag = agent if agent is not None else current_agent()
     # The verifier store must stay OUTSIDE the run directory (issue #159
@@ -710,15 +872,53 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                           "inside the run directory; point state_db_path "
                           "elsewhere"),
                 "error_class": "invalid"}
-    # Cap check + registry insert in ONE lock hold, BEFORE any filesystem
-    # creation (review F-011 round-5): a refused start creates nothing on
-    # disk. A mkdir failure after admission rolls the registry entry back.
-    with _RUNS_LOCK:
-        open_count = sum(
-            1 for r in _RUNS.values()
-            if r.state in ("open", "closing", "initializing")
-            and (r.agent == ag))
-        if open_count >= _MAX_OPEN_RUNS:
+    # Serialize parent/name creation before the registry and artifact checks.
+    with fsidentity.creation_lock(cfg, root) as creation:
+        if fsidentity.has_root_barrier(cfg, root):
+            return {"ok": False,
+                    "error": "run_dir refused: an unresolved creation barrier blocks this root",
+                    "error_class": "invalid"}
+        created_root = not root.exists()
+        creation_identity = None
+        if created_root:
+            try:
+                root.parent.mkdir(parents=True, exist_ok=True)
+                root.mkdir(exist_ok=False)
+                creation_identity = creation.retain(root)
+            except OSError as exc:
+                return {"ok": False, "error": f"cannot create run dir: {exc}",
+                        "error_class": "invalid"}
+            except Exception as exc:
+                return {"ok": False, "error": f"run_dir identity refused: {exc}",
+                        "error_class": "invalid"}
+        else:
+            try:
+                creation.bind_attempt(root)
+            except Exception as exc:
+                return {"ok": False, "error": f"run_dir identity refused: {exc}",
+                        "error_class": "invalid"}
+        attempt_id = uuid.uuid4().hex
+        creation.set_run_id(attempt_id)
+        cap_refused = False
+        duplicate_root = False
+        duplicate_run_id = ""
+        with _RUNS_LOCK:
+            open_count = sum(
+                1 for r in _RUNS.values()
+                if r.state in ("open", "closing", "initializing")
+                and (r.agent == ag))
+            cap_refused = open_count >= _MAX_OPEN_RUNS
+            if not cap_refused:
+                for r in _RUNS.values():
+                    if (r.state in ("open", "closing", "initializing")
+                            and r.run_dir == root):
+                        duplicate_root = True
+                        duplicate_run_id = r.run_id[:8]
+                        break
+        if cap_refused:
+            if created_root and os.name == "posix":
+                creation.note_cleanup_barrier()
+                creation.note_aborted_attempt()
             return {
                 "ok": False,
                 "error": (
@@ -727,79 +927,135 @@ def start_run(run_dir: str, vms: list[str] | None, *, agent: str | None = None,
                     "hyperv_evidence_run_stop before starting another"),
                 "error_class": "invalid",
             }
-        # Issue #163 root-uniqueness: exactly one live run per run root.
-        # The stale-artifact probe above only fires after a PREVIOUS run's
-        # stop wrote manifest.json/evidence.mp4, so without this check a
-        # second start on a claimed root (sequential or concurrent) is
-        # admitted and the two runs' stop artifacts interleave. Path
-        # equality only - no filesystem I/O under the lock; roots are
-        # already canonicalized by policy.check_host_write above. The
-        # refusal lands before any registry insert, directory creation, or
-        # journal write.
-        for r in _RUNS.values():
-            if (r.state in ("open", "closing", "initializing")
-                    and r.run_dir == root):
-                return {
-                    "ok": False,
-                    "error": (
-                        f"run_dir refused: already in use by run "
-                        f"{r.run_id[:8]}"),
-                    "error_class": "invalid",
-                }
-        # Issue #159 (supersedes #153's two-name probe): refuse a run root
-        # that carries ANY previous residue. An interrupted run leaves a
-        # journal, frames or markers without a manifest, and a new manifest
-        # over them would certify the OLD run's artifacts as this run's
-        # evidence. Ordered AFTER the live-run check so that check's message
-        # contract is unchanged.
+        if duplicate_root:
+            return {
+                "ok": False,
+                "error": f"run_dir identity refused: already in use by run {duplicate_run_id}",
+                "error_class": "invalid",
+            }
+        # Refuse any interrupted residue; never overwrite old artifacts.
+        claim_attempted = False
+        run_id = attempt_id
+        identity = None
+
+        def discard_claims():
+            if identity is not None:
+                if claim_attempted:
+                    for claim in (evidenceverify._root_claim_path(cfg, root),
+                                  evidenceverify._identity_claim_path(cfg, identity)):
+                        evidenceverify._rollback_identity_claim(claim, run_id, identity)
+                if not created_root:
+                    creation.note_aborted_attempt()
+
         try:
-            existing = (sorted(p.name for p in root.iterdir())
-                        if root.exists() else [])
-        except OSError as exc:
-            return {"ok": False, "error": f"run_dir refused: {exc}",
+            with fsidentity.retained_identity(
+                    root) as (_handle, probe_identity, revalidate):
+                path_claim = evidenceverify.find_run_by_dir(cfg, root)
+                if path_claim is not None:
+                    raise fsidentity.IdentityError(
+                        f"evidence root identity has an existing path claim for {path_claim.get('run_id', 'another run')}")
+                if (not isinstance(probe_identity, tuple)
+                        or len(probe_identity) != 2
+                        or any(not isinstance(part, str) or not part
+                               for part in probe_identity)):
+                    raise fsidentity.IdentityError(
+                        "filesystem root identity is incomplete")
+                holder = evidenceverify.identity_claim_holder(
+                    cfg, probe_identity)
+                if holder:
+                    raise fsidentity.IdentityError(
+                        f"run root identity is already claimed by {holder}")
+                root_identity = probe_identity
+                if (revalidate() != root_identity
+                        or (creation_identity is not None
+                            and creation_identity != root_identity)):
+                    raise fsidentity.IdentityError(
+                        "filesystem root identity was unstable")
+                existing = sorted(p.name for p in root.iterdir())
+                if existing:
+                    return {"ok": False,
+                            "error": "run_dir refused: already contains run artifacts: "
+                                     + ", ".join(existing),
+                            "error_class": "invalid"}
+                identity = (str(root_identity[0]), str(root_identity[1]))
+                run = _Run(run_id, root, ag, list(resolved_vms),
+                           bool(video), identity)
+                run.state = "initializing"
+                creation.set_run_id(run_id)
+                claim_attempted = True
+                claimed, holder = evidenceverify.claim_root(
+                    cfg, root, run_id, identity)
+                if not claimed:
+                    return {"ok": False,
+                            "error": f"run_dir refused: claimed by {holder} (identity conflict)",
+                            "error_class": "invalid"}
+        except Exception as exc:
+            discard_claims()
+            return {"ok": False, "error": f"run_dir identity refused: {exc}",
                     "error_class": "invalid"}
-        if existing:
-            return {"ok": False,
-                    "error": ("run_dir refused: already contains run "
-                              f"artifacts: {', '.join(existing)}"),
-                    "error_class": "invalid"}
-        run_id = uuid.uuid4().hex
-        run = _Run(run_id, root, ag, list(vms or []), bool(video))
-        # "initializing" while the directories are created: begin() binds
-        # only runs whose state is "open", so a concurrent mutating call in
-        # this window cannot bind a run whose journal path does not exist
-        # yet (review F-003-adjacent round-6: no journal loss on mkdir).
-        run.state = "initializing"
-        _RUNS[run_id] = run
-        # (no closed-run prune needed: stop_run removes the entry when the
-        # run closes, so _RUNS retains only open/closing/initializing runs,
-        # which the per-agent cap above bounds)
-    try:
-        claimed, holder = evidenceverify.claim_root(cfg, root, run_id)
-        if not claimed:
+        with _RUNS_LOCK:
+            _RUNS[run_id] = run
+        frames_created = False
+        frames_identity = None
+        child_cleanup_unproven = False
+        run_record_created = False
+        try:
+            with fsidentity.acquire_identity(cfg, root, identity) as lease:
+                lease.validate()
+                frames = root / "frames"
+                if os.name == "posix":
+                    frames = lease.operation_path(frames)
+                try:
+                    frames.mkdir(exist_ok=False)
+                    frames_created = True
+                    if os.name == "posix":
+                        info = os.stat("frames", dir_fd=lease.handle,
+                                       follow_symlinks=False)
+                        frames_identity = (str(info.st_dev), str(info.st_ino))
+                    else:
+                        frames_identity = fsidentity._child_identity(
+                            lease.handle, root, "frames")
+                    lease.validate()
+                    evidenceverify.create_run(
+                        cfg, run_id=run_id, run_dir=root, owner=ag,
+                        vms=list(resolved_vms), video=bool(video), nonce=run.nonce,
+                        identity=identity)
+                    run_record_created = True
+                    lease.validate()
+                except Exception:
+                    if frames_created and frames_identity is not None:
+                        try:
+                            fsidentity._remove_bound_empty_child(
+                                lease.handle, root, "frames", identity,
+                                frames_identity)
+                        except (OSError, fsidentity.IdentityError):
+                            child_cleanup_unproven = True
+                    raise
+        except Exception as exc:
+            if child_cleanup_unproven:
+                durable_run = (run_record_created
+                               or evidenceverify.find_run(cfg, run_id) is not None)
+                if os.name == "posix" or not created_root or not durable_run:
+                    creation.note_cleanup_barrier()
+                # Record the aborted attempt even when no durable run record
+                # exists, so a pre-durable barrier stays discoverable and can be
+                # resolved by recover_parked_root (review R21).
+                creation.note_aborted_attempt()
+            elif identity is not None:
+                if created_root and creation._transition is not None:
+                    creation._transition.abort()
+                elif not created_root:
+                    creation.note_aborted_attempt()
+            if creation._transition is None:
+                creation.note_aborted_attempt()
+            discard_claims()
             with _RUNS_LOCK:
                 _RUNS.pop(run_id, None)
-            return {"ok": False,
-                    "error": (f"run_dir refused: claimed by interrupted run "
-                              f"{holder}"),
+            return {"ok": False, "error": f"cannot create run dir: {exc}",
                     "error_class": "invalid"}
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "frames").mkdir(parents=True, exist_ok=True)
-        evidenceverify.create_run(
-            cfg, run_id=run_id, run_dir=root, owner=ag,
-            vms=list(vms or []), video=bool(video), nonce=run.nonce)
-    except Exception as exc:  # noqa: BLE001 - every failure rolls back
-        try:
-            evidenceverify.release_root(cfg, root, run_id)
-        except Exception:  # noqa: BLE001 - rollback is best effort
-            pass
         with _RUNS_LOCK:
-            _RUNS.pop(run_id, None)
-        return {"ok": False, "error": f"cannot create run dir: {exc}",
-                "error_class": "invalid"}
-    with _RUNS_LOCK:
-        if _RUNS.get(run_id) is run:
             run.state = "open"
+        creation.commit()
     warning = evidenceverify.store_warning(cfg)
     if warning:
         return {"ok": True, "run_id": run_id, "run_dir": str(root),
@@ -825,10 +1081,18 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
+@_identity_guard
 def _maybe_video(run: _Run) -> dict | None:
     if not run.video:
         return None
-    frames = sorted({p for _s, _r, _t, p in run.frames if p.is_file()})
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if lease is None:
+        raise fsidentity.IdentityError("video creation requires an active root lease")
+    lease.validate()
+    original_frames = sorted({run.run_dir / p for _s, _r, _t, p in run.frames
+                              if lease.operation_path(run.run_dir / p).is_file()})
+    frames = ([lease.operation_path(p) for p in original_frames]
+              if os.name == "posix" else original_frames)
     if not frames:
         return None
     import shutil
@@ -836,7 +1100,7 @@ def _maybe_video(run: _Run) -> dict | None:
 
     if shutil.which("ffmpeg") is None:
         return {"video": None, "note": "ffmpeg not available"}
-    out = run.run_dir / "evidence.mp4"
+    out = lease.operation_path(run.run_dir / "evidence.mp4")
     # Per-step action markers (issue #131): the sidecar is written AND its
     # CONTENT is passed as ffmpeg output metadata BEFORE the output filename,
     # so the assembled video actually carries the markers (review R2-F4).
@@ -844,8 +1108,38 @@ def _maybe_video(run: _Run) -> dict | None:
     markers = [{"seq": s, "role": r, "tool": t, "file": p.name}
                for s, r, t, p in sorted(run.frames)]
     marker_doc = json.dumps({"markers": markers}, ensure_ascii=False)
-    marker_path = run.run_dir / "markers.json"
-    marker_path.write_text(marker_doc, encoding="utf-8")
+    marker_path = lease.operation_path(run.run_dir / "markers.json")
+    lease.validate()
+    # Retryable marker creation: a prior pre-seal attempt may have left our
+    # marker. Reuse it when byte-identical; never clobber a differing artifact
+    # (review R22).
+    marker_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    marker_fd = None
+    try:
+        marker_fd = os.open(marker_path, marker_flags, 0o600)
+    except FileExistsError:
+        try:
+            existing_marker = marker_path.read_text(encoding="utf-8")
+        except OSError:
+            raise
+        if existing_marker != marker_doc:
+            raise OSError("markers.json already exists with different content") from None
+    if marker_fd is not None:
+        try:
+            with os.fdopen(marker_fd, "w", encoding="utf-8", closefd=False) as marker_file:
+                marker_file.write(marker_doc)
+                marker_file.flush()
+                os.fsync(marker_file.fileno())
+        except BaseException:
+            if os.name == "posix":
+                try:
+                    os.unlink(marker_path)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(marker_fd)
+    lease.validate()
     # ffmpeg OPTION ORDER (final-critic C1): -metadata is an OUTPUT option and
     # MUST come AFTER every -i input and the filter, immediately before the
     # output filename. Placing it before the first -i makes real ffmpeg
@@ -865,20 +1159,54 @@ def _maybe_video(run: _Run) -> dict | None:
                  + f"concat=n={n}:v=1:a=0,setpts=N/(2*TB)[outv]")
         argv += ["-r", "2", "-filter_complex", chain, "-map", "[outv]"]
     argv += ["-metadata", f"comment=action-markers:{marker_doc}", str(out)]
+    out_fd = None
+    child_fds: tuple[int, ...] = ()
+    if os.name == "nt":
+        # The retained lease denies root deletion; use relative child paths so
+        # the process resolves them from its root-bound current directory.
+        for frame_path in original_frames:
+            relative = frame_path.relative_to(run.run_dir)
+            argv[argv.index(str(frame_path))] = str(relative)
+        argv[-1] = out.name
+    if os.name == "posix":
+        # The child reads frames and writes output through retained root fds.
+        out_relative = Path("evidence.mp4")
+        out_fd = os.dup(lease.handle)
+        child_out = Path(f"/proc/self/fd/{out_fd}") / out_relative
+        argv[-1] = str(child_out)
+        # POSIX frame paths were already built once from the retained root at
+        # the top of this function; keep those argv inputs unchanged.
+        child_fds = (lease.handle, out_fd)
     # Fixed argv, no shell, sanitized child env (the spawn-site census
     # requires the literal `env=pswindows.child_env()` call at the site —
     # a local Name or an IfExp reads as uncompliant), bounded timeout.
     # Popen + explicit tree kill on timeout (review F-008): subprocess.run's
     # timeout kills only the direct ffmpeg child; filter chains can leave
     # grandchildren writing the output file, so taskkill /T takes the tree.
+    if lease is not None:
+        lease.validate()
     try:
         from . import pswindows
 
-        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                env=pswindows.child_env())
+        popen_options: dict[str, Any] = {"stdout": subprocess.DEVNULL,
+                                         "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            popen_options["cwd"] = lease.operation_path(run.run_dir)
+            popen_options["close_fds"] = False
+        if child_fds:
+            popen_options["pass_fds"] = child_fds
+        # The spawn-site census requires the literal env=pswindows.child_env()
+        # at the call, so env stays out of the options dict.
+        proc = subprocess.Popen(argv, env=pswindows.child_env(),
+                                **popen_options)
     except OSError:
+        if out_fd is not None:
+            os.close(out_fd)
+            out_fd = None
         return {"video": None, "note": "ffmpeg invocation failed"}
+    finally:
+        if out_fd is not None:
+            os.close(out_fd)
     try:
         proc.wait(timeout=120)
     except subprocess.TimeoutExpired:
@@ -917,12 +1245,14 @@ def _maybe_video(run: _Run) -> dict | None:
         # certifies the whole run dir and discloses the untrusted video via
         # this note (review round-10: narrowing the manifest contract to a
         # partial certification is an owner decision, recorded ASK).
-        return {"video": None, "note": note, "out": str(out)}
+        return {"video": None, "note": note, "out": str(run.run_dir / "evidence.mp4")}
+    if lease is not None:
+        lease.validate()
     if proc.returncode != 0:
         return {"video": None, "note": f"ffmpeg exited {proc.returncode}"}
     if not out.is_file():
         return {"video": None, "note": "ffmpeg produced no output file"}
-    return {"video": str(out)}
+    return {"video": str(run.run_dir / "evidence.mp4")}
 
 
 def _drain(run: _Run, deadline_s: float = 5.0) -> int:
@@ -992,37 +1322,55 @@ def _result_from_seal(cfg: Any, run_doc: dict, seal: dict) -> dict:
 
 
 def _attest_sealed(cfg: Any, run_id: str, run_dir: Path, seal: dict) -> dict:
-    """Re-derive an already sealed bundle before attesting it.
+    """Re-derive an already sealed bundle before attesting it under an identity lease.
 
     The seal-exists path used to trust the seal alone, so a post-seal edit
     plus a deleted final result was reported verified (review F-003). Now the
     reader's own derivation decides, and the manifest is republished only when
     the reconstruction provably reproduces the committed digest.
     """
-    run_doc = {"run_id": run_id, "run_dir": str(run_dir)}
-    verdict = evidenceverify.verify_sealed(cfg, run_doc)
-    if not verdict.get("ok"):
-        digest = str(seal.get("manifest_digest") or "")
-        manifest_path = run_dir / "manifest.json"
-        try:
-            current = evidenceverify.read_bytes_bounded(manifest_path)
-        except OSError:
-            current = b""
-        except ValueError:
-            # Oversized: treat as absent and rebuild from the seal below.
-            current = b""
-        if hashlib.sha256(current).hexdigest() != digest:
-            entries = evidenceverify.scan_run_dir(run_dir)
-            candidate = evidenceverify.manifest_bytes(
-                run_id, int(seal.get("seal_generation") or 1),
-                [str(e) for e in seal.get("event_ids") or []], entries)
-            if hashlib.sha256(candidate).hexdigest() == digest:
-                evidenceverify.publish_manifest(manifest_path, candidate)
-                verdict = evidenceverify.verify_sealed(cfg, run_doc)
+    run_doc = evidenceverify.find_run(cfg, run_id) or {
+        "run_id": run_id, "run_dir": str(run_dir)}
+    expected = evidenceverify._recorded_identity(run_doc)
+    if expected is None:
+        raise fsidentity.IdentityError(
+            "legacy path-only evidence root identity record")
+    with fsidentity.acquire_identity(cfg, run_dir, expected) as lease:
+        verdict = evidenceverify.verify_sealed(cfg, run_doc)
+        lease.validate()
+        if not verdict.get("ok"):
+            digest = str(seal.get("manifest_digest") or "")
+            manifest_path = run_dir / "manifest.json"
+            try:
+                current = evidenceverify.read_bytes_bounded(manifest_path)
+            except OSError:
+                current = b""
+            except ValueError:
+                current = b""
+            if hashlib.sha256(current).hexdigest() != digest:
+                entries = evidenceverify.scan_run_dir(run_dir)
+                candidate = evidenceverify.manifest_bytes(
+                    run_id, int(seal.get("seal_generation") or 1),
+                    [str(e) for e in seal.get("event_ids") or []], entries)
+                if hashlib.sha256(candidate).hexdigest() == digest:
+                    lease.validate()
+                    evidenceverify.publish_manifest(manifest_path, candidate)
+                    lease.validate()
+                    verdict = evidenceverify.verify_sealed(cfg, run_doc)
     if not verdict.get("ok"):
         raise evidenceverify.Incomplete(
             verdict.get("reasons") or ["the sealed bundle does not re-derive"])
-    return _result_from_seal(cfg, run_doc, seal)
+    lease.validate()
+    result = _result_from_seal(cfg, run_doc, seal)
+    residue = evidenceverify.ignored_residue(run_dir)
+    if residue["names"]:
+        result["ignored_verifier_residue"] = list(residue["names"])
+    if residue["truncated"]:
+        result["ignored_verifier_residue_truncated"] = True
+    if residue["error"]:
+        result["ignored_verifier_residue_error"] = residue["error"]
+    lease.validate()
+    return result
 
 
 def _seal_and_publish(run_id: str, run_dir: Path, token: str) -> dict:
@@ -1034,35 +1382,52 @@ def _seal_and_publish(run_id: str, run_dir: Path, token: str) -> dict:
     deleted (F-009, Stage-B R4).
     """
     cfg = _get_config()
-    seal = evidenceverify.read_seal(cfg, run_id)
-    if seal is not None:
-        result = _attest_sealed(cfg, run_id, run_dir, seal)
-    else:
-        generation = evidenceverify.next_generation(cfg, run_id)
-        entries = evidenceverify.scan_run_dir(run_dir)
-        lines = evidenceverify.journal_lines(run_dir)
-        # A transient outcome-record failure is repaired against its trusted
-        # digest before the seal decision (review F-002); it is disclosed.
-        repaired = evidenceverify.repair_outcomes(cfg, run_id, lines)
-        event_ids = _check_events(cfg, run_id, lines)
-        candidate = evidenceverify.manifest_bytes(
-            run_id, generation, event_ids, entries)
-        digest = hashlib.sha256(candidate).hexdigest()
-        evidenceverify.stage_candidate(cfg, run_id, generation, candidate)
-        committed = evidenceverify.commit_seal(
-            cfg, run_id, generation=generation, manifest_digest=digest,
-            event_ids=event_ids, finalizer_token=token)
-        if committed is None:
-            raise evidenceverify.Incomplete(
-                ["the seal commit returned no reference"])
-        if str(committed.get("manifest_digest") or "") != digest:
-            raise evidenceverify.Incomplete(
-                ["the committed digest differs from the staged candidate"])
-        evidenceverify.publish_manifest(run_dir / "manifest.json", candidate)
-        result = _result_from_seal(
-            cfg, {"run_id": run_id, "run_dir": str(run_dir)}, committed)
-        if repaired:
-            result["repaired_events"] = len(repaired)
+    document = evidenceverify.find_run(cfg, run_id)
+    expected = evidenceverify._recorded_identity(document or {})
+    if expected is None or os.path.normcase(os.path.realpath(
+            str((document or {}).get("run_dir") or ""))) != os.path.normcase(
+                os.path.realpath(str(run_dir))):
+        raise fsidentity.IdentityError(
+            "legacy or changed evidence root identity record")
+    with fsidentity.acquire_identity(cfg, run_dir, expected) as lease:
+        seal = evidenceverify.read_seal(cfg, run_id)
+        if seal is not None:
+            result = _attest_sealed(cfg, run_id, run_dir, seal)
+        else:
+            result = _seal_unsealed(run_id, run_dir, token, lease)
+        lease.validate()
+        return result
+
+
+def _seal_unsealed(run_id: str, run_dir: Path, token: str,
+                   lease: fsidentity.IdentityLease) -> dict:
+    cfg = lease.cfg
+    lease.validate()
+    generation = evidenceverify.next_generation(cfg, run_id)
+    entries = evidenceverify.scan_run_dir(run_dir)
+    lease.validate()
+    lines = evidenceverify.journal_lines(run_dir)
+    repaired = evidenceverify.repair_outcomes(cfg, run_id, lines)
+    event_ids = _check_events(cfg, run_id, lines)
+    candidate = evidenceverify.manifest_bytes(
+        run_id, generation, event_ids, entries)
+    digest = hashlib.sha256(candidate).hexdigest()
+    evidenceverify.stage_candidate(cfg, run_id, generation, candidate)
+    lease.validate()
+    committed = evidenceverify.commit_seal(
+        cfg, run_id, generation=generation, manifest_digest=digest,
+        event_ids=event_ids, finalizer_token=token)
+    if committed is None:
+        raise evidenceverify.Incomplete(["the seal commit returned no reference"])
+    if str(committed.get("manifest_digest") or "") != digest:
+        raise evidenceverify.Incomplete(
+            ["the committed digest differs from the staged candidate"])
+    lease.validate()
+    evidenceverify.publish_manifest(run_dir / "manifest.json", candidate)
+    result = _result_from_seal(
+        cfg, {"run_id": run_id, "run_dir": str(run_dir)}, committed)
+    if repaired:
+        result["repaired_events"] = len(repaired)
     residue = evidenceverify.ignored_residue(run_dir)
     if residue["names"]:
         result["ignored_verifier_residue"] = list(residue["names"])
@@ -1070,6 +1435,7 @@ def _seal_and_publish(run_id: str, run_dir: Path, token: str) -> dict:
         result["ignored_verifier_residue_truncated"] = True
     if residue["error"]:
         result["ignored_verifier_residue_error"] = residue["error"]
+    lease.validate()
     return result
 
 
@@ -1089,31 +1455,132 @@ def _recover_pending(cfg: Any, doc: dict, agent: str | None) -> dict:
                 "error_class": "invalid"}
     run_dir = Path(str(doc.get("run_dir") or ""))
     token = uuid.uuid4().hex
-    if not evidenceverify.take_close_claim(cfg, run_id, token):
-        final = evidenceverify.wait_for_final(cfg, run_id, timeout=10.0)
+    identity = evidenceverify._recorded_identity(doc)
+    if identity is None:
+        return {"ok": False, "verified": False,
+                "error": "legacy path-only evidence root identity record",
+                "error_class": "invalid"}
+    try:
+        with fsidentity.acquire_identity(cfg, run_dir, identity):
+            claimed = evidenceverify.take_close_claim_leased(cfg, run_id, token)
+    except fsidentity.LockContention:
+        claimed = False
+    if not claimed:
+        try:
+            final = evidenceverify.wait_for_final_leased(cfg, run_id, timeout=10.0)
+        except fsidentity.LockContention:
+            final = None
         if final is not None:
-            verdict = evidenceverify.verify_sealed(
-                cfg, {"run_id": run_id, "run_dir": str(run_dir)})
-            if verdict.get("ok"):
-                return final
-            return _failure_from_verdict(verdict, run_id)
+            try:
+                with fsidentity.acquire_identity(cfg, run_dir, identity):
+                    verdict = evidenceverify.verify_sealed(
+                        cfg, {"run_id": run_id, "run_dir": str(run_dir)},
+                        enforce_containment=False)
+            except fsidentity.LockContention:
+                final = None
+            else:
+                if verdict.get("ok"):
+                    return final
+                return _failure_from_verdict(verdict, run_id)
         return {"ok": False, "error": "another finalizer is active",
                 "error_class": "finalize_in_progress", "retryable": True,
                 "retry_after_ms": 1000}
-    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    return _recover_pending_claimed(cfg, doc, agent, run_id, run_dir, token)
+
+
+def _journal_tool_by_frame(run_dir: Path) -> dict[str, str]:
+    """Map each captured frame filename to the tool that produced it, read from
+    the durable journal. Used only to restore the video marker's tool field on a
+    pre-marker recovery retry (review R23). An unreadable journal leaves the map
+    empty; the tool is metadata, so the frames still recover."""
+    tool_by_name: dict[str, str] = {}
+    try:
+        for line in evidenceverify.journal_lines(run_dir):
+            tool = str(line.get("tool") or "")
+            for key in ("pre_frame_path", "post_frame_path"):
+                frame = line.get(key)
+                if frame:
+                    tool_by_name[Path(str(frame)).name] = tool
+    except evidenceverify.Incomplete:
+        pass
+    return tool_by_name
+
+
+def _reconstruct_video_run(doc: dict, run_dir: Path, agent: str | None,
+                           run_id: str) -> _Run:
+    """Rebuild a video-capable run from durable state for a recovery retry.
+
+    The in-memory registry is gone. When the first pre-seal attempt already
+    wrote markers.json, its frame list is recovered from that sidecar so the
+    retry reproduces the identical marker document and reuses the existing
+    marker instead of clobbering it (review R22). When the failure happened
+    BEFORE the marker was written, the frames directory is the durable source:
+    each frame filename encodes its sequence and role and the journal maps each
+    frame to its tool, so the retry still assembles the requested video instead
+    of sealing without it (review R23).
+    """
+    identity = evidenceverify._recorded_identity(doc) or ("", "")
+    run = _Run(run_id, run_dir, agent, [], bool(doc.get("video")), identity)
+    marker_path = run_dir / "markers.json"
+    if marker_path.is_file():
+        try:
+            markers = json.loads(
+                marker_path.read_text(encoding="utf-8")).get("markers")
+        except (OSError, ValueError, AttributeError):
+            markers = None
+        if isinstance(markers, list):
+            run.frames = [(int(m["seq"]), str(m["role"]), str(m["tool"]),
+                           Path("frames") / str(m["file"]))
+                          for m in markers if isinstance(m, dict)
+                          and {"seq", "role", "tool", "file"} <= m.keys()]
+        if run.frames:
+            return run
+    # markers.json absent or unusable: recover the frame list from the frames
+    # directory, the durable source written at capture time (review R23).
+    tool_by_name = _journal_tool_by_frame(run_dir)
+    frames_dir = run_dir / "frames"
+    if frames_dir.is_dir():
+        for p in sorted(frames_dir.iterdir()):
+            if p.suffix != ".png":
+                continue
+            parts = p.name[:-4].split("-")
+            if len(parts) != 3 or not parts[0].isdigit():
+                continue
+            seq, _call_id, role = parts
+            run.frames.append((int(seq), role, tool_by_name.get(p.name, ""),
+                               Path("frames") / p.name))
+    return run
+
+
+def _recover_pending_claimed(cfg: Any, doc: dict, agent: str | None,
+                             run_id: str, run_dir: Path, token: str) -> dict:
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token, leased=True)
     heartbeat.start()
     try:
-        result = _seal_and_publish(run_id, run_dir, token)
-        if not evidenceverify.claim_is_current(cfg, run_id, token):
-            return {"ok": False, "error": "the finalizer claim was taken over",
-                    "error_class": "finalize_in_progress", "retryable": True}
-        evidenceverify.write_final(cfg, run_id, result)
-        evidenceverify.release_root(cfg, run_dir, run_id)
+        with fsidentity.acquire_identity(cfg, run_dir,
+                                         evidenceverify._recorded_identity(doc)):
+            # A pre-seal failure can leave the video marker and frames on disk
+            # without a seal. Re-assemble the video on retry so the public stop
+            # retry does not silently drop it (review R22).
+            video = None
+            if doc.get("video") and evidenceverify.read_seal(cfg, run_id) is None:
+                video = _maybe_video(
+                    _reconstruct_video_run(doc, run_dir, agent, run_id))
+            result = _seal_and_publish(run_id, run_dir, token)
+            if video:
+                result.update(video)
+            if not evidenceverify.claim_is_current(cfg, run_id, token):
+                return {"ok": False, "error": "the finalizer claim was taken over",
+                        "error_class": "finalize_in_progress", "retryable": True}
+            evidenceverify.release_root(cfg, run_dir, run_id)
+            evidenceverify.write_final(cfg, run_id, result)
         return result
     except evidenceverify.Incomplete as exc:
         return {"ok": False, "verified": False, "run_id": run_id,
                 "error": "; ".join(exc.reasons),
                 "error_class": "evidence_incomplete", "reasons": exc.reasons}
+    except fsidentity.IdentityError:
+        raise
     except Exception as exc:  # noqa: BLE001 - a retry can finish it
         return {"ok": False, "run_id": run_id,
                 "error": f"evidence recovery failed: {exc}",
@@ -1123,6 +1590,25 @@ def _recover_pending(cfg: Any, doc: dict, agent: str | None) -> dict:
         evidenceverify.release_close_claim(cfg, run_id, token)
 
 
+def _stop_refusal_envelope(function):
+    """Keep identity and legacy-record failures inside the stop API contract."""
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        run_id = args[0] if args else kwargs.get("run_id", "")
+        try:
+            return function(*args, **kwargs)
+        except fsidentity.IdentityError as exc:
+            return {"ok": False, "verified": False, "run_id": run_id,
+                    "error": f"run_dir identity refused: {exc}",
+                    "error_class": "invalid"}
+        except ValueError as exc:
+            return {"ok": False, "verified": False, "run_id": run_id,
+                    "error": f"evidence finalization refused: {exc}",
+                    "error_class": "invalid"}
+    return wrapped
+
+
+@_stop_refusal_envelope
 def stop_run(run_id: str, *, agent: str | None = None) -> dict:
     """Close an evidence run through ONE durable finalizer.
 
@@ -1152,12 +1638,32 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
                     "error_class": "invalid"}
         final = evidenceverify.read_final(cfg, run_id)
         if final is not None:
-            # Replay the stored result only while it still re-derives: a
-            # post-seal edit must not be answered with a cached "verified".
-            if evidenceverify.verify_sealed(cfg, doc).get("ok"):
+            # A cached result is success only after claim release also verifies
+            # complete. It is safe to call repeatedly after full release.
+            try:
+                evidenceverify.release_root(
+                    cfg, Path(str(doc.get("run_dir") or "")), run_id)
+            except Exception as exc:  # noqa: BLE001 - recovery remains retryable
+                return {"ok": False, "run_id": run_id,
+                        "error": f"evidence root release failed: {exc}",
+                        "error_class": "evidence_finalize_failed",
+                        "retryable": True}
+            if evidenceverify.verify_sealed(
+                    cfg, doc, enforce_containment=False).get("ok"):
                 return final
         return _recover_pending(cfg, doc, ag)
     if run.agent != ag:
+        if ag is None and run.agent is not None:
+            # Preserve the legacy direct-call behavior without allowing an
+            # explicit foreign agent to close another owner's run.
+            try:
+                with fsidentity.acquire_identity(
+                        _get_config(), run.run_dir, run.root_identity):
+                    pass
+            except fsidentity.IdentityError as exc:
+                return {"ok": False, "verified": False, "run_id": run_id,
+                        "error": f"run_dir identity refused: {exc}",
+                        "error_class": "invalid"}
         return {"ok": False, "error": f"unknown run_id {run_id!r}",
                 "error_class": "invalid"}
     # Close admission permanently: once finalization begins there is no path
@@ -1167,8 +1673,14 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
             run.state = "closing"
     cfg = _get_config()
     token = uuid.uuid4().hex
-    if not evidenceverify.take_close_claim(cfg, run_id, token):
-        final = evidenceverify.wait_for_final(cfg, run_id)
+    try:
+        claimed = evidenceverify.take_close_claim_leased(cfg, run_id, token)
+    except fsidentity.LockContention:
+        # A competing finalizer holds the identity lease; use the existing
+        # wait path rather than writing a close claim without one.
+        claimed = False
+    if not claimed:
+        final = evidenceverify.wait_for_final_leased(cfg, run_id)
         if final is not None:
             with _RUNS_LOCK:
                 _RUNS.pop(run_id, None)
@@ -1176,7 +1688,8 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
             # (Stage-B R6): a tampered bundle gets an explicit failure and a
             # retry enters the repair path.
             verdict = evidenceverify.verify_sealed(
-                cfg, {"run_id": run_id, "run_dir": str(run.run_dir)})
+                cfg, {"run_id": run_id, "run_dir": str(run.run_dir)},
+                enforce_containment=False)
             if verdict.get("ok"):
                 return final
             return _failure_from_verdict(verdict, run_id)
@@ -1186,42 +1699,50 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         return {"ok": False, "error": "another finalizer is active",
                 "error_class": "finalize_in_progress", "retryable": True,
                 "retry_after_ms": 1000}
-    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token)
+    heartbeat = evidenceverify.ClaimHeartbeat(cfg, run_id, token, leased=True)
     heartbeat.start()
     try:
-        outstanding = _drain(run)
-        if outstanding:
-            return {"ok": False,
-                    "error": (f"journal drain timed out with {outstanding} "
-                              "call(s) still open; retry run_stop after they "
-                              "finish"),
-                    "error_class": "journal_drain_timeout",
-                    "retryable": True, "retry_after_ms": 1000,
-                    "outstanding": outstanding}
-        if run.append_failed:
-            raise evidenceverify.Incomplete(
-                ["journal append failed for a bound call; the record is "
-                 "incomplete"])
-        seal_before = evidenceverify.read_seal(cfg, run_id)
-        video = None if seal_before is not None else _maybe_video(run)
-        if not evidenceverify.claim_is_current(cfg, run_id, token):
-            return {"ok": False, "error": "the finalizer claim was taken over",
-                    "error_class": "finalize_in_progress", "retryable": True}
-        result = _seal_and_publish(run_id, run.run_dir, token)
-        if video:
-            result.update(video)
-        # Ownership re-check immediately before the final attestation: only the
-        # lock holder may certify the run (review F-004).
-        if not evidenceverify.claim_is_current(cfg, run_id, token):
-            return {"ok": False, "error": "the finalizer claim was taken over",
-                    "error_class": "finalize_in_progress", "retryable": True}
-        evidenceverify.write_final(cfg, run_id, result)
-        with run.lock:
-            run.state = "closed"
-        with _RUNS_LOCK:
-            _RUNS.pop(run_id, None)
-        evidenceverify.release_root(cfg, run.run_dir, run_id)
-        return result
+        while True:
+            # Bound calls need the exclusive root lease to finish. Drain before
+            # taking it, then re-check while leased before sealing.
+            outstanding = _drain(run)
+            if outstanding:
+                return {"ok": False,
+                        "error": (f"journal drain timed out with {outstanding} "
+                                  "call(s) still open; retry run_stop after they "
+                                  "finish"),
+                        "error_class": "journal_drain_timeout",
+                        "retryable": True, "retry_after_ms": 1000,
+                        "outstanding": outstanding}
+            with fsidentity.acquire_identity(
+                    cfg, run.run_dir, run.root_identity) as lease:
+                with run.lock:
+                    outstanding = run.inflight
+                if outstanding:
+                    continue
+                if run.append_failed:
+                    raise evidenceverify.Incomplete(
+                        ["journal append failed for a bound call; the record is incomplete"])
+                seal_before = evidenceverify.read_seal(cfg, run_id)
+                video = None if seal_before is not None else _maybe_video(run)
+                lease.validate()
+                if not evidenceverify.claim_is_current(cfg, run_id, token):
+                    return {"ok": False, "error": "the finalizer claim was taken over",
+                            "error_class": "finalize_in_progress", "retryable": True}
+                result = _seal_and_publish(run_id, run.run_dir, token)
+                if video:
+                    result.update(video)
+                lease.validate()
+                if not evidenceverify.claim_is_current(cfg, run_id, token):
+                    return {"ok": False, "error": "the finalizer claim was taken over",
+                            "error_class": "finalize_in_progress", "retryable": True}
+                evidenceverify.release_root(cfg, run.run_dir, run_id)
+                evidenceverify.write_final(cfg, run_id, result)
+                with run.lock:
+                    run.state = "closed"
+                with _RUNS_LOCK:
+                    _RUNS.pop(run_id, None)
+                return result
     except evidenceverify.Incomplete as exc:
         # The durable admission records stay for a retry (a later close takes
         # the fresh-process path), but the in-memory entry must not count
@@ -1231,6 +1752,8 @@ def stop_run(run_id: str, *, agent: str | None = None) -> dict:
         return {"ok": False, "verified": False, "run_id": run_id,
                 "error": "; ".join(exc.reasons),
                 "error_class": "evidence_incomplete", "reasons": exc.reasons}
+    except fsidentity.IdentityError:
+        raise
     except Exception as exc:  # noqa: BLE001 - the durable records allow a retry
         with _RUNS_LOCK:
             _RUNS.pop(run_id, None)
@@ -1272,7 +1795,31 @@ def verify_run(run_dir: str, *, admin: bool = False) -> dict:
                 "run_id": str(doc.get("run_id") or ""),
                 "manifest_digest": "",
                 "reasons": ["caller is not the run owner"]}
-    verdict = evidenceverify.verify_sealed(cfg, doc)
+    identity = evidenceverify._recorded_identity(doc)
+    if identity is None:
+        return {"ok": False, "verified": False,
+                "run_id": str(doc.get("run_id") or ""),
+                "manifest_digest": "",
+                "reasons": ["legacy path-only evidence root identity record is not accepted"]}
+    try:
+        enforce_containment = not admin or bool(
+            getattr(cfg, "host_write_roots", None))
+        with fsidentity.acquire_identity(
+                cfg, run_dir, identity,
+                enforce_containment=enforce_containment) as lease:
+            verdict = evidenceverify.verify_sealed(
+                cfg, doc, enforce_containment=enforce_containment,
+                authorize=enforce_containment)
+            if enforce_containment:
+                from . import policy
+
+                policy.check_host_write(cfg, str(run_dir))
+            lease.validate()
+    except Exception as exc:
+        verdict = {"ok": False, "verified": False,
+                   "run_id": str(doc.get("run_id") or ""),
+                   "manifest_digest": "",
+                   "reasons": [f"evidence root identity refusal: {exc}"]}
     warning = evidenceverify.store_warning(cfg)
     if warning:
         verdict["verifier_store_warning"] = warning

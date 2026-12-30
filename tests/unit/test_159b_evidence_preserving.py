@@ -25,6 +25,22 @@ import pytest
 from hyperv_mcp import evidencejournal as ej
 from hyperv_mcp.config import Config
 
+
+@pytest.fixture(autouse=True)
+def _vm_resolve_host_free(monkeypatch):
+    """start_run resolves VM names to GUIDs via vmident.resolve (pswindows
+    leg). Keep host-free: fixed GUID, as test_evidence_run_start_race does."""
+    from types import SimpleNamespace
+
+    from hyperv_mcp import vmident
+
+    monkeypatch.setattr(
+        vmident, "resolve",
+        lambda cfg, vm_name="", vm_id="": SimpleNamespace(
+            id=vm_id or "00000000-0000-0000-0000-000000000001",
+            name=vm_name or "test-vm"))
+
+
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -107,8 +123,9 @@ def test_p1_mutating_call_journaled_with_result_and_frame_hashes(tmp_path):
         f"a pre-frame hash must be recorded: {line.get('pre_frame_hash')!r}")
     assert HEX64.fullmatch(str(line.get("post_frame_hash") or "")), (
         f"a post-frame hash must be recorded: {line.get('post_frame_hash')!r}")
-    assert Path(str(line.get("pre_frame_path"))).is_file(), line
-    assert Path(str(line.get("post_frame_path"))).is_file(), line
+    # The journal stores frame paths run-relative; resolve against run_dir.
+    assert (run_dir / str(line.get("pre_frame_path"))).is_file(), line
+    assert (run_dir / str(line.get("post_frame_path"))).is_file(), line
 
     # Sanitized: the never-serialized credential appears nowhere, only its
     # length survives in the arguments.

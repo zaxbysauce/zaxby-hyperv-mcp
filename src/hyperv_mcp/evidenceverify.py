@@ -35,6 +35,7 @@ cannot prove it owns.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -164,7 +165,20 @@ def _temp_path(path: Path) -> Path:
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
+    from . import fsidentity
+
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if lease is not None:
+        lease.validate()
+        try:
+            path.relative_to(lease.root)
+        except ValueError:
+            pass
+        else:
+            path = lease.operation_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if lease is not None:
+        lease.validate()
     tmp = _temp_path(path)
     fd = os.open(
         tmp,
@@ -177,7 +191,11 @@ def _atomic_write(path: Path, payload: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if lease is not None:
+            lease.validate()
         os.replace(tmp, path)
+        if lease is not None:
+            lease.validate()
     except BaseException:
         try:
             os.unlink(tmp)
@@ -193,29 +211,65 @@ def _exclusive_write(path: Path, payload: bytes) -> bool:
     writer already did. ``os.link`` is the conditional commit: the content is
     durable before the name exists, and the name can be created only once.
     """
+    from . import fsidentity
+
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if lease is not None:
+        lease.validate()
+        try:
+            path.relative_to(lease.root)
+        except ValueError:
+            pass
+        else:
+            path = lease.operation_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if lease is not None:
+        lease.validate()
     tmp = _temp_path(path)
     fd = os.open(
         tmp,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
         0o600,
     )
+    linked = False
     try:
         try:
             os.write(fd, payload)
             os.fsync(fd)
         finally:
             os.close(fd)
+        if lease is not None:
+            lease.validate()
         try:
             os.link(tmp, path)
+            linked = True
         except FileExistsError:
             return False
+        if lease is not None:
+            lease.validate()
         return True
+    except BaseException:
+        if linked:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
     finally:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        if lease is not None:
+            try:
+                lease.validate()
+            except BaseException:
+                if linked:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                raise
 
 
 def _read_bytes_bounded(path: Path, limit: int) -> bytes:
@@ -303,12 +357,44 @@ def _run_dir(cfg: Any, run_id: str) -> Path:
     return child
 
 
+def root_identity(path: str | Path) -> tuple[str, str]:
+    """Return volume and directory file identity for an opened root."""
+    from . import fsidentity
+
+    return fsidentity.root_identity(path)
+
+
+# Keep the production provider identifiable when tests replace this seam.
+_DEFAULT_ROOT_IDENTITY = root_identity
+
+
+def _recorded_identity(document: dict[str, Any]) -> tuple[str, str] | None:
+    volume = document.get("volume_serial_number")
+    file_id = document.get("directory_file_id")
+    if (not isinstance(volume, str) or not isinstance(file_id, str)
+            or not volume or not file_id):
+        return None
+    return volume, file_id
+
+
 def create_run(cfg: Any, *, run_id: str, run_dir: str | Path, owner: str | None,
-               vms: list[str], video: bool, nonce: str) -> dict[str, Any]:
+               vms: list[str], video: bool, nonce: str,
+               identity: tuple[str, str] | None = None) -> dict[str, Any]:
+    if identity is None:
+        identity = root_identity(run_dir)
+    if (not isinstance(identity, tuple) or len(identity) != 2
+            or any(not isinstance(part, str) or not part for part in identity)):
+        raise ValueError("filesystem root identity is incomplete")
+    from . import fsidentity
+    active_lease = fsidentity._ACTIVE_LEASE.get()
+    if active_lease is not None:
+        active_lease.validate()
     doc = {
         "run_id": run_id,
         "run_dir": str(run_dir),
         "run_dir_key": _canonical(run_dir),
+        "volume_serial_number": str(identity[0]),
+        "directory_file_id": str(identity[1]),
         "owner": owner,
         "vms": list(vms or []),
         "video": bool(video),
@@ -317,6 +403,8 @@ def create_run(cfg: Any, *, run_id: str, run_dir: str | Path, owner: str | None,
         "created_at": _now(),
     }
     _atomic_write(_run_dir(cfg, run_id) / "run.json", _json_bytes(doc))
+    if active_lease is not None:
+        active_lease.validate()
     return doc
 
 
@@ -339,14 +427,29 @@ def find_run(cfg: Any, run_id: str) -> dict[str, Any] | None:
 
 def find_run_by_dir(cfg: Any, run_dir: str | Path) -> dict[str, Any] | None:
     want = _canonical(run_dir)
+    from . import fsidentity
+
+    aborted = fsidentity.find_aborted_run_dirs(cfg)
     best: dict[str, Any] | None = None
     for doc in _run_docs(cfg):
-        if doc.get("run_dir_key") == want:
-            if best is None or str(doc.get("created_at", "")) >= str(
-                best.get("created_at", "")
-            ):
-                best = doc
+        if doc.get("run_dir_key") != want:
+            continue
+        if doc.get("run_id") in aborted:
+            continue
+        if best is None or str(doc.get("created_at", "")) >= str(
+            best.get("created_at", "")
+        ):
+            best = doc
     return best
+
+
+def _run_with_identity(cfg: Any, run_id: str) -> dict[str, Any] | None:
+    """Read the run admission record even after a successful claim release."""
+    try:
+        document = find_run(cfg, run_id)
+    except ValueError:
+        return None
+    return document if isinstance(document, dict) else None
 
 
 # ---- root claim -----------------------------------------------------------
@@ -356,25 +459,167 @@ def _root_claim_path(cfg: Any, run_dir: str | Path) -> Path:
     return verifier_root(cfg) / "roots" / f"{key}.claim"
 
 
-def claim_root(cfg: Any, run_dir: str | Path, run_id: str) -> tuple[bool, str]:
+def _identity_claim_path(cfg: Any, identity: tuple[str, str]) -> Path:
+    key = hashlib.sha256(
+        (str(identity[0]) + "\0" + str(identity[1])).encode("utf-8")
+    ).hexdigest()
+    return verifier_root(cfg) / "roots" / f"identity-{key}.claim"
+
+
+def identity_claim_holder(cfg: Any, identity: tuple[str, str]) -> str:
+    """Return the owner of an existing claim for this filesystem object."""
+    claim = _read_json(_identity_claim_path(cfg, identity)) or {}
+    return str(claim.get("run_id") or "")
+
+
+def _claim_belongs(document: dict[str, Any] | None, run_id: str,
+                   identity: tuple[str, str]) -> bool:
+    return (document is not None and document.get("run_id") == run_id
+            and _recorded_identity(document) == identity)
+
+
+def _quarantine_claim(path: Path) -> None:
+    """Move a claim to a unique quarantine without overwriting."""
+    from . import fsidentity
+
+    quarantine = path.parent / fsidentity._quarantine_name("claim")
+    fsidentity._no_replace_move(path, quarantine)
+    fsidentity._fsync_dir(path.parent)
+
+
+def _rollback_identity_claim(path: Path, run_id: str,
+                             identity: tuple[str, str]) -> None:
+    """Quarantine only after the owned claim is revalidated as the same file."""
+    try:
+        if not _claim_belongs(_read_json(path), run_id, identity):
+            return
+        before = os.stat(path, follow_symlinks=False)
+        if not _claim_belongs(_read_json(path), run_id, identity):
+            return
+        after = os.stat(path, follow_symlinks=False)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            return
+        # Re-prove the pathname immediately before the move. If the object
+        # changed or cannot be proved, leave the claim in place.
+        final = os.stat(path, follow_symlinks=False)
+        if (after.st_dev, after.st_ino) != (final.st_dev, final.st_ino):
+            return
+        _quarantine_claim(path)
+    except OSError:
+        pass
+
+
+def claim_root(cfg: Any, run_dir: str | Path, run_id: str,
+               identity: tuple[str, str] | None = None) -> tuple[bool, str]:
+    if identity is None:
+        identity = root_identity(run_dir)
+    if (not isinstance(identity, tuple) or len(identity) != 2
+            or any(not isinstance(part, str) or not part for part in identity)):
+        raise ValueError("filesystem root identity is incomplete")
+    from . import fsidentity
+
     path = _root_claim_path(cfg, run_dir)
-    payload = _json_bytes(
-        {"run_id": run_id, "run_dir": str(run_dir), "claimed_at": _now()}
-    )
-    if _exclusive_write(path, payload):
-        return True, ""
-    previous = _read_json(path) or {}
-    return False, str(previous.get("run_id") or "another run")
+    identity_path = _identity_claim_path(cfg, identity)
+    existing = _read_json(path)
+    if existing is not None and _recorded_identity(existing) is None:
+        return False, str(existing.get("run_id") or "legacy path-only claim")
+    aborted = fsidentity.find_aborted_run_dirs(cfg)
+    if existing is not None and existing.get("run_id") != run_id:
+        if existing.get("run_id") not in aborted:
+            return False, str(existing.get("run_id") or "another run")
+        _quarantine_claim(path)
+    identity_existing = _read_json(identity_path)
+    if (identity_existing is not None
+            and identity_existing.get("run_id") != run_id
+            and identity_existing.get("run_id") in
+            fsidentity.find_aborted_run_dirs(cfg)):
+        _quarantine_claim(identity_path)
+    payload = _json_bytes({
+        "run_id": run_id, "run_dir": str(run_dir),
+        "volume_serial_number": str(identity[0]),
+        "directory_file_id": str(identity[1]), "claimed_at": _now(),
+    })
+    transition = fsidentity.active_transition()
+    # The identity claim is the atomic commit record. A crash after this write
+    # leaves a fail-closed claim; the path claim is only a lookup aid.
+    if not _exclusive_write(identity_path, payload):
+        previous = _read_json(identity_path) or {}
+        return False, str(previous.get("run_id") or "another run")
+    if transition is not None:
+        transition.add_claim(identity_path, fsidentity._quarantine_name("identity-claim"))
+    try:
+        if not _exclusive_write(path, payload):
+            previous = _read_json(path) or {}
+            _rollback_identity_claim(identity_path, run_id, identity)
+            return False, str(previous.get("run_id") or "another run")
+    except Exception:
+        try:
+            _rollback_identity_claim(identity_path, run_id, identity)
+        finally:
+            if _claim_belongs(_read_json(path), run_id, identity):
+                _quarantine_claim(path)
+        raise
+    if transition is not None:
+        transition.add_claim(path, fsidentity._quarantine_name("path-claim"))
+    return True, ""
+
+
+def _claim_entry_present(path: Path) -> bool:
+    """Check directory entry presence without following symlinks."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValueError(f"evidence root claim entry is unreadable: {exc}") from exc
+    return True
 
 
 def release_root(cfg: Any, run_dir: str | Path, run_id: str) -> None:
-    path = _root_claim_path(cfg, run_dir)
-    doc = _read_json(path)
-    if doc is not None and doc.get("run_id") == run_id:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    run = _run_with_identity(cfg, run_id)
+    if run is None or run.get("run_id") != run_id:
+        raise ValueError("legacy or missing evidence root identity record")
+    if _canonical(str(run.get("run_dir") or "")) != _canonical(run_dir):
+        raise ValueError("evidence root identity record does not match the run directory")
+    identity = _recorded_identity(run)
+    if identity is None:
+        raise ValueError("legacy path-only evidence root identity record")
+    from . import fsidentity
+
+    with fsidentity.acquire_identity(
+            cfg, run_dir, identity, enforce_containment=False) as lease:
+        path = _root_claim_path(cfg, run_dir)
+        identity_path = _identity_claim_path(cfg, identity)
+        path_doc = _read_json(path)
+        identity_doc = _read_json(identity_path)
+        if _claim_entry_present(path) and path_doc is None:
+            raise ValueError("evidence root path claim is unreadable or malformed")
+        if _claim_entry_present(identity_path) and identity_doc is None:
+            raise ValueError("evidence root identity claim is unreadable or malformed")
+        if path_doc is None and identity_doc is None:
+            # A prior successful close already released both claims. Recovery
+            # may need to restore a missing final.json after that point.
+            return
+        if path_doc is not None and not _claim_belongs(
+                path_doc, run_id, identity):
+            raise ValueError("evidence root path claim does not match")
+        if identity_doc is None or not _claim_belongs(
+                identity_doc, run_id, identity):
+            raise ValueError("evidence root identity claim does not match")
+        lease.validate()
+        transition = fsidentity.active_transition()
+        if transition is not None:
+            transition.add_claim(path, fsidentity._quarantine_name("path-claim"))
+            transition.add_claim(identity_path,
+                                 fsidentity._quarantine_name("identity-claim"))
+        # The identity claim remains the fail-closed lock until last. If a
+        # prior attempt moved the path claim, finish that partial release.
+        if path_doc is not None:
+            _quarantine_claim(path)
+        _quarantine_claim(identity_path)
+        lease.validate()
+        if transition is not None:
+            transition.commit()
 
 
 # ---- per-attempt admission ------------------------------------------------
@@ -383,6 +628,17 @@ def reserve_event(cfg: Any, run_id: str, *, tool: str,
                   vm_ids: Iterable[str]) -> dict[str, Any]:
     """Reserve one stable event id for a bound call, before dispatch."""
     rdir = _run_dir(cfg, run_id)
+    run = find_run(cfg, run_id)
+    expected = _recorded_identity(run or {})
+    if expected is None or run is None:
+        raise ValueError("legacy path-only evidence root identity record")
+    from . import fsidentity
+
+    active_lease = fsidentity._ACTIVE_LEASE.get()
+    if active_lease is None:
+        with fsidentity.acquire_identity(cfg, run["run_dir"], expected):
+            return reserve_event(cfg, run_id, tool=tool, vm_ids=vm_ids)
+    active_lease.validate()
     admission = rdir / "admission"
     seq = len(list(admission.glob("*.json"))) if admission.is_dir() else 0
     for _ in range(8):
@@ -397,23 +653,32 @@ def reserve_event(cfg: Any, run_id: str, *, tool: str,
             "created_at": _now(),
         }
         if _exclusive_write(admission / f"{event_id}.json", _json_bytes(doc)):
+            if active_lease is not None:
+                active_lease.validate()
+            else:
+                _check_stable_identity(run, expected)
             return doc
     raise EvidenceVerifierError("could not reserve a unique evidence event id")
 
 
 def mark_dispatch(cfg: Any, run_id: str, event_id: str) -> None:
+    active = _check_active_identity(cfg, run_id)
     path = _run_dir(cfg, run_id) / "dispatch" / f"{event_id}.json"
     if path.exists():
+        active.validate()
         return
     _exclusive_write(
         path, _json_bytes({"event_id": event_id, "dispatched": True, "at": _now()})
     )
+    active.validate()
 
 
 def mark_outcome(cfg: Any, run_id: str, event_id: str, *, outcome: str,
                  appended: bool, line: dict[str, Any] | None = None) -> None:
+    active = _check_active_identity(cfg, run_id)
     path = _run_dir(cfg, run_id) / "outcome" / f"{event_id}.json"
     if path.exists():
+        active.validate()
         return
     doc: dict[str, Any] = {
         "event_id": event_id,
@@ -426,6 +691,29 @@ def mark_outcome(cfg: Any, run_id: str, event_id: str, *, outcome: str,
         # F-005): arguments, result and frame hashes are covered by this digest.
         doc["line_digest"] = line_digest(line)
     _exclusive_write(path, _json_bytes(doc))
+    active.validate()
+
+
+def _check_stable_identity(run: dict[str, Any], expected: tuple[str, str]) -> None:
+    if root_identity(str(run.get("run_dir") or "")) != expected:
+        raise ValueError("evidence root identity changed")
+
+
+def _check_active_identity(cfg: Any, run_id: str) -> Any:
+    from . import fsidentity
+
+    document = find_run(cfg, run_id)
+    identity = _recorded_identity(document or {})
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if identity is None:
+        raise ValueError("legacy path-only evidence root identity record")
+    if lease is None:
+        raise ValueError("evidence root identity lease is required")
+    lease.validate()
+    lease_identity = lease.identity
+    if lease_identity != identity:
+        raise ValueError("evidence root identity lease does not match the run")
+    return lease
 
 
 def line_digest(line: dict[str, Any]) -> str:
@@ -443,6 +731,7 @@ def repair_outcomes(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[
     from the untrusted content alone (Stage-B review R1). Each repaired record
     is marked ``repaired`` so the seal discloses the recovery.
     """
+    _check_active_identity(cfg, run_id)
     trusted: dict[str, set[str]] = {}
     for record in failures(cfg, run_id):
         digest = str(record.get("line_digest") or "")
@@ -474,6 +763,7 @@ def repair_outcomes(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[
         ):
             resolved[eid] = doc
             repaired.append(eid)
+            _check_active_identity(cfg, run_id)
     return repaired
 
 
@@ -598,6 +888,7 @@ def read_seal(cfg: Any, run_id: str) -> dict[str, Any] | None:
 def commit_seal(cfg: Any, run_id: str, *, generation: int, manifest_digest: str,
                 event_ids: Iterable[str], finalizer_token: str) -> dict[str, Any] | None:
     """Conditionally commit the accepted reference. The single commit point."""
+    _check_active_identity(cfg, run_id)
     path = _run_dir(cfg, run_id) / f"seal-{generation}.json"
     doc = {
         "run_id": run_id,
@@ -609,24 +900,37 @@ def commit_seal(cfg: Any, run_id: str, *, generation: int, manifest_digest: str,
         "sealed_at": _now(),
     }
     if _exclusive_write(path, _json_bytes(doc)):
+        _check_active_identity(cfg, run_id)
         return doc
     return _read_json(path)
 
 
 def stage_candidate(cfg: Any, run_id: str, generation: int,
                     payload: bytes) -> Path:
+    _check_active_identity(cfg, run_id)
     path = _run_dir(cfg, run_id) / f"candidate-{generation}.json"
+    _check_active_identity(cfg, run_id)
     _atomic_write(path, payload)
+    _check_active_identity(cfg, run_id)
     return path
 
 
 def publish_manifest(path: Path, payload: bytes) -> None:
     """Publish the sealed manifest atomically (temp + replace)."""
+    from . import fsidentity
+
+    lease = fsidentity._ACTIVE_LEASE.get()
+    if lease is None:
+        raise ValueError("evidence root identity lease is required for publication")
+    lease.validate()
     _atomic_write(path, payload)
+    lease.validate()
 
 
 def write_final(cfg: Any, run_id: str, result: dict[str, Any]) -> None:
+    _check_active_identity(cfg, run_id)
     _atomic_write(_run_dir(cfg, run_id) / "final.json", _json_bytes(result))
+    _check_active_identity(cfg, run_id)
 
 
 def read_final(cfg: Any, run_id: str) -> dict[str, Any] | None:
@@ -670,49 +974,115 @@ def _claim_path(cfg: Any, run_id: str) -> Path:
     return _run_dir(cfg, run_id) / "close.claim"
 
 
-def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
-    """Become the one finalizer, or report that a live one already owns it.
+def _with_run_identity_lease(function):
+    """Require a durable identity and matching lease for every mutation."""
+    @functools.wraps(function)
+    def wrapped(cfg: Any, run_id: str, *args, **kwargs):
+        from . import fsidentity
 
-    Authority is the OS lock on ``close.claim.lock``: it is exclusive across
-    processes and threads and is released by the operating system when the
-    holding process exits, so a crashed finalizer never blocks the next one
-    and two finalizers can never both believe they own the run. The
-    ``close.claim`` JSON stays as observability only.
-    """
+        document = find_run(cfg, run_id)
+        identity = _recorded_identity(document or {})
+        run_dir = document.get("run_dir") if isinstance(document, dict) else None
+        if (identity is None or not isinstance(run_dir, str) or not run_dir):
+            raise ValueError("legacy or missing evidence root identity record")
+        active = fsidentity._ACTIVE_LEASE.get()
+        if active is not None:
+            active.validate()
+            if active.identity != identity:
+                raise ValueError("evidence root identity lease does not match the run")
+            token = fsidentity._ACTIVE_LEASE.set(active)
+            try:
+                return function(cfg, run_id, *args, **kwargs)
+            finally:
+                fsidentity._ACTIVE_LEASE.reset(token)
+        with fsidentity.acquire_identity(
+                cfg, run_dir, identity) as lease:
+            token = fsidentity._ACTIVE_LEASE.set(lease)
+            try:
+                return function(cfg, run_id, *args, **kwargs)
+            finally:
+                fsidentity._ACTIVE_LEASE.reset(token)
+    return wrapped
+
+
+def _take_close_claim_lock(cfg: Any, run_id: str, token: str, *,
+                           write_observability: bool) -> bool:
+    """Take the independent close lock, optionally recording observability."""
+    from . import fsidentity
+
     rdir = _run_dir(cfg, run_id)
-    rdir.mkdir(parents=True, exist_ok=True)
-    lock_path = rdir / "close.claim.lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        rdir.mkdir(parents=True, exist_ok=True)
+        lock_path = rdir / "close.claim.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise fsidentity.IdentityError(f"close claim store unavailable: {exc}") from exc
     try:
         _lock_claim_fd(fd)
-    except OSError:
-        os.close(fd)
-        return False
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if fsidentity._is_lock_busy(exc):
+            return False
+        raise fsidentity.IdentityError(f"close claim lock failed: {exc}") from exc
     with _CLAIM_LOCK:
         _CLAIM_FDS[(str(rdir), token)] = fd
-    try:
-        _atomic_write(
-            _claim_path(cfg, run_id),
-            _json_bytes({"token": token, "pid": os.getpid(),
-                         "heartbeat_at": time.time()}),
-        )
-    except OSError:
-        pass
+    if write_observability:
+        try:
+            _atomic_write(
+                _claim_path(cfg, run_id),
+                _json_bytes({"token": token, "pid": os.getpid(),
+                             "heartbeat_at": time.time()}),
+            )
+        except OSError:
+            pass
     return True
 
 
-def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
-    """Rewrite the observability claim record.
+@_with_run_identity_lease
+def take_close_claim(cfg: Any, run_id: str, token: str) -> bool:
+    """Become the one finalizer under a short evidence-root identity lease."""
+    return _take_close_claim_lock(
+        cfg, run_id, token, write_observability=True)
 
-    The caller must hold the OS lock for ``token`` (ClaimHeartbeat does), so
-    this also restores the record after a failed initial write instead of
-    refusing to refresh a token the file does not carry yet (Stage-B R2).
-    """
+
+def probe_close_claim(cfg: Any, run_id: str, token: str) -> bool:
+    """Check finalizer ownership without competing for a writer's root lease."""
+    document = find_run(cfg, run_id)
+    if _recorded_identity(document or {}) is None:
+        raise ValueError("legacy or missing evidence root identity record")
+    return _take_close_claim_lock(
+        cfg, run_id, token, write_observability=False)
+
+
+def take_close_claim_leased(cfg: Any, run_id: str, token: str) -> bool:
+    """Production close-claim entry point; missing identity is a refusal."""
+    return take_close_claim(cfg, run_id, token)
+
+
+def _write_close_claim(cfg: Any, run_id: str, token: str) -> None:
+    """Refresh observability without taking the evidence-root lease."""
     _atomic_write(
         _claim_path(cfg, run_id),
         _json_bytes({"token": token, "pid": os.getpid(),
                      "heartbeat_at": time.time()}),
     )
+
+
+@_with_run_identity_lease
+def refresh_close_claim(cfg: Any, run_id: str, token: str) -> None:
+    """Rewrite the observability claim record for direct callers."""
+    _write_close_claim(cfg, run_id, token)
+
+
+def refresh_close_claim_leased(cfg: Any, run_id: str, token: str) -> None:
+    """Heartbeat entry point; the close OS lock is its mutation authority."""
+    document = find_run(cfg, run_id)
+    if _recorded_identity(document or {}) is None:
+        raise ValueError("legacy or missing evidence root identity record")
+    _write_close_claim(cfg, run_id, token)
 
 
 def claim_is_current(cfg: Any, run_id: str, token: str) -> bool:
@@ -743,10 +1113,12 @@ class ClaimHeartbeat:
     the beats (review F-004); the next tick retries.
     """
 
-    def __init__(self, cfg: Any, run_id: str, token: str) -> None:
+    def __init__(self, cfg: Any, run_id: str, token: str,
+                 leased: bool = False) -> None:
         self._cfg = cfg
         self._run_id = run_id
         self._token = token
+        self._leased = leased
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._beat, name="evidence-close-claim", daemon=True
@@ -755,7 +1127,9 @@ class ClaimHeartbeat:
     def _beat(self) -> None:
         while not self._stop.wait(CLAIM_HEARTBEAT_S):
             try:
-                refresh_close_claim(self._cfg, self._run_id, self._token)
+                refresh = (refresh_close_claim_leased if self._leased
+                           else refresh_close_claim)
+                refresh(self._cfg, self._run_id, self._token)
             except Exception:  # noqa: BLE001 - retried on the next tick
                 continue
 
@@ -767,16 +1141,16 @@ class ClaimHeartbeat:
         self._thread.join(timeout=2.0)
 
 
-def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
-    """Wait for the owning finalizer's result.
+def _wait_for_final_impl(cfg: Any, run_id: str, timeout: float,
+                         claim) -> dict[str, Any] | None:
+    """Poll durable results without holding the root lease between probes."""
+    from . import fsidentity
 
-    Returns None on timeout, or as soon as the close lock is free again: a
-    committed seal without a final result is not an answer, but a free lock
-    means the owner is gone and the caller may take over.
-    """
     deadline = time.monotonic() + timeout
     next_probe = time.monotonic() + 0.5
     while True:
+        # final.json is in the independent verifier store. Its read needs no
+        # root lease; the claim probe acquires a short lease inside claim().
         final = read_final(cfg, run_id)
         if final is not None:
             return final
@@ -786,10 +1160,29 @@ def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[
         if now >= next_probe:
             next_probe = now + 0.5
             probe = uuid.uuid4().hex
-            if take_close_claim(cfg, run_id, probe):
+            try:
+                claimed = claim(cfg, run_id, probe)
+            except fsidentity.LockContention:
+                claimed = False
+            if claimed:
                 release_close_claim(cfg, run_id, probe)
                 return read_final(cfg, run_id)
         time.sleep(0.05)
+
+
+def wait_for_final(cfg: Any, run_id: str, timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
+    """Wait for a finalizer without monopolizing its root identity lease."""
+    document = find_run(cfg, run_id)
+    identity = _recorded_identity(document or {})
+    if identity is None or not isinstance(document, dict):
+        raise ValueError("legacy or missing evidence root identity record")
+    return _wait_for_final_impl(cfg, run_id, timeout, probe_close_claim)
+
+
+def wait_for_final_leased(cfg: Any, run_id: str,
+                          timeout: float = SEAL_WAIT_S) -> dict[str, Any] | None:
+    """Wait for a finalizer only with a durable identity-bearing run record."""
+    return wait_for_final(cfg, run_id, timeout)
 
 
 # ---- reading and verifying the bundle -------------------------------------
@@ -968,7 +1361,7 @@ def manifest_bytes(run_id: str, generation: int, event_ids: Iterable[str],
     })
 
 
-def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
+def _verify_sealed_unleased(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
     """Re-derive a sealed bundle and return the reader's public verdict."""
     run_id = str(run.get("run_id") or "")
     try:
@@ -977,6 +1370,10 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
         return _verdict(False, run_id, "",
                         ["the durable run record carries an invalid run id"])
     run_dir = Path(str(run.get("run_dir") or ""))
+    recorded = _recorded_identity(run)
+    if recorded is None:
+        return _verdict(False, run_id, "", [
+            "legacy path-only evidence root identity record is not accepted"])
     seal = read_seal(cfg, run_id)
     if seal is None:
         return _verdict(False, run_id, "", ["no committed verifier reference"])
@@ -1042,6 +1439,47 @@ def verify_sealed(cfg: Any, run: dict[str, Any]) -> dict[str, Any]:
     verdict["seal_generation"] = int(seal.get("seal_generation") or 0)
     verdict["policy_version"] = str(seal.get("policy_version") or POLICY_VERSION)
     return verdict
+
+
+def verify_sealed(cfg: Any, run: dict[str, Any], *,
+                  enforce_containment: bool = True,
+                  authorize: bool = True) -> dict[str, Any]:
+    """Re-derive a sealed bundle while its claimed root identity is leased."""
+    run_id = str(run.get("run_id") or "")
+    identity = _recorded_identity(run)
+    if identity is None:
+        durable = find_run(cfg, run_id)
+        durable_identity = _recorded_identity(durable or {})
+        requested_dir = run.get("run_dir")
+        durable_dir = durable.get("run_dir") if isinstance(durable, dict) else None
+        if durable_identity is None:
+            return _verdict(False, run_id, "", [
+                "legacy path-only evidence root identity record is not accepted"])
+        if (not isinstance(requested_dir, str) or not requested_dir
+                or not isinstance(durable_dir, str) or not durable_dir
+                or _canonical(requested_dir) != _canonical(durable_dir)):
+            return _verdict(False, run_id, "", [
+                "evidence root identity record does not match the durable run directory"])
+        assert isinstance(durable, dict)
+        run = durable
+        identity = durable_identity
+    run_dir = Path(str(run.get("run_dir") or ""))
+    try:
+        from . import fsidentity
+
+        with fsidentity.acquire_identity(
+                cfg, run_dir, identity,
+                enforce_containment=enforce_containment) as lease:
+            verdict = _verify_sealed_unleased(cfg, run)
+            if enforce_containment:
+                from . import policy
+
+                policy.check_host_write(cfg, str(run_dir))
+            lease.validate()
+            return verdict
+    except Exception as exc:
+        return _verdict(False, run_id, "", [
+            f"evidence root identity or containment refusal: {exc}"])
 
 
 def event_reasons(cfg: Any, run_id: str, lines: list[dict[str, Any]]) -> list[str]:
