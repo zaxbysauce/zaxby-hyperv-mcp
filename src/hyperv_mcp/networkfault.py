@@ -1445,7 +1445,7 @@ class _GuestTransport:
         if method not in {"attestation", "apply_filter", "read_filter", "clear_filter", "pass_through", "watchdog"}:
             raise NetworkFaultInvalid("unknown managed guest method", reason="not_allowlisted")
         args = json.dumps(values, separators=(",", ":"))
-        script = f"$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; if (-not (Test-Path -LiteralPath $agent)) {{ throw 'managed network-fault agent is not installed' }}; & $agent -Method {pswindows.ps_quote(method)} -Payload {pswindows.ps_quote(args)}; if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ throw 'managed network-fault agent failed' }}; $LASTEXITCODE = 0"
+        script = f"$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; if (-not (Test-Path -LiteralPath $agent)) {{ throw 'managed network-fault agent is not installed' }}; & $agent -Method {pswindows.ps_quote(method)} -Payload {pswindows.ps_quote(args)}; if (-not $? -or ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0)) {{ throw 'managed network-fault agent failed' }}; $LASTEXITCODE = 0"
         vm_key = guest_id
         credential = credentials.resolve_guest(vm_name=vm_key, environ=self.environ)
         result = guest_run_ps(

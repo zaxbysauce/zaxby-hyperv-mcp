@@ -35,11 +35,11 @@
       "observed": "apply state=unknown, path=windivert:guest:913a4227-2c9f-4913-993d-eec8ad7beadd, generation=1, pass_through=None"
     },
     {
-      "fact": "The in-guest agent readback confirms the filter is installed and the path is degraded, not passed through.",
-      "observed": "baseline mean 11.47 ms -> degraded mean 1512.25 ms (delta 1500.78 ms)"
+      "fact": "The applied filter degraded the guest-internal path and the drop filter stayed live after apply, so the path was not passed through while the fault was applied.",
+      "observed": "baseline mean 11.47 ms -> degraded mean 1512.25 ms (delta 1500.78 ms); droploop alive after apply (pid 4392)"
     },
     {
-      "fact": "Clear removed the filter and the path recovered toward baseline (pass-through restored).",
+      "fact": "Clear released the path and the guest-internal latency recovered toward baseline; the service state readback returned unknown, so recovery is grounded in the latency legs and drop-filter teardown rather than the state field.",
       "observed": "clear state=unknown, pass_through=None; recovery mean 13.10 ms"
     },
     {

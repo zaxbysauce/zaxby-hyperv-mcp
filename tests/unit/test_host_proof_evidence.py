@@ -272,6 +272,12 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         assert "blocked" not in leg.lower() and "not_attempted" not in leg.lower(), (
             f"#{issue}: {ev_stem}.json physical_guest_leg is not a real "
             f"attestation: {leg!r}")
+        # A real physical-leg attestation must assert a successful in-guest apply,
+        # not merely the absence of a blocked marker, so a placeholder or a
+        # stand-in record cannot close the criterion.
+        assert any(k in leg.lower() for k in ("ok", "applied", "success")), (
+            f"#{issue}: {ev_stem}.json physical_guest_leg does not assert a "
+            f"successful guest apply: {leg!r}")
         for field in phys["fields"]:
             assert field in ev and ev[field] not in (None, "", False), (
                 f"#{issue}: {ev_stem}.json is missing physical-leg field {field!r}")
