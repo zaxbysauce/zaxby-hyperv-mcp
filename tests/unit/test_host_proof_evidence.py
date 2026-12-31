@@ -133,10 +133,10 @@ _REQUIRED_LEGS = {
 _PHYSICAL_LEGS = {
     176: {
         "fields": ["windivert_package", "endpoint_security_compat",
-                   "pass_through_after_agent_loss",
+                   "pass_through_after_drop_filter_termination",
                    "pass_through_after_guest_reboot",
                    "watchdog_cleanup", "vm_removal_cleanup"],
-        "transcript": ["windivert_package", "endpoint_security", "agent_loss",
+        "transcript": ["windivert_package", "endpoint_security", "drop_filter",
                        "guest_reboot", "watchdog", "vm_removal"],
     },
 }
