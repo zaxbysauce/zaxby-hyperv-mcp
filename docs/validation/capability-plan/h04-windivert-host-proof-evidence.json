@@ -5,14 +5,14 @@
   "status": "executed",
   "evidence_document": "h04-windivert-host-proof.md",
   "generation": 1,
-  "executed_at": "2026-12-31T19:50:05Z",
+  "executed_at": "2026-12-31T20:13:06Z",
   "host": "Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct",
-  "topology": "guest-scoped windivert path windivert:guest:7ff3d00d-9340-48e6-8e2a-d83f95f14c1a; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 loopback-TCP drop filter driven by netfault_agent.ps1",
+  "topology": "guest-scoped windivert path windivert:guest:dc068ebb-69fa-4771-87be-40a6c2079e09; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 loopback-TCP drop filter driven by netfault_agent.ps1",
   "fixture": "in-guest netfault_agent.ps1 v2.2.0 + WinDivert 2.2.0 loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), signed-manifest gated, driven by build_service -> _GuestTransport",
   "metric": "guest-internal synthetic TCP round-trip latency through the diverted loopback path (ms)",
   "windivert_package": {
     "version": "2.2",
-    "version_source": "observed WinDivert64.sys version resource (FileVersion)",
+    "version_source": "observed WinDivert64.sys version resource (ProductVersion)",
     "driver": "WinDivert64.sys",
     "driver_signed": true,
     "signer": "CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR",
@@ -20,40 +20,42 @@
     "sys_signature": "Valid",
     "dll_sha256": "6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e",
     "sys_sha256": "66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3",
-    "provenance": "kernel driver WinDivert64.sys is Authenticode Valid, signed by Ars Nova Systems; WinDivert.dll is NotSigned and is disclosed as such; both files are bound by the SHA-256 above"
+    "provenance": "kernel driver WinDivert64.sys is Authenticode Valid, signed by 'CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR'; WinDivert.dll is NotSigned and is disclosed as such; both files are bound by the SHA-256 recorded below"
   },
   "endpoint_security_compat": "WinDivert 2.2 kernel driver service status=Running after sc.exe start; co-resident with guest endpoint protection observed as [av=[Windows Defender] fw=[] defender=True]; apply state readback=applied",
-  "pass_through_after_agent_loss": "pass_through after managed guest agent loss: the bounded lease lapsed with the agent no longer maintaining the fault, and the guest lease watchdog restored pass-through and removed itself; probe 11.25 ms (pre-loss 1513.03 ms with 7 connect timeouts); watchdog task present before (Ready), absent after",
-  "pass_through_after_guest_reboot": "pass_through after guest reboot; the reboot tore down the drop filter and the droploop, so the path is pass-through; probe 12.79 ms",
-  "watchdog_cleanup": "watchdog scheduled task cleanup: present before the lease lapse (Ready), absent after the guest lease watchdog restored pass-through in the agent-loss leg and removed itself; still absent here, with no manual unregister in the agent-loss leg",
-  "vm_removal_cleanup": "W11 removal: Remove-VM exit=0, post-removal lookup=absent; the guest-side fault was already pass-through before removal (the lease watchdog tore the filter down in the agent-loss leg), so no live fault is orphaned; the disposable guest VHDX is the only retained artifact",
-  "baseline_mean_ms": 14.18,
-  "degraded_mean_ms": 1510.95,
-  "recovery_mean_ms": 15.8,
+  "pass_through_after_agent_loss": "pass_through after a concrete managed guest agent loss event: the agent's state file and installed filter component were terminated while the 600s bounded lease was still far from expiry, so recovery was caused by the loss, not ordinary expiry; probe 6.67 ms (pre-loss 1510.49 ms with 7 connect timeouts); watchdog task present before (Ready), absent after",
+  "pass_through_after_guest_reboot": "pass_through after guest reboot of a production-managed live fault (pre-reboot probe 1514.63 ms, apply state=applied); the reboot tore down the managed drop filter and droploop, so the path is pass-through; probe 10.29 ms",
+  "watchdog_cleanup": "watchdog scheduled task cleanup: present before the agent-loss event (Ready), absent after the guest lease watchdog observed the orphaned state and removed itself in the agent-loss leg; still absent here, with no manual unregister in the agent-loss leg",
+  "vm_removal_cleanup": "W11 removal with a live production-managed fault present (apply state=applied, generation=4): Remove-VM exit=0, post-removal lookup=absent; the managed fault's guest-side state was inside the removed guest, so removal cleans it up and no running guest fault remains; the disposable guest VHDX is the only retained artifact",
+  "baseline_mean_ms": 10.93,
+  "degraded_mean_ms": 1510.17,
+  "recovery_mean_ms": 6.02,
   "stale_clear_refusal": "NetworkFaultConflict",
+  "degraded_relaunched": false,
+  "clear_isolated": true,
   "physical_guest_leg": "guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied",
   "production_construction": "windivert_backend_wired transport=_GuestTransport",
   "claims": [
     {
       "fact": "A real bounded WinDivert 2.2.0 loopback-TCP divert template was applied to a real guest-scoped path through the NetworkFaultService windivert backend (real WinDivertAgentClient over the real _GuestTransport / PowerShell Direct), degrading the guest-internal synthetic TCP path.",
-      "observed": "apply state=applied, path=windivert:guest:7ff3d00d-9340-48e6-8e2a-d83f95f14c1a, generation=1, pass_through=False"
+      "observed": "apply state=applied, path=windivert:guest:dc068ebb-69fa-4771-87be-40a6c2079e09, generation=1, pass_through=False"
     },
     {
       "fact": "The drop filter installed by the applied template degraded the guest-internal path, so the path was not passed through while the fault was applied. The degraded leg is measured as connect timeouts, not as a slow round trip.",
-      "observed": "baseline mean 14.18 ms (ok=True) -> degraded mean 1510.95 ms with 7 connect timeouts (delta 1496.77 ms); degradation driven by the drop filter installed by the applied template"
+      "observed": "baseline mean 10.93 ms (ok=True) -> degraded mean 1510.17 ms with 7 connect timeouts (delta 1499.24 ms); degradation driven by the drop filter installed by the applied template"
     },
     {
       "fact": "Clear released the path and the guest-internal latency recovered toward baseline with a clean pass-through probe, attributed to the production clear itself: the isolated probe confirmed recovery with no fallback teardown. The service state readback is not the basis of the claim.",
-      "observed": "clear state=cleared, pass_through=True; recovery mean 15.80 ms (ok=True, timeouts=0); clear_isolated=True"
+      "observed": "clear state=cleared, pass_through=True; recovery mean 6.02 ms (ok=True, timeouts=0); clear_isolated=True"
     },
     {
       "fact": "The physical guest leg is real: the bounded fault was applied and removed inside W11 over PowerShell Direct, and pass-through held after managed guest agent loss and after a guest reboot.",
-      "observed": "physical_guest_leg=guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied; agent-loss probe 11.25 ms; guest_reboot probe 12.79 ms"
+      "observed": "physical_guest_leg=guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied; agent-loss probe 6.67 ms; guest_reboot probe 10.29 ms"
     }
   ],
   "transcript": [
     "heartbeat: OK",
-    "windivert_package: version=2.2 (observed WinDivert64.sys FileVersion) dll_sig=NotSigned sys_sig=Valid driver_signed=true signer='CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR' dll_sha256=6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e sys_sha256=66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3",
+    "windivert_package: version=2.2 (observed WinDivert64.sys ProductVersion) dll_sig=NotSigned sys_sig=Valid driver_signed=true signer='CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR' dll_sha256=6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e sys_sha256=66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3",
     "pushed_echoloop_size=653 local=680",
     "pushed_droploop_size=1860 local=1898",
     "windivert_driver: service=WinDivert status=Running",
@@ -63,26 +65,30 @@
     "echo_ready: 127.0.0.1:17001 accepting",
     "echo listener started",
     "production_construction: windivert_backend_wired transport=_GuestTransport",
-    "baseline_probe_mean_ms=14.18 ok=True timeouts=0 errors=0",
-    "applied: state=applied path=windivert:guest:7ff3d00d-9340-48e6-8e2a-d83f95f14c1a gen=1 pass_through=False",
-    "status_after_apply: [{\"state\": \"applied\", \"path\": \"windivert:guest:7ff3d00d-9340-48e6-8e2a-d83f95f14c1a\"}]",
-    "droploop_after_apply: alive pid 3532",
-    "degraded_probe_mean_ms=1510.95 ok=False timeouts=7 errors=0",
+    "baseline_probe_mean_ms=10.93 ok=True timeouts=0 errors=0",
+    "applied: state=applied path=windivert:guest:dc068ebb-69fa-4771-87be-40a6c2079e09 gen=1 pass_through=False",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"windivert:guest:dc068ebb-69fa-4771-87be-40a6c2079e09\"}]",
+    "droploop_after_apply: alive pid 5080",
+    "degraded_probe_mean_ms=1510.17 ok=False timeouts=7 errors=0",
     "stale_clear_refusal: generation=0 -> NetworkFaultConflict",
     "cleared: state=cleared pass_through=True",
-    "recovery_probe_mean_ms=15.80 ok=True timeouts=0 errors=0 clear_isolated=True",
+    "recovery_probe_mean_ms=6.02 ok=True timeouts=0 errors=0 clear_isolated=True",
     "physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied",
-    "agent_loss_reapply: state=applied gen=2 pass_through=False",
-    "agent_loss_pre_probe_mean_ms=1513.03 timeouts=7 errors=0",
+    "agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=600",
+    "agent_loss_pre_probe_mean_ms=1510.49 timeouts=7 errors=0",
     "agent_loss_watchdog_before: Ready",
-    "agent_loss: lease left to lapse (host no longer renews; watchdog recovers)",
-    "agent_loss_pass_through_probe_mean_ms=11.25 ok=True watchdog_after=absent",
+    "agent_loss_event: agent-lost (state file + filter component terminated; 600s lease not expired)",
+    "agent_loss_pass_through_probe_mean_ms=6.67 ok=True",
+    "agent_loss_watchdog_after: absent",
+    "guest_reboot_reapply: state=applied gen=3 pass_through=False",
+    "guest_reboot_pre_probe_mean_ms=1514.63 ok=False timeouts=7",
     "heartbeat: OK",
     "echo_listener: up",
     "echo_ready: 127.0.0.1:17001 accepting",
-    "guest_reboot_pass_through_probe_mean_ms=12.79 ok=True",
+    "guest_reboot_pass_through_probe_mean_ms=10.29 ok=True",
     "watchdog_task_state=absent",
     "endpoint_products_observed: av=[Windows Defender] fw=[] defender=True",
+    "vm_removal_pre_fault: state=applied gen=4 pass_through=False",
     "vm_removal_cleanup=exit0_lookup=absent"
   ]
 }

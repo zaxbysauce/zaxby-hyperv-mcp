@@ -309,13 +309,28 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             assert not any(bad in val for bad in ("unknown", "failed", "not observed",
                                                   "could not", "did not recover")), (
                 f"#{issue}: {field} reports a failed/unobserved leg: {ev.get(field)!r}")
+        # Watchdog cleanup must be a real before/after: a present-before state and
+        # an absent-after outcome. A bare "absent" that describes a failed or never
+        # present before-state must not pass (review R10).
         wd = str(ev.get("watchdog_cleanup", "")).lower()
-        assert "absent" in wd or "removed" in wd, (
-            f"#{issue}: watchdog_cleanup does not observe cleanup: {ev.get('watchdog_cleanup')!r}")
+        assert "present before" in wd and "absent after" in wd, (
+            f"#{issue}: watchdog_cleanup is not a present-before/absent-after cleanup "
+            f"observation: {ev.get('watchdog_cleanup')!r}")
         vm = str(ev.get("vm_removal_cleanup", ""))
         assert "Remove-VM exit=0" in vm and "absent" in vm.lower(), (
             f"#{issue}: vm_removal_cleanup is not a real removal (retained or failed): "
             f"{ev.get('vm_removal_cleanup')!r}")
+        # R11: the emitted claims must be consistent with the observed fallback
+        # flags. A fallback that ran must be disclosed in the matching claim, so an
+        # executed record cannot assert production attribution while a fallback ran.
+        claim_blob = " ".join(
+            f"{c.get('fact', '')} {c.get('observed', '')}" for c in ev.get("claims", [])).lower()
+        if ev.get("clear_isolated") is False:
+            assert "did not confirm" in claim_blob, (
+                f"#{issue}: clear_isolated=False but no claim discloses the clear fallback")
+        if ev.get("degraded_relaunched") is True:
+            assert "relaunched" in claim_blob, (
+                f"#{issue}: degraded_relaunched=True but no claim discloses the relaunch")
 
 
 @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
@@ -426,21 +441,41 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     stem = "h04-windivert-host-proof-evidence"
     ev = _evidence(176, stem)
     _validate_ev(176, stem, ev, "issue #105 AC6")  # baseline passes
-    # All-NotSigned package with no observed version fails the provenance guard.
-    bad_pkg = dict(ev, windivert_package={
-        **ev["windivert_package"], "driver_signed": False,
-        "sys_signature": "NotSigned", "dll_signature": "NotSigned",
-        "version": "", "version_source": ""})
+    pkg = ev["windivert_package"]
+    # Signature guard: no valid signature on any component fails on its own.
     with pytest.raises(AssertionError):
-        _validate_ev(176, stem, bad_pkg, "issue #105 AC6")
-    # A failed agent-loss leg fails the lifecycle guard.
-    bad_loss = dict(ev, pass_through_after_agent_loss="agent-loss leg did not recover; unknown")
+        _validate_ev(176, stem, dict(ev, windivert_package={
+            **pkg, "driver_signed": False, "sys_signature": "NotSigned"}), "issue #105 AC6")
+    # Version guard: an empty version fails on its own.
     with pytest.raises(AssertionError):
-        _validate_ev(176, stem, bad_loss, "issue #105 AC6")
-    # A retained guest (no VM removal) fails the VM-removal guard.
-    bad_vm = dict(ev, vm_removal_cleanup="W11 retained (--keep-vm); no removal claimed")
+        _validate_ev(176, stem, dict(ev, windivert_package={**pkg, "version": ""}),
+                     "issue #105 AC6")
+    # Version-source guard: an unlabelled/unobserved version source fails on its own.
     with pytest.raises(AssertionError):
-        _validate_ev(176, stem, bad_vm, "issue #105 AC6")
+        _validate_ev(176, stem, dict(ev, windivert_package={**pkg, "version_source": ""}),
+                     "issue #105 AC6")
+    # Lifecycle guards: a failed agent-loss leg and a failed reboot leg each fail.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, pass_through_after_agent_loss="agent-loss leg did not recover; unknown"),
+            "issue #105 AC6")
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, pass_through_after_guest_reboot="guest reboot failed; not observed"),
+            "issue #105 AC6")
+    # Watchdog guard: a before-state that was never present fails the before/after.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, watchdog_cleanup="watchdog task was absent before the test; cleanup failed"),
+            "issue #105 AC6")
+    # VM-removal guard: a retained guest (no removal) fails.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, vm_removal_cleanup="W11 retained (--keep-vm); no removal claimed"),
+            "issue #105 AC6")
+    # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
 
 
 def test_capability_plan_census_executed_and_sufficient():
