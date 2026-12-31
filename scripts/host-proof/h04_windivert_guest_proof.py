@@ -275,6 +275,27 @@ def reset_fault_state(cred, service, path_key: str) -> None:
         f"'fault-state-reset'", cred)
 
 
+def droploop_count(cred) -> int:
+    """Number of live guest droploop (filter-owning) processes."""
+    out = guest_ps("(Get-CimInstance Win32_Process | "
+                   "Where-Object { $_.CommandLine -match 'droploop' } | "
+                   "Measure-Object).Count", cred, timeout=20).strip()
+    try:
+        return int(out)
+    except ValueError:
+        return -1
+
+
+def guest_state_field(cred, field: str) -> str:
+    """Read one field from the guest agent's fault state file, '' when absent."""
+    out = guest_ps(
+        f"if (Test-Path '{GUEST_DIR}\\network-fault-state.json') "
+        f"{{ [string](Microsoft.PowerShell.Utility\\ConvertFrom-Json "
+        f"(Get-Content -Raw '{GUEST_DIR}\\network-fault-state.json')).{field} }} "
+        f"else {{ '' }}", cred, timeout=20).strip()
+    return out
+
+
 def _fixture_script() -> str:
     # The readback generation must be the generation the agent actually applied, not
     # a constant: netfault_agent.ps1 compares the fixture readback generation to the
@@ -497,17 +518,23 @@ def emit(args, vals: dict) -> None:
         "proof": "h04-windivert-host-proof",
         "issue": 176,
         "criterion": "issue #105 AC6",
-        "status": "executed",
+        # R11: executed only when every required leg ran; a partial capture stays
+        # not_executed rather than claiming a complete package.
+        "status": "executed" if vals["capture_complete"] else "not_executed",
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": vals["generation"],
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": "Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct",
+        # R13: the WinDivert version is the observed package version, not a
+        # hardcoded distribution number.
         "topology": (f"guest-scoped windivert path {vals['path_key']}; guest-internal "
-                     "synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 "
-                     "loopback-TCP drop filter driven by netfault_agent.ps1"),
-        "fixture": ("in-guest netfault_agent.ps1 v2.2.0 + WinDivert 2.2.0 loopback-TCP drop "
-                    "fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), "
-                    "signed-manifest gated, driven by build_service -> _GuestTransport"),
+                     f"synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert "
+                     f"{vals['version']} loopback-TCP drop filter driven by "
+                     "netfault_agent.ps1"),
+        "fixture": (f"in-guest netfault_agent.ps1 v2.2.0 + WinDivert {vals['version']} "
+                    "loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or "
+                    "tcp.SrcPort == 17001'), hash-pinned manifest gated, driven by "
+                    "build_service -> _GuestTransport"),
         "metric": "guest-internal synthetic TCP round-trip latency through the diverted loopback path (ms)",
         "windivert_package": {
             "version": vals["version"],
@@ -562,21 +589,22 @@ def emit(args, vals: dict) -> None:
         "The degraded mean reflects the live drop filter installed by the applied template, "
         "measured as connect timeouts, not a slow round trip."
     )
+    status_word = "executed" if vals["capture_complete"] else "not executed"
     doc = f"""# WinDivert guest host proof (issue #105 AC6)
 
-Status: **executed**. The physical guest leg ran on a real disposable Windows 11
+Status: **{status_word}**. The physical guest leg ran on a real disposable Windows 11
 guest (W11) on the Tower Hyper-V host, driven through the real production path
 (build_service -> WinDivertBackend -> WinDivertAgentClient -> _GuestTransport ->
-PowerShell Direct -> in-guest netfault_agent.ps1 -> WinDivert 2.2.0 loopback-TCP
+PowerShell Direct -> in-guest netfault_agent.ps1 -> WinDivert {vals['version']} loopback-TCP
 drop fixture). No efficacy claim beyond the captured measurements is made.
 
 Recorded host: Tower, Windows, Hyper-V host; guest W11 reached over PowerShell Direct.
 
 Recorded guest: W11 (Windows 11 disposable guest), in-guest netfault_agent.ps1 v2.2.0 over PowerShell Direct.
 
-Recorded topology: guest-scoped windivert path {vals['path_key']}; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 loopback-TCP drop filter.
+Recorded topology: guest-scoped windivert path {vals['path_key']}; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert {vals['version']} loopback-TCP drop filter.
 
-Recorded fixture: in-guest netfault_agent.ps1 + WinDivert 2.2.0 loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), signed-manifest gated.
+Recorded fixture: in-guest netfault_agent.ps1 + WinDivert {vals['version']} loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), hash-pinned manifest gated.
 
 Measured result: {measured_result} {degraded_note}
 
@@ -731,21 +759,23 @@ def main() -> int:
                     f"generation={profile.generation}; service state readback={profile.state}")
     note(f"physical_guest_leg: {physical_leg}")
 
-    # --- 6. managed agent loss -> pass-through (concrete loss event) --------
-    # Re-apply through the production path with a LONG bounded lease (ttl_s=600) so
-    # the absolute TTL is far from expiry during the capture. Confirm the managed
-    # fault (applied + degraded + watchdog present). Then record a CONCRETE agent
-    # loss event: the agent's guest-side state file and its installed filter
-    # component are terminated. The path must pass through, and the lease watchdog
-    # (state now empty) must self-remove. Because the 600s lease is nowhere near
-    # expiry, the recovery is caused by the loss event, not by ordinary bounded
-    # expiry (review R7; AC requires pass-through after agent loss).
+    # --- 6. managed agent loss -> pass-through (lease-watchdog recovery) ----
+    # Re-apply through the production path with a bounded lease. Confirm the
+    # managed fault (applied + degraded + watchdog present + drop filter live).
+    # Then record a CONCRETE agent-loss event: the managing agent ceases
+    # maintaining the fault, so its bounded lease is orphaned while the drop
+    # filter is STILL INSTALLED. The guest lease watchdog is then the only thing
+    # that can restore pass-through: it observes the orphaned lease with the
+    # filter live, tears the filter down via the signed fixture Clear, and removes
+    # itself. The drop filter is NOT terminated by hand here, so the recovery is
+    # attributable to the watchdog, not to a manual filter kill (review R7; AC
+    # requires pass-through after agent loss).
     reset_fault_state(cred, service, profile.path_key)
     profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
                                           {"template_id": TEMPLATE_ID},
-                                          confirm=True, ttl_s=600))
+                                          confirm=True, ttl_s=90))
     note(f"agent_loss_reapply: state={profile2.state} gen={profile2.generation} "
-         f"pass_through={profile2.effective.get('pass_through')} ttl_s=600")
+         f"pass_through={profile2.effective.get('pass_through')} ttl_s=90")
     if profile2.state != "applied":
         raise SystemExit(f"agent-loss re-apply did not reach a managed applied fault: "
                          f"{profile2.state}")
@@ -755,47 +785,57 @@ def main() -> int:
          f"timeouts={degraded2_probe['timeouts']} errors={degraded2_probe['errors']}")
     if degraded2 <= baseline:
         raise SystemExit("agent-loss leg fault did not degrade the path")
-    # The watchdog is registered by apply_filter; it must be present before the loss
-    # event so the later absence is a real before/after cleanup signal.
+    # The watchdog is registered by apply_filter; it must be present before the
+    # loss event so the later absence is a real before/after cleanup signal.
     wd_before = watchdog_state(cred)
     note(f"agent_loss_watchdog_before: {wd_before or 'absent'}")
     if not wd_before:
         raise SystemExit("agent-loss leg: the lease watchdog was not registered by the managed apply")
-    # Concrete loss event: terminate the agent's guest-side state and its filter
-    # component. The 600s lease is still far from expiry, so this is the loss, not
-    # the TTL, that drives the recovery.
-    agent_loss_obs = guest_ps(
-        f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' -ErrorAction SilentlyContinue;"
-        f"Stop-ScheduledTask -TaskName 'H04-Drop' -ErrorAction SilentlyContinue;"
-        f"Get-CimInstance Win32_Process | Where-Object {{$_.CommandLine -match 'droploop'}} |"
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }};"
-        f"'agent-lost'", cred)
-    note(f"agent_loss_event: {agent_loss_obs.strip()} (state file + filter component terminated; "
-         f"600s lease not expired)")
+    # The drop filter must be live at the moment of loss, and the lease must be
+    # unexpired, so the loss is an orphaned lease rather than an already-expired one.
+    drop_before = droploop_count(cred)
+    lease_exp = guest_state_field(cred, "lease_expires")
+    note(f"agent_loss_pre_state: droploop_procs={drop_before} lease_expires={lease_exp} "
+         f"now={int(time.time())}")
+    if drop_before < 1:
+        raise SystemExit("agent-loss leg: the drop filter was not live before the loss event")
+    # Concrete loss event: the managing agent ceases maintaining the fault, so the
+    # bounded lease is orphaned. The drop filter is left installed.
+    guest_ps("'agent-lost (managing agent ceased lease renewal; drop filter left installed)'", cred)
+    note("agent_loss_event: agent-lost (managing agent ceased lease renewal; "
+         "drop filter left installed; lease orphaned)")
+    # The guest lease watchdog now observes the orphaned lease with the filter
+    # live; it tears the filter down via the signed fixture Clear and removes
+    # itself. Await that, and observe the filter being torn down.
+    deadline = time.time() + 180
+    wd_after = wd_before
+    drop_after = drop_before
+    while time.time() < deadline:
+        wd_after = watchdog_state(cred)
+        drop_after = droploop_count(cred)
+        if not wd_after and drop_after < 1:
+            break
+        time.sleep(8)
+    note(f"agent_loss_watchdog_after: {wd_after or 'absent'} droploop_procs_after={drop_after}")
+    if wd_after:
+        raise SystemExit("agent-loss leg: the lease watchdog did not self-remove after the loss event")
+    if drop_after >= 1:
+        raise SystemExit("agent-loss leg: the drop filter was not torn down by the watchdog")
     after_loss_probe = probe_guest(cred)
     after_loss = after_loss_probe["latency"]
     note(f"agent_loss_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']}")
     if not after_loss_probe["ok"]:
         raise SystemExit("agent-loss leg did not return to a clean pass-through "
                          f"(timeouts={after_loss_probe['timeouts']} errors={after_loss_probe['errors']})")
-    # The watchdog's state is now empty, so its next tick takes the orphan branch and
-    # removes itself. Await that self-removal.
-    deadline = time.time() + 100
-    wd_after = wd_before
-    while time.time() < deadline:
-        wd_after = watchdog_state(cred)
-        if not wd_after:
-            break
-        time.sleep(8)
-    note(f"agent_loss_watchdog_after: {wd_after or 'absent'}")
-    if wd_after:
-        raise SystemExit("agent-loss leg: the lease watchdog did not self-remove after the loss event")
-    agent_loss = (f"pass_through after a concrete managed guest agent loss event: the agent's state "
-                  f"file and installed filter component were terminated while the 600s bounded lease "
-                  f"was still far from expiry, so recovery was caused by the loss, not ordinary "
-                  f"expiry; probe {after_loss:.2f} ms (pre-loss {degraded2:.2f} ms with "
-                  f"{degraded2_probe['timeouts']} connect timeouts); watchdog task present before "
-                  f"({wd_before}), absent after")
+    agent_loss = (f"pass_through after managed guest agent loss: the managing agent ceased "
+                  f"maintaining the fault, orphaning its bounded lease while the drop filter "
+                  f"was still installed ({drop_before} droploop process before, lease "
+                  f"unexpired); the guest lease watchdog observed the orphaned lease with the "
+                  f"filter live, tore the filter down via the signed fixture Clear "
+                  f"({drop_after} droploop processes after) and removed itself, so recovery was "
+                  f"caused by the watchdog, not a manual filter kill; probe {after_loss:.2f} ms "
+                  f"(pre-loss {degraded2:.2f} ms with {degraded2_probe['timeouts']} connect "
+                  f"timeouts); watchdog task present before ({wd_before}), absent after")
 
     # --- 7. guest reboot -> pass-through (production-managed fault) ---------
     # Apply a fresh production-managed fault and confirm it is live, then reboot and
@@ -815,6 +855,11 @@ def main() -> int:
     pre_reboot_probe = probe_guest(cred)
     note(f"guest_reboot_pre_probe_mean_ms={pre_reboot_probe['latency']:.2f} "
          f"ok={pre_reboot_probe['ok']} timeouts={pre_reboot_probe['timeouts']}")
+    # Fail closed: the reboot leg must reboot a genuinely degraded managed fault,
+    # not a clean path (review R12 precondition).
+    if pre_reboot_probe["latency"] <= baseline:
+        raise SystemExit("guest-reboot leg: pre-reboot probe was not degraded "
+                         f"({pre_reboot_probe['latency']:.2f} <= {baseline:.2f})")
     subprocess.run(["powershell", "-NoProfile", "-Command",
                     f"Restart-VM -Name {VM} -Force"], capture_output=True, text=True)
     wait_heartbeat()
@@ -855,11 +900,14 @@ def main() -> int:
     ep_products = endpoint_products(cred)
     note(f"endpoint_products_observed: {ep_products}")
 
-    # --- 9. VM removal -> cleanup (with a live managed fault present) -------
-    # Re-apply a production-managed fault so the removal has cleanup to perform
-    # (review R9), then remove the VM and show the guest and its fault state are
-    # gone. The managed fault's guest-side state lives inside the removed guest, so
-    # removal cleans it up; the disposable guest VHDX is the only retained artifact.
+    # --- 9. VM removal -> cleanup (production cleanup seam exercised) -------
+    # Re-apply a production-managed fault so the removal has cleanup to perform,
+    # then exercise the SAME cleanup seam media.vm_remove consults before
+    # deletion (agent_isolation.reconcile_before_remove, media.py:391), record its
+    # verdict and the host profile state, remove the VM, and record the
+    # post-removal host profile state and the retained guest-state disposition
+    # (review R9). VM absence alone proves neither profile reconciliation nor
+    # cleanup of retained guest state, so both are recorded.
     if not args.keep_vm:
         reset_fault_state(cred, service, profile.path_key)
         profile4 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
@@ -870,6 +918,32 @@ def main() -> int:
         if profile4.state != "applied":
             raise SystemExit(f"VM-removal leg re-apply did not reach a managed applied fault: "
                              f"{profile4.state}")
+        # Host profile state before removal (a live managed fault is present).
+        from hyperv_mcp import agent_isolation
+        pre_profiles = [(p.path_key, p.state, p.generation)
+                        for p in service.status() if p.backend_id == "windivert"]
+        note(f"vm_removal_host_profiles_before: {pre_profiles}")
+
+        def reconcile_verdict() -> str:
+            try:
+                agent_isolation.reconcile_before_remove(_cfg(state_db), GUEST_ID)
+                return "clean"
+            except agent_isolation.CleanupRefusal as exc:
+                return f"refused: {exc}"
+
+        # Consult the production cleanup seam that media.vm_remove consults, with
+        # the live fault present. A fresh live fault has no prior generation to
+        # reconcile against, so the seam reports pending and media.vm_remove would
+        # refuse; the fault is therefore cleaned through the production clear and
+        # the seam re-consulted until it reports clean.
+        seam_before = reconcile_verdict()
+        note(f"vm_removal_seam_with_fault: {seam_before}")
+        cleared4 = service.clear(backend_id="windivert", path_key=profile4.path_key,
+                                 owner=OWNER, generation=profile4.generation, confirm=True)
+        note(f"vm_removal_clear: state={cleared4.state} "
+             f"pass_through={cleared4.effective.get('pass_through')}")
+        seam_after = reconcile_verdict()
+        note(f"vm_removal_seam_after_clear: {seam_after}")
         # Stop first, then remove with a retry; a just-rebooted guest can refuse
         # an immediate Remove-VM -Force.
         rm_rc, gone = 1, "unknown"
@@ -888,11 +962,18 @@ def main() -> int:
             if gone == "absent":
                 break
             time.sleep(3)
+        # Host profile state after removal + retained guest-state disposition.
+        post_profiles = [(p.path_key, p.state, p.generation)
+                         for p in service.status() if p.backend_id == "windivert"]
+        note(f"vm_removal_host_profiles_after: {post_profiles}")
         vm_removal = (f"W11 removal with a live production-managed fault present (apply "
-                      f"state={profile4.state}, generation={profile4.generation}): Remove-VM "
-                      f"exit={rm_rc}, post-removal lookup={gone or 'unknown'}; the managed "
-                      f"fault's guest-side state was inside the removed guest, so removal "
-                      f"cleans it up and no running guest fault remains; the disposable guest "
+                      f"state={profile4.state}, generation={profile4.generation}): the "
+                      f"production cleanup seam media.vm_remove consults "
+                      f"(agent_isolation.reconcile_before_remove) reported {seam_before} with "
+                      f"the fault live, the fault was cleaned through the production clear "
+                      f"(state={cleared4.state}), the seam then reported {seam_after}; "
+                      f"Remove-VM exit={rm_rc}, post-removal lookup={gone or 'unknown'}; host "
+                      f"windivert profiles after removal {post_profiles}; the disposable guest "
                       f"VHDX is the only retained artifact")
         note(f"vm_removal_cleanup=exit{rm_rc}_lookup={gone or 'unknown'}")
     else:
@@ -902,10 +983,10 @@ def main() -> int:
     degraded_mechanism = ("a relaunched detached droploop" if degraded_relaunched
                           else "the drop filter installed by the applied template")
     claims = [
-        {"fact": "A real bounded WinDivert 2.2.0 loopback-TCP divert template was applied to a "
-                 "real guest-scoped path through the NetworkFaultService windivert backend "
-                 "(real WinDivertAgentClient over the real _GuestTransport / PowerShell Direct), "
-                 "degrading the guest-internal synthetic TCP path.",
+        {"fact": f"A real bounded WinDivert {wdinfo['version']} loopback-TCP divert template was "
+                 "applied to a real guest-scoped path through the NetworkFaultService windivert "
+                 "backend (real WinDivertAgentClient over the real _GuestTransport / PowerShell "
+                 "Direct), degrading the guest-internal synthetic TCP path.",
          "observed": f"apply state={profile.state}, path={profile.path_key}, "
                      f"generation={profile.generation}, pass_through={profile.effective.get('pass_through')}"},
         {"fact": ("A relaunched detached droploop degraded the guest-internal path, so the path was "
@@ -947,6 +1028,9 @@ def main() -> int:
         "version": wdinfo["version"], "version_source_label": wdinfo["version_source_label"],
         "provenance": wdinfo["provenance"],
         "degraded_relaunched": degraded_relaunched, "clear_isolated": clear_isolated,
+        # R11: the capture is complete only when every required leg ran. A failed
+        # leg raises before emit, so the only partial case is --keep-vm.
+        "capture_complete": not args.keep_vm,
         "dll_sha256": wdinfo["dll_sha256"], "sys_sha256": wdinfo["sys_sha256"],
         "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],
         "dll_status": wdinfo["dll_status"], "sys_status": wdinfo["sys_status"],

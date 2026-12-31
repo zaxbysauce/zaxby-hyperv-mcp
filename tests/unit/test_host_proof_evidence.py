@@ -311,11 +311,18 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
                 f"#{issue}: {field} reports a failed/unobserved leg: {ev.get(field)!r}")
         # Watchdog cleanup must be a real before/after: a present-before state and
         # an absent-after outcome. A bare "absent" that describes a failed or never
-        # present before-state must not pass (review R10).
+        # present before-state must not pass, and a NEGATED before-state that still
+        # contains the marker phrases ("not present before; absent after") must not
+        # pass either (review R10).
         wd = str(ev.get("watchdog_cleanup", "")).lower()
         assert "present before" in wd and "absent after" in wd, (
             f"#{issue}: watchdog_cleanup is not a present-before/absent-after cleanup "
             f"observation: {ev.get('watchdog_cleanup')!r}")
+        assert not any(neg in wd for neg in ("not present before", "no present before",
+                                             "was not present", "were not present",
+                                             "never present", "not present at")), (
+            f"#{issue}: watchdog_cleanup before-state is negated, so it is not a real "
+            f"present-before observation: {ev.get('watchdog_cleanup')!r}")
         vm = str(ev.get("vm_removal_cleanup", ""))
         assert "Remove-VM exit=0" in vm and "absent" in vm.lower(), (
             f"#{issue}: vm_removal_cleanup is not a real removal (retained or failed): "
@@ -467,6 +474,13 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
             ev, watchdog_cleanup="watchdog task was absent before the test; cleanup failed"),
+            "issue #105 AC6")
+    # Watchdog guard: a NEGATED before-state that still contains both marker
+    # phrases must fail on its own (review R10) — the before/after substring check
+    # alone would accept it.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, watchdog_cleanup="watchdog task was not present before; absent after"),
             "issue #105 AC6")
     # VM-removal guard: a retained guest (no removal) fails.
     with pytest.raises(AssertionError):
