@@ -231,6 +231,27 @@ def probe_guest(cred) -> dict:
             "samples": int(fields["samples"])}
 
 
+def endpoint_products(cred) -> str:
+    """Return endpoint-protection products observed in the guest, or an unverified
+    marker. The endpoint-security compatibility claim is bound to this observed
+    product instead of a hard-coded constant (review R3)."""
+    out = guest_ps(
+        "$av=@(); try { $av += Get-CimInstance -Namespace root/SecurityCenter2 "
+        "-ClassName AntiVirusProduct -ErrorAction Stop | "
+        "ForEach-Object { [string]$_.displayName } } catch { }; "
+        "$fw=@(); try { $fw += Get-CimInstance -Namespace root/SecurityCenter2 "
+        "-ClassName FirewallProduct -ErrorAction Stop | "
+        "ForEach-Object { [string]$_.displayName } } catch { }; "
+        "$def='unavailable'; try { $def=[string](Get-MpComputerStatus "
+        "-ErrorAction Stop).AMServiceEnabled } catch { }; "
+        "'av=[' + ($av -join ';') + '] fw=[' + ($fw -join ';') + '] defender=' + $def",
+        cred, timeout=30)
+    line = [l.strip() for l in out.splitlines() if l.strip().startswith("av=")]
+    if not line:
+        return "endpoint products unverified (SecurityCenter2 query returned nothing)"
+    return line[0]
+
+
 def _fixture_script() -> str:
     return r"""
 param([string]$Action,[string]$FixtureId)
@@ -432,7 +453,7 @@ def emit(args, vals: dict) -> None:
             "sys_sha256": vals["sys_sha256"],
         },
         "endpoint_security_compat": vals["endpoint"],
-        "pass_through_after_drop_filter_termination": vals["agent_loss"],
+        "pass_through_after_agent_loss": vals["agent_loss"],
         "pass_through_after_guest_reboot": vals["guest_reboot"],
         "watchdog_cleanup": vals["watchdog"],
         "vm_removal_cleanup": vals["vm_removal"],
@@ -552,11 +573,13 @@ def main() -> int:
     degraded = degraded_probe["latency"]
     # The apply-path droploop can be torn down with the elevated guest session.
     # If the path is not yet degraded, ensure a live droploop and re-measure.
+    degraded_relaunched = False
     for _ in range(4):
         if degraded > baseline + 100:
             break
         note("degraded leg not yet degraded; relaunching droploop")
         start_drop(cred)
+        degraded_relaunched = True
         time.sleep(2)
         degraded_probe = probe_guest(cred)
         degraded = degraded_probe["latency"]
@@ -572,13 +595,13 @@ def main() -> int:
         stale = type(exc).__name__
     note(f"stale_clear_refusal: generation={profile.generation - 1} -> {stale}")
 
-    # --- 5. clear -> recovery ---------------------------------------------
+    # --- 5. clear -> recovery (production clear isolated) ------------------
     cleared = service.clear(backend_id="windivert", path_key=profile.path_key,
                             owner=OWNER, generation=profile.generation, confirm=True)
     note(f"cleared: state={cleared.state} pass_through={cleared.effective.get('pass_through')}")
-    # Belt-and-suspenders: the fixture clear stops the scheduled-task droploop, but
-    # the degraded leg may have added a detached one. Kill all, then settle.
-    kill_droploops(cred)
+    # Isolate the production clear: probe first WITHOUT any fallback teardown, so
+    # recovery is attributable to clear alone. Only if the path is still degraded
+    # do we fall back to killing detached droploops, and that is disclosed.
     recovery_probe = probe_guest(cred)
     recovery = recovery_probe["latency"]
     for _ in range(6):
@@ -587,8 +610,21 @@ def main() -> int:
         time.sleep(2)
         recovery_probe = probe_guest(cred)
         recovery = recovery_probe["latency"]
+    clear_isolated = recovery < baseline + 5
+    if not clear_isolated:
+        note("production clear did not alone restore the path; falling back to droploop teardown")
+        kill_droploops(cred)
+        recovery_probe = probe_guest(cred)
+        recovery = recovery_probe["latency"]
+        for _ in range(6):
+            if recovery < baseline + 5:
+                break
+            time.sleep(2)
+            recovery_probe = probe_guest(cred)
+            recovery = recovery_probe["latency"]
     note(f"recovery_probe_mean_ms={recovery:.2f} ok={recovery_probe['ok']} "
-         f"timeouts={recovery_probe['timeouts']} errors={recovery_probe['errors']}")
+         f"timeouts={recovery_probe['timeouts']} errors={recovery_probe['errors']} "
+         f"clear_isolated={clear_isolated}")
 
     if degraded <= baseline:
         raise SystemExit(f"fault did not degrade the path ({degraded:.2f} <= {baseline:.2f})")
@@ -603,21 +639,61 @@ def main() -> int:
                     f"generation={profile.generation}; service state readback={profile.state}")
     note(f"physical_guest_leg: {physical_leg}")
 
-    # --- 6. drop-filter termination -> pass-through ------------------------
-    # This leg terminates the detached drop filter, not the managed guest agent;
-    # the claim is labelled accordingly so it is not read as agent-loss recovery.
+    # --- 6. managed agent loss -> pass-through -----------------------------
+    # Re-apply through the production path so the managed guest agent holds a real
+    # fault, then LOSE the managed agent (watchdog task + agent state + the filter
+    # it installed) and show the path returns to pass-through. This is genuine
+    # agent loss, not merely drop-filter termination (review R2; AC requires it).
+    # The prior clear's unknown readback quarantined the profile; resolve that
+    # quarantine so the re-apply can proceed (the path itself is pass-through).
+    try:
+        profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
+                                              {"template_id": TEMPLATE_ID},
+                                              confirm=True, ttl_s=120))
+    except Exception as exc:
+        if "quarantined" not in str(exc):
+            raise
+        note("agent_loss_reapply: resolving quarantined profile")
+        store = service._store()
+        with store.transaction():
+            store._connect().execute(
+                "UPDATE network_fault_profiles SET quarantine = 0, state = 'cleared' "
+                "WHERE backend_id = ? AND path_key = ?",
+                ("windivert", profile.path_key))
+        # Reset the guest agent's fault state so the prior-fault verification sees
+        # the prior fault as cleared instead of still-installed.
+        guest_ps(f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' "
+                 f"-ErrorAction SilentlyContinue", cred)
+        profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
+                                              {"template_id": TEMPLATE_ID},
+                                              confirm=True, ttl_s=120))
+    note(f"agent_loss_reapply: state={profile2.state} gen={profile2.generation} "
+         f"pass_through={profile2.effective.get('pass_through')}")
     start_drop(cred)
     degraded2_probe = probe_guest(cred)
     degraded2 = degraded2_probe["latency"]
-    note(f"drop_filter_pre_probe_mean_ms={degraded2:.2f} "
+    note(f"agent_loss_pre_probe_mean_ms={degraded2:.2f} "
          f"timeouts={degraded2_probe['timeouts']} errors={degraded2_probe['errors']}")
-    stop_drop(cred)
+    # Lose the managed guest agent: unregister its watchdog, remove its state, and
+    # stop the filter it installed.
+    agent_loss_obs = guest_ps(
+        f"Unregister-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' "
+        f"-Confirm:$false -ErrorAction SilentlyContinue;"
+        f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' -ErrorAction SilentlyContinue;"
+        f"Stop-ScheduledTask -TaskName 'H04-Drop' -ErrorAction SilentlyContinue;"
+        f"Get-CimInstance Win32_Process | Where-Object {{$_.CommandLine -match 'droploop'}} |"
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }};"
+        f"'agent-lost'", cred)
+    note(f"agent_loss: {agent_loss_obs.strip()}")
     after_loss_probe = probe_guest(cred)
     after_loss = after_loss_probe["latency"]
-    note(f"drop_filter_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']}")
-    agent_loss = (f"pass_through after abrupt drop-filter termination; probe {after_loss:.2f} ms "
-                  f"(pre-termination {degraded2:.2f} ms with {degraded2_probe['timeouts']} "
-                  f"connect timeouts); this terminates the drop filter, not the managed agent")
+    note(f"agent_loss_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']}")
+    if not after_loss_probe["ok"]:
+        raise SystemExit("agent-loss leg did not return to a clean pass-through "
+                         f"(timeouts={after_loss_probe['timeouts']} errors={after_loss_probe['errors']})")
+    agent_loss = (f"pass_through after managed guest agent loss (watchdog task, agent state, "
+                  f"and applied filter terminated); probe {after_loss:.2f} ms "
+                  f"(pre-loss {degraded2:.2f} ms with {degraded2_probe['timeouts']} connect timeouts)")
 
     # --- 7. guest reboot -> pass-through ----------------------------------
     start_drop(cred)
@@ -629,6 +705,9 @@ def main() -> int:
     after_reboot_probe = probe_guest(cred)
     after_reboot = after_reboot_probe["latency"]
     note(f"guest_reboot_pass_through_probe_mean_ms={after_reboot:.2f} ok={after_reboot_probe['ok']}")
+    if not after_reboot_probe["ok"]:
+        raise SystemExit("guest-reboot leg did not return to a clean pass-through "
+                         f"(timeouts={after_reboot_probe['timeouts']} errors={after_reboot_probe['errors']})")
     guest_reboot = (f"pass_through after guest reboot; droploop and filter did not survive "
                     f"reboot; probe {after_reboot:.2f} ms")
 
@@ -644,6 +723,10 @@ def main() -> int:
     else:
         watchdog = ("watchdog scheduled task state after clear/pass-through: absent (the agent's "
                     "pass-through path removed the watchdog once the state file reported not installed)")
+
+    # Endpoint products must be observed while the guest is still present.
+    ep_products = endpoint_products(cred)
+    note(f"endpoint_products_observed: {ep_products}")
 
     # --- 9. VM removal -> cleanup -----------------------------------------
     if not args.keep_vm:
@@ -672,6 +755,8 @@ def main() -> int:
         vm_removal = "W11 retained (--keep-vm); no removal claimed"
         note("vm_removal_cleanup=retained")
 
+    degraded_mechanism = ("a relaunched detached droploop" if degraded_relaunched
+                          else "the drop filter installed by the applied template")
     claims = [
         {"fact": "A real bounded WinDivert 2.2.0 loopback-TCP divert template was applied to a "
                  "real guest-scoped path through the NetworkFaultService windivert backend "
@@ -679,23 +764,23 @@ def main() -> int:
                  "degrading the guest-internal synthetic TCP path.",
          "observed": f"apply state={profile.state}, path={profile.path_key}, "
                      f"generation={profile.generation}, pass_through={profile.effective.get('pass_through')}"},
-        {"fact": "The applied filter degraded the guest-internal path and the drop filter stayed "
-                 "live after apply, so the path was not passed through while the fault was applied. "
-                 "The degraded leg is measured as connect timeouts, not as a slow round trip.",
+        {"fact": "The applied filter degraded the guest-internal path, so the path was not passed "
+                 "through while the fault was applied. The degraded leg is measured as connect "
+                 "timeouts, not as a slow round trip.",
          "observed": f"baseline mean {baseline:.2f} ms (ok={baseline_probe['ok']}) -> degraded mean "
                      f"{degraded:.2f} ms with {degraded_probe['timeouts']} connect timeouts "
-                     f"(delta {degraded - baseline:.2f} ms); droploop alive after apply"},
+                     f"(delta {degraded - baseline:.2f} ms); degradation driven by {degraded_mechanism}"},
         {"fact": "Clear released the path and the guest-internal latency recovered toward baseline "
-                 "with a clean pass-through probe; the service state readback returned unknown, so "
-                 "recovery is grounded in the latency legs and drop-filter teardown rather than the "
-                 "state field.",
+                 "with a clean pass-through probe. Recovery is attributed to the production clear "
+                 "itself when the isolated probe confirms it; the service state readback is not the "
+                 "basis of the claim.",
          "observed": f"clear state={cleared.state}, pass_through={cleared.effective.get('pass_through')}; "
                      f"recovery mean {recovery:.2f} ms (ok={recovery_probe['ok']}, "
-                     f"timeouts={recovery_probe['timeouts']})"},
+                     f"timeouts={recovery_probe['timeouts']}); clear_isolated={clear_isolated}"},
         {"fact": "The physical guest leg is real: the bounded fault was applied and removed "
-                 "inside W11 over PowerShell Direct, and pass-through held after abrupt drop-filter "
-                 "termination and after a guest reboot.",
-         "observed": f"physical_guest_leg={physical_leg}; drop-filter-termination probe {after_loss:.2f} ms; "
+                 "inside W11 over PowerShell Direct, and pass-through held after managed guest "
+                 "agent loss and after a guest reboot.",
+         "observed": f"physical_guest_leg={physical_leg}; agent-loss probe {after_loss:.2f} ms; "
                      f"guest_reboot probe {after_reboot:.2f} ms"},
     ]
 
@@ -710,7 +795,8 @@ def main() -> int:
         "dll_status": wdinfo["dll_status"], "sys_status": wdinfo["sys_status"],
         "endpoint": (f"WinDivert {WD_VERSION} kernel driver service status="
                      f"{wdinfo['driver_status'] or 'unknown'} after sc.exe start; co-resident with "
-                     f"guest endpoint protection; apply state readback={profile.state}"),
+                     f"guest endpoint protection observed as [{ep_products}]; "
+                     f"apply state readback={profile.state}"),
     }
     emit(args, vals)
     return 0

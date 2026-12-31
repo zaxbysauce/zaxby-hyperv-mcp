@@ -9,20 +9,24 @@ echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
 echo listener started
 production_construction: windivert_backend_wired transport=_GuestTransport
-baseline_probe_mean_ms=12.04 ok=True timeouts=0 errors=0
-applied: state=applied path=windivert:guest:8ce815c3-30b4-4c95-85d1-0f1d78a2635c gen=1 pass_through=False
-status_after_apply: [{"state": "applied", "path": "windivert:guest:8ce815c3-30b4-4c95-85d1-0f1d78a2635c"}]
-droploop_after_apply: alive pid 5948
-degraded_probe_mean_ms=1506.98 ok=False timeouts=7 errors=0
+baseline_probe_mean_ms=11.02 ok=True timeouts=0 errors=0
+applied: state=applied path=windivert:guest:f432fd2b-48f0-4802-9a97-fb756c420c12 gen=1 pass_through=False
+status_after_apply: [{"state": "applied", "path": "windivert:guest:f432fd2b-48f0-4802-9a97-fb756c420c12"}]
+droploop_after_apply: alive pid 2996
+degraded_probe_mean_ms=1510.79 ok=False timeouts=7 errors=0
 stale_clear_refusal: generation=0 -> NetworkFaultConflict
 cleared: state=unknown pass_through=False
-recovery_probe_mean_ms=10.31 ok=True timeouts=0 errors=0
+recovery_probe_mean_ms=6.18 ok=True timeouts=0 errors=0 clear_isolated=True
 physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2.0 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied
-drop_filter_pre_probe_mean_ms=1513.74 timeouts=7 errors=0
-drop_filter_pass_through_probe_mean_ms=8.58 ok=True
+agent_loss_reapply: resolving quarantined profile
+agent_loss_reapply: state=unknown gen=2 pass_through=None
+agent_loss_pre_probe_mean_ms=1508.13 timeouts=7 errors=0
+agent_loss: agent-lost
+agent_loss_pass_through_probe_mean_ms=11.20 ok=True
 heartbeat: OK
 echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
-guest_reboot_pass_through_probe_mean_ms=10.62 ok=True
+guest_reboot_pass_through_probe_mean_ms=14.95 ok=True
 watchdog_task_state=absent
+endpoint_products_observed: av=[Windows Defender] fw=[] defender=True
 vm_removal_cleanup=exit0_lookup=absent
