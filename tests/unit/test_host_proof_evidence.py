@@ -284,6 +284,38 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         for sub in phys["transcript"]:
             assert sub.lower() in leg_blob, (
                 f"#{issue}: transcript/claims do not record the {sub!r} leg")
+    # R6/R7/R8/R9/R11 (#176): presence is not success. The package must carry a
+    # valid signature on at least one component and an OBSERVED version; the
+    # lifecycle legs must assert observed success, not a failed or unobserved leg;
+    # and the VM-removal leg must be a real removal, not a retained guest. A
+    # present-but-failed record fails here even though every field is non-empty.
+    if issue == 176:
+        pkg = ev.get("windivert_package")
+        assert isinstance(pkg, dict) and pkg, (
+            f"#{issue}: windivert_package must be a non-empty object")
+        assert pkg.get("driver_signed") is True or str(pkg.get("sys_signature", "")) == "Valid", (
+            f"#{issue}: windivert_package carries no valid Authenticode signature on any "
+            f"component (driver_signed={pkg.get('driver_signed')!r}, "
+            f"sys_signature={pkg.get('sys_signature')!r})")
+        assert str(pkg.get("version", "")).strip(), (
+            f"#{issue}: windivert_package.version is empty")
+        assert "observed" in str(pkg.get("version_source", "")).lower(), (
+            f"#{issue}: windivert_package.version_source must mark the version as observed, "
+            f"got {pkg.get('version_source')!r}")
+        for field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
+            val = str(ev.get(field, "")).lower()
+            assert "pass_through after" in val, (
+                f"#{issue}: {field} does not assert a pass-through outcome: {ev.get(field)!r}")
+            assert not any(bad in val for bad in ("unknown", "failed", "not observed",
+                                                  "could not", "did not recover")), (
+                f"#{issue}: {field} reports a failed/unobserved leg: {ev.get(field)!r}")
+        wd = str(ev.get("watchdog_cleanup", "")).lower()
+        assert "absent" in wd or "removed" in wd, (
+            f"#{issue}: watchdog_cleanup does not observe cleanup: {ev.get('watchdog_cleanup')!r}")
+        vm = str(ev.get("vm_removal_cleanup", ""))
+        assert "Remove-VM exit=0" in vm and "absent" in vm.lower(), (
+            f"#{issue}: vm_removal_cleanup is not a real removal (retained or failed): "
+            f"{ev.get('vm_removal_cleanup')!r}")
 
 
 @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
@@ -383,6 +415,32 @@ def test_marker_only_record_is_rejected():
     with pytest.raises(AssertionError):
         _validate_ev(174, "h01-native-bandwidth-host-proof-evidence",
                      wrong_unit, "issue #102 AC7")
+
+
+def test_176_semantic_guards_reject_present_but_failed_legs():
+    """R6/R7/R8/R9/R11 guardrail: a #176 record whose fields are all present but
+    whose observations FAILED must not pass. The real committed record is fed
+    through the same surface and must pass; then each semantic guard is broken one
+    field at a time and must raise. This proves the guards are real and not just
+    presence checks."""
+    stem = "h04-windivert-host-proof-evidence"
+    ev = _evidence(176, stem)
+    _validate_ev(176, stem, ev, "issue #105 AC6")  # baseline passes
+    # All-NotSigned package with no observed version fails the provenance guard.
+    bad_pkg = dict(ev, windivert_package={
+        **ev["windivert_package"], "driver_signed": False,
+        "sys_signature": "NotSigned", "dll_signature": "NotSigned",
+        "version": "", "version_source": ""})
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, bad_pkg, "issue #105 AC6")
+    # A failed agent-loss leg fails the lifecycle guard.
+    bad_loss = dict(ev, pass_through_after_agent_loss="agent-loss leg did not recover; unknown")
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, bad_loss, "issue #105 AC6")
+    # A retained guest (no VM removal) fails the VM-removal guard.
+    bad_vm = dict(ev, vm_removal_cleanup="W11 retained (--keep-vm); no removal claimed")
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, bad_vm, "issue #105 AC6")
 
 
 def test_capability_plan_census_executed_and_sufficient():

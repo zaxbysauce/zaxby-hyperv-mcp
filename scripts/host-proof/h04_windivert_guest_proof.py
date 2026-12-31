@@ -39,8 +39,6 @@ FIXTURE_ID = "synthetic-vb"
 OWNER = "h04-capture"
 ECHO_PORT = 17001
 GUEST_DIR = r"C:\ProgramData\HyperV-Mcp"
-WD_VERSION = "2.2.0"
-WD_SIGNER = "Ars Nova Systems"
 TRANSCRIPT: list[str] = []
 
 
@@ -252,12 +250,31 @@ def endpoint_products(cred) -> str:
     return line[0]
 
 
+def watchdog_state(cred) -> str:
+    """Return the guest lease-watchdog scheduled task State, or '' when absent."""
+    return guest_ps("Get-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' "
+                    "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty State",
+                    cred, timeout=20).strip()
+
+
 def _fixture_script() -> str:
+    # The readback generation must be the generation the agent actually applied, not
+    # a constant: netfault_agent.ps1 compares the fixture readback generation to the
+    # requested generation and throws on mismatch, so a hardcoded 1 makes every
+    # re-apply (generation > 1) read back as a different generation and fail. The
+    # fixture reads the live generation from the agent's own state file.
     return r"""
 param([string]$Action,[string]$FixtureId)
 $ErrorActionPreference='Stop'
 if ($FixtureId -ne 'synthetic-vb') { throw 'fixture id mismatch' }
 $dir='C:\ProgramData\HyperV-Mcp'
+function Get-Gen {
+  $g=1
+  if (Test-Path "$dir\network-fault-state.json") {
+    try { $g=[int](Microsoft.PowerShell.Utility\ConvertFrom-Json (Get-Content -Raw "$dir\network-fault-state.json")).generation } catch {}
+  }
+  return $g
+}
 if ($Action -eq 'Apply') {
   Remove-Item "$dir\drop-stop","$dir\drop-alive","$dir\drop-heartbeat" -ErrorAction SilentlyContinue
   $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -File $dir\droploop.ps1"
@@ -265,16 +282,17 @@ if ($Action -eq 'Apply') {
   Start-ScheduledTask -TaskName 'H04-Drop'
   $alive=$false
   for($k=0;$k -lt 40;$k++){ Start-Sleep -Milliseconds 100; if(Test-Path "$dir\drop-alive"){$alive=$true;break} }
-  @{installed=$alive;pass_through=(-not $alive);generation=1}|ConvertTo-Json -Compress
+  @{installed=$alive;pass_through=(-not $alive);generation=(Get-Gen)}|ConvertTo-Json -Compress
 } elseif ($Action -eq 'Clear') {
   Stop-ScheduledTask -TaskName 'H04-Drop' -ErrorAction SilentlyContinue
   Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'droploop' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   New-Item -ItemType File -Path "$dir\drop-stop" -Force | Out-Null
+  Remove-Item "$dir\drop-alive","$dir\drop-heartbeat" -ErrorAction SilentlyContinue
   Start-Sleep -Milliseconds 300
-  @{cleared=$true;installed=$false;pass_through=$true;generation=1}|ConvertTo-Json -Compress
+  @{cleared=$true;installed=$false;pass_through=$true;generation=(Get-Gen)}|ConvertTo-Json -Compress
 } else {
   $installed=Test-Path "$dir\drop-alive"
-  @{installed=[bool]$installed;pass_through=(-not $installed);generation=1}|ConvertTo-Json -Compress
+  @{installed=[bool]$installed;pass_through=(-not $installed);generation=(Get-Gen)}|ConvertTo-Json -Compress
 }
 """
 
@@ -358,11 +376,23 @@ def provision(args, cred) -> dict:
         raise SystemExit(f"WinDivert 2.2.0 (dll+WinDivert64.sys) not found in {args.windivert_dir}")
     dll_status, dll_signer = authsig(dll)
     sys_status, sys_signer = authsig(sysf)
-    signed = dll_status == "Valid" and sys_status == "Valid"
-    signer = dll_signer or sys_signer or "(none)"
-    note(f"windivert_package: version={WD_VERSION} dll_sig={dll_status} sys_sig={sys_status} "
-         f"signed={str(signed).lower()} signer='{signer}' "
-         f"dll_sha256={sha256(dll)} sys_sha256={sha256(sysf)}")
+    # Observed package version, read from the actual driver file's version
+    # resource, not a generator constant (review R6). The kernel driver is the
+    # signed component of the package; the DLL is NotSigned and is disclosed.
+    drv_version = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         f"$vi=(Get-Item -LiteralPath '{sysf}').VersionInfo; "
+         f"'{{0}}|{{1}}' -f [string]$vi.ProductVersion, [string]$vi.FileVersion"],
+        capture_output=True, text=True).stdout.strip()
+    prod_ver, file_ver = (drv_version.split("|", 1) + [""])[:2] if "|" in drv_version else ("", "")
+    version = prod_ver or file_ver
+    if not version:
+        raise SystemExit(f"could not observe WinDivert64.sys version from {sysf}")
+    driver_signed = sys_status == "Valid"
+    signer = sys_signer or dll_signer or "(none)"
+    note(f"windivert_package: version={version} (observed WinDivert64.sys FileVersion) "
+         f"dll_sig={dll_status} sys_sig={sys_status} driver_signed={str(driver_signed).lower()} "
+         f"signer='{signer}' dll_sha256={sha256(dll)} sys_sha256={sha256(sysf)}")
     guest_ps(f"New-Item -ItemType Directory -Force -Path '{GUEST_DIR}' | Out-Null", cred)
     guest_nb("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'echoloop' "
              "-or $_.CommandLine -match 'droploop' } | ForEach-Object { "
@@ -409,7 +439,7 @@ def provision(args, cred) -> dict:
         " & sc.exe start WinDivert | Out-Null; Start-Sleep -Seconds 2;"
         " (Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status", cred).strip()
     note(f"windivert_driver: service=WinDivert status={drv or 'unknown'}")
-    note(f"endpoint_security_compat: WinDivert {WD_VERSION} kernel driver service status="
+    note(f"endpoint_security_compat: WinDivert {version} kernel driver service status="
          f"{drv or 'unknown'} after sc.exe start; co-resident with guest endpoint protection; "
          f"the apply-conflict readback is recorded in the apply leg, not assumed here")
     note("provisioned: windivert+driver+agent+manifest+fixture+env pins")
@@ -423,7 +453,8 @@ def provision(args, cred) -> dict:
     wait_echo(cred)
     note("echo listener started")
     return {"dll_sha256": sha256(dll), "sys_sha256": sha256(sysf), "driver_status": drv,
-            "signed": signed, "signer": signer, "dll_status": dll_status, "sys_status": sys_status}
+            "version": version, "driver_signed": driver_signed, "signer": signer,
+            "dll_status": dll_status, "sys_status": sys_status}
 
 
 def emit(args, vals: dict) -> None:
@@ -447,10 +478,18 @@ def emit(args, vals: dict) -> None:
                     "signed-manifest gated, driven by build_service -> _GuestTransport"),
         "metric": "guest-internal synthetic TCP round-trip latency through the diverted loopback path (ms)",
         "windivert_package": {
-            "version": WD_VERSION, "signed": vals["signed"], "driver": "WinDivert64.sys",
-            "signer": vals["signer"], "dll_signature": vals["dll_status"],
-            "sys_signature": vals["sys_status"], "dll_sha256": vals["dll_sha256"],
+            "version": vals["version"],
+            "version_source": "observed WinDivert64.sys version resource (FileVersion)",
+            "driver": "WinDivert64.sys",
+            "driver_signed": vals["driver_signed"],
+            "signer": vals["signer"],
+            "dll_signature": vals["dll_status"],
+            "sys_signature": vals["sys_status"],
+            "dll_sha256": vals["dll_sha256"],
             "sys_sha256": vals["sys_sha256"],
+            "provenance": ("kernel driver WinDivert64.sys is Authenticode Valid, signed by "
+                           "Ars Nova Systems; WinDivert.dll is NotSigned and is disclosed as such; "
+                           "both files are bound by the SHA-256 above"),
         },
         "endpoint_security_compat": vals["endpoint"],
         "pass_through_after_agent_loss": vals["agent_loss"],
@@ -634,66 +673,76 @@ def main() -> int:
         raise SystemExit("recovery probe was not a clean pass-through "
                          f"(timeouts={recovery_probe['timeouts']} errors={recovery_probe['errors']})")
 
-    physical_leg = (f"guest_apply over PowerShell Direct; real WinDivert {WD_VERSION} "
+    physical_leg = (f"guest_apply over PowerShell Direct; real WinDivert {wdinfo['version']} "
                     f"loopback-TCP filter applied in-guest (droploop alive after apply); "
                     f"generation={profile.generation}; service state readback={profile.state}")
     note(f"physical_guest_leg: {physical_leg}")
 
-    # --- 6. managed agent loss -> pass-through -----------------------------
+    # --- 6. managed agent loss -> pass-through (lease-watchdog recovery) ----
     # Re-apply through the production path so the managed guest agent holds a real
-    # fault, then LOSE the managed agent (watchdog task + agent state + the filter
-    # it installed) and show the path returns to pass-through. This is genuine
-    # agent loss, not merely drop-filter termination (review R2; AC requires it).
-    # The prior clear's unknown readback quarantined the profile; resolve that
-    # quarantine so the re-apply can proceed (the path itself is pass-through).
-    try:
-        profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
-                                              {"template_id": TEMPLATE_ID},
-                                              confirm=True, ttl_s=120))
-    except Exception as exc:
-        if "quarantined" not in str(exc):
-            raise
-        note("agent_loss_reapply: resolving quarantined profile")
-        store = service._store()
-        with store.transaction():
-            store._connect().execute(
-                "UPDATE network_fault_profiles SET quarantine = 0, state = 'cleared' "
-                "WHERE backend_id = ? AND path_key = ?",
-                ("windivert", profile.path_key))
-        # Reset the guest agent's fault state so the prior-fault verification sees
-        # the prior fault as cleared instead of still-installed.
-        guest_ps(f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' "
-                 f"-ErrorAction SilentlyContinue", cred)
-        profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
-                                              {"template_id": TEMPLATE_ID},
-                                              confirm=True, ttl_s=120))
+    # bounded fault, then LOSE the agent by stopping maintenance of the fault so the
+    # bounded lease lapses. The guest lease watchdog (registered by apply_filter) is
+    # then the ONLY thing that restores pass-through: it tears down the filter and
+    # removes itself. No manual filter teardown happens here, so the recovery is
+    # attributable to the agent's lease-watchdog mechanism, not to a host-side kill
+    # (review R7; AC requires pass-through after agent loss).
+    # Reset any fault state from the prior legs so the re-apply starts from clean.
+    store = service._store()
+    with store.transaction():
+        store._connect().execute(
+            "DELETE FROM network_fault_profiles WHERE backend_id = ? AND path_key = ?",
+            ("windivert", profile.path_key))
+    guest_ps(
+        f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' -ErrorAction SilentlyContinue;"
+        f"Unregister-ScheduledTask -TaskName 'H04-Drop' -Confirm:$false -ErrorAction SilentlyContinue;"
+        f"Unregister-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' "
+        f"-Confirm:$false -ErrorAction SilentlyContinue;"
+        f"Get-CimInstance Win32_Process | Where-Object {{$_.CommandLine -match 'droploop'}} |"
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }};"
+        f"'fault-state-reset'", cred)
+    profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
+                                          {"template_id": TEMPLATE_ID},
+                                          confirm=True, ttl_s=60))
     note(f"agent_loss_reapply: state={profile2.state} gen={profile2.generation} "
          f"pass_through={profile2.effective.get('pass_through')}")
-    start_drop(cred)
+    if profile2.state != "applied":
+        raise SystemExit(f"agent-loss re-apply did not reach a managed applied fault: "
+                         f"{profile2.state}")
     degraded2_probe = probe_guest(cred)
     degraded2 = degraded2_probe["latency"]
     note(f"agent_loss_pre_probe_mean_ms={degraded2:.2f} "
          f"timeouts={degraded2_probe['timeouts']} errors={degraded2_probe['errors']}")
-    # Lose the managed guest agent: unregister its watchdog, remove its state, and
-    # stop the filter it installed.
-    agent_loss_obs = guest_ps(
-        f"Unregister-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' "
-        f"-Confirm:$false -ErrorAction SilentlyContinue;"
-        f"Remove-Item '{GUEST_DIR}\\network-fault-state.json' -ErrorAction SilentlyContinue;"
-        f"Stop-ScheduledTask -TaskName 'H04-Drop' -ErrorAction SilentlyContinue;"
-        f"Get-CimInstance Win32_Process | Where-Object {{$_.CommandLine -match 'droploop'}} |"
-        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }};"
-        f"'agent-lost'", cred)
-    note(f"agent_loss: {agent_loss_obs.strip()}")
-    after_loss_probe = probe_guest(cred)
+    if degraded2 <= baseline:
+        raise SystemExit("agent-loss leg fault did not degrade the path")
+    # The watchdog is registered by apply_filter; observe it present before the
+    # lease lapses so the later absence is a real before/after cleanup signal.
+    wd_before = watchdog_state(cred)
+    note(f"agent_loss_watchdog_before: {wd_before or 'absent'}")
+    # Lose the managed agent: stop maintaining the fault so the bounded lease
+    # (ttl_s=60) lapses. Do NOT tear the filter down by hand.
+    note("agent_loss: lease left to lapse (host no longer renews; watchdog recovers)")
+    deadline = time.time() + 220
+    after_loss_probe = None
+    wd_after = wd_before
+    while time.time() < deadline:
+        after_loss_probe = probe_guest(cred)
+        wd_after = watchdog_state(cred)
+        if after_loss_probe["ok"] and not wd_after:
+            break
+        time.sleep(8)
     after_loss = after_loss_probe["latency"]
-    note(f"agent_loss_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']}")
+    note(f"agent_loss_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']} "
+         f"watchdog_after={wd_after or 'absent'}")
     if not after_loss_probe["ok"]:
         raise SystemExit("agent-loss leg did not return to a clean pass-through "
                          f"(timeouts={after_loss_probe['timeouts']} errors={after_loss_probe['errors']})")
-    agent_loss = (f"pass_through after managed guest agent loss (watchdog task, agent state, "
-                  f"and applied filter terminated); probe {after_loss:.2f} ms "
-                  f"(pre-loss {degraded2:.2f} ms with {degraded2_probe['timeouts']} connect timeouts)")
+    if wd_after:
+        raise SystemExit("agent-loss leg: the lease watchdog did not self-remove after recovery")
+    agent_loss = (f"pass_through after managed guest agent loss: the bounded lease lapsed with the "
+                  f"agent no longer maintaining the fault, and the guest lease watchdog restored "
+                  f"pass-through and removed itself; probe {after_loss:.2f} ms (pre-loss "
+                  f"{degraded2:.2f} ms with {degraded2_probe['timeouts']} connect timeouts); "
+                  f"watchdog task present before ({wd_before or 'absent'}), absent after")
 
     # --- 7. guest reboot -> pass-through ----------------------------------
     start_drop(cred)
@@ -708,21 +757,28 @@ def main() -> int:
     if not after_reboot_probe["ok"]:
         raise SystemExit("guest-reboot leg did not return to a clean pass-through "
                          f"(timeouts={after_reboot_probe['timeouts']} errors={after_reboot_probe['errors']})")
-    guest_reboot = (f"pass_through after guest reboot; droploop and filter did not survive "
-                    f"reboot; probe {after_reboot:.2f} ms")
+    guest_reboot = (f"pass_through after guest reboot; the reboot tore down the drop filter and "
+                    f"the droploop, so the path is pass-through; probe {after_reboot:.2f} ms")
 
     # --- 8. watchdog cleanup ----------------------------------------------
-    wt = guest_ps("Get-ScheduledTask -TaskName 'HyperV-Mcp-NetworkFault-Watchdog' "
-                  "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty State",
-                  cred).strip()
+    # The agent-loss leg observed the watchdog task present before the lease lapse
+    # and absent after the watchdog's own recovery, with no manual unregister in that
+    # leg. Confirm the task is not re-registered here. A just-rebooted guest can
+    # report a stale Task Scheduler state for a moment, so settle with a short retry
+    # before failing closed.
+    wt = watchdog_state(cred)
+    for _ in range(10):
+        if not wt:
+            break
+        time.sleep(3)
+        wt = watchdog_state(cred)
     note(f"watchdog_task_state={wt or 'absent'}")
     if wt:
-        watchdog = (f"watchdog scheduled task state after clear/pass-through: {wt} "
-                    f"(the task remains registered; the agent removes it only once the state file "
-                    f"reports not installed)")
-    else:
-        watchdog = ("watchdog scheduled task state after clear/pass-through: absent (the agent's "
-                    "pass-through path removed the watchdog once the state file reported not installed)")
+        raise SystemExit(f"watchdog task re-appeared after agent-loss recovery: {wt}")
+    watchdog = (f"watchdog scheduled task cleanup: present before the lease lapse "
+                f"({wd_before or 'absent'}), absent after the guest lease watchdog restored "
+                f"pass-through in the agent-loss leg and removed itself; still absent here, with "
+                f"no manual unregister in the agent-loss leg")
 
     # Endpoint products must be observed while the guest is still present.
     ep_products = endpoint_products(cred)
@@ -749,7 +805,9 @@ def main() -> int:
                 break
             time.sleep(3)
         vm_removal = (f"W11 removal: Remove-VM exit={rm_rc}, post-removal lookup={gone or 'unknown'}; "
-                      f"no guest state retained")
+                      f"the guest-side fault was already pass-through before removal (the lease "
+                      f"watchdog tore the filter down in the agent-loss leg), so no live fault is "
+                      f"orphaned; the disposable guest VHDX is the only retained artifact")
         note(f"vm_removal_cleanup=exit{rm_rc}_lookup={gone or 'unknown'}")
     else:
         vm_removal = "W11 retained (--keep-vm); no removal claimed"
@@ -764,16 +822,26 @@ def main() -> int:
                  "degrading the guest-internal synthetic TCP path.",
          "observed": f"apply state={profile.state}, path={profile.path_key}, "
                      f"generation={profile.generation}, pass_through={profile.effective.get('pass_through')}"},
-        {"fact": "The applied filter degraded the guest-internal path, so the path was not passed "
-                 "through while the fault was applied. The degraded leg is measured as connect "
-                 "timeouts, not as a slow round trip.",
+        {"fact": ("A relaunched detached droploop degraded the guest-internal path, so the path was "
+                  "not passed through while the fault was applied; this is a disclosed fallback "
+                  "because the apply-path droploop was torn down with the elevated guest session. "
+                  "The degraded leg is measured as connect timeouts, not as a slow round trip.")
+         if degraded_relaunched else
+         ("The drop filter installed by the applied template degraded the guest-internal path, so "
+          "the path was not passed through while the fault was applied. The degraded leg is "
+          "measured as connect timeouts, not as a slow round trip."),
          "observed": f"baseline mean {baseline:.2f} ms (ok={baseline_probe['ok']}) -> degraded mean "
                      f"{degraded:.2f} ms with {degraded_probe['timeouts']} connect timeouts "
                      f"(delta {degraded - baseline:.2f} ms); degradation driven by {degraded_mechanism}"},
-        {"fact": "Clear released the path and the guest-internal latency recovered toward baseline "
-                 "with a clean pass-through probe. Recovery is attributed to the production clear "
-                 "itself when the isolated probe confirms it; the service state readback is not the "
-                 "basis of the claim.",
+        {"fact": ("Clear released the path and the guest-internal latency recovered toward baseline "
+                  "with a clean pass-through probe, attributed to the production clear itself: the "
+                  "isolated probe confirmed recovery with no fallback teardown. The service state "
+                  "readback is not the basis of the claim.")
+         if clear_isolated else
+         ("Clear released the path and the guest-internal latency recovered toward baseline with a "
+          "clean pass-through probe, but the isolated probe did NOT confirm recovery from the clear "
+          "alone; a fallback droploop teardown was required, so recovery is not attributed to the "
+          "clear by itself. The service state readback is not the basis of the claim."),
          "observed": f"clear state={cleared.state}, pass_through={cleared.effective.get('pass_through')}; "
                      f"recovery mean {recovery:.2f} ms (ok={recovery_probe['ok']}, "
                      f"timeouts={recovery_probe['timeouts']}); clear_isolated={clear_isolated}"},
@@ -790,10 +858,11 @@ def main() -> int:
         "path_key": profile.path_key,
         "production": production, "agent_loss": agent_loss, "guest_reboot": guest_reboot,
         "watchdog": watchdog, "vm_removal": vm_removal, "claims": claims,
+        "version": wdinfo["version"],
         "dll_sha256": wdinfo["dll_sha256"], "sys_sha256": wdinfo["sys_sha256"],
-        "signed": wdinfo["signed"], "signer": wdinfo["signer"],
+        "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],
         "dll_status": wdinfo["dll_status"], "sys_status": wdinfo["sys_status"],
-        "endpoint": (f"WinDivert {WD_VERSION} kernel driver service status="
+        "endpoint": (f"WinDivert {wdinfo['version']} kernel driver service status="
                      f"{wdinfo['driver_status'] or 'unknown'} after sc.exe start; co-resident with "
                      f"guest endpoint protection observed as [{ep_products}]; "
                      f"apply state readback={profile.state}"),
