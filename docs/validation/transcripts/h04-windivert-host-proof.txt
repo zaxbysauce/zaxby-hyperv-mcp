@@ -1,4 +1,5 @@
 heartbeat: OK
+windivert_provenance_verified: official WinDivert 2.2.0-C x64 WinDivert.dll sha256=6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e == captured; WinDivert64.sys sha256=66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3 == captured (GitHub release v2.2.0, asset WinDivert-2.2.0-C.zip)
 windivert_package: version=2.2 (observed WinDivert64.sys ProductVersion) dll_sig=NotSigned sys_sig=Valid driver_signed=true signer='CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR' dll_sha256=6110bfa44667405179c3e15e12af1b62037e447ed59b054b19042032995e6c7e sys_sha256=66b458d7ad2ea9db7771f656892bf95a330cf243f4914cd01fbcdbd3b3eaacc3
 pushed_echoloop_size=653 local=680
 pushed_droploop_size=1860 local=1898
@@ -9,38 +10,38 @@ echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
 echo listener started
 production_construction: windivert_backend_wired transport=_GuestTransport
-baseline_probe_mean_ms=14.89 ok=True timeouts=0 errors=0
-applied: state=applied path=windivert:guest:a6b6dda8-f2be-47ec-9512-53584bc724a2 gen=1 pass_through=False
-status_after_apply: [{"state": "applied", "path": "windivert:guest:a6b6dda8-f2be-47ec-9512-53584bc724a2"}]
-droploop_after_apply: alive pid 3148
-degraded_probe_mean_ms=1511.35 ok=False timeouts=7 errors=0
+baseline_probe_mean_ms=14.21 ok=True timeouts=0 errors=0
+applied: state=applied path=windivert:guest:39bc33e7-3355-44ca-b2ca-26a4bd85bf13 gen=1 pass_through=False
+status_after_apply: [{"state": "applied", "path": "windivert:guest:39bc33e7-3355-44ca-b2ca-26a4bd85bf13"}]
+droploop_after_apply: alive pid 5984
+degraded_probe_mean_ms=1513.88 ok=False timeouts=7 errors=0
 stale_clear_refusal: generation=0 -> NetworkFaultConflict
 cleared: state=cleared pass_through=True
-recovery_probe_mean_ms=17.25 ok=True timeouts=0 errors=0 clear_isolated=True
+recovery_probe_mean_ms=15.49 ok=True timeouts=0 errors=0 clear_isolated=True
 physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied
 agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=600
-agent_loss_pre_probe_mean_ms=1512.02 timeouts=7 errors=0
+agent_loss_pre_probe_mean_ms=1519.53 timeouts=7 errors=0
 agent_loss_watchdog_before: Ready
 agent_loss_pre_state: droploop_procs=1
-agent_loss_renewer: procs=1 lease_expires=1798754953 now=1798754903
+agent_loss_renewer: procs=1 lease_expires=1798756898 now=1798756854
 agent_loss_event: resident lease-maintaining agent terminated (renewer procs before=1, after=0); drop filter left installed; lease no longer renewed
 agent_loss_watchdog_after: absent droploop_procs_after=0
-agent_loss_pass_through_probe_mean_ms=8.33 ok=True
+agent_loss_pass_through_probe_mean_ms=11.81 ok=True
 guest_reboot_reapply: state=applied gen=3 pass_through=False
-guest_reboot_pre_probe_mean_ms=1509.50 ok=False timeouts=7
-guest_reboot_boot_before: 2026-12-31T21:58:27.0596470+00:00
+guest_reboot_pre_probe_mean_ms=1514.37 ok=False timeouts=7
+guest_reboot_boot_before: 2026-12-31T22:30:06.9560470+00:00
 heartbeat: OK
 echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
-guest_reboot_boot_after: 2026-12-31T22:12:47.7625840+00:00
-guest_reboot_pass_through_probe_mean_ms=20.97 ok=True
+guest_reboot_boot_after: 2026-12-31T22:45:15.4838540+00:00
+guest_reboot_pass_through_probe_mean_ms=16.25 ok=True
 watchdog_task_state=absent
 endpoint_products_observed: av=[Windows Defender] fw=[] defender=True
 vm_removal_pre_fault: state=applied gen=4 pass_through=False
-vm_removal_host_profiles_before: [('windivert:guest:a6b6dda8-f2be-47ec-9512-53584bc724a2', 'applied', 4)]
-vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for a6b6dda8-f2be-47ec-9512-53584bc724a2: reconciliation must complete before deletion
+vm_removal_host_profiles_before: [('windivert:guest:39bc33e7-3355-44ca-b2ca-26a4bd85bf13', 'applied', 4)]
+vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for 39bc33e7-3355-44ca-b2ca-26a4bd85bf13: reconciliation must complete before deletion
 vm_removal_clear: state=cleared pass_through=True
 vm_removal_seam_after_clear: clean
 vm_removal_media_vm_remove: ok=True status=removed lookup=absent
-vm_removal_host_profiles_after: [('windivert:guest:a6b6dda8-f2be-47ec-9512-53584bc724a2', 'cleared', 4)]
+vm_removal_host_profiles_after: [('windivert:guest:39bc33e7-3355-44ca-b2ca-26a4bd85bf13', 'cleared', 4)]
 vm_removal_cleanup=vm_remove_ok=true_lookup=absent

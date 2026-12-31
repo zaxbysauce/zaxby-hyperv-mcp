@@ -18,11 +18,14 @@ DIR must hold WinDivert.dll and WinDivert64.sys (WinDivert 2.2.0 amd64).
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -461,6 +464,34 @@ def wait_echo(cred, timeout: int = 30) -> None:
     raise RuntimeError("echo listener never came up")
 
 
+#: Official WinDivert 2.2.0 distribution, variant C — the variant whose kernel
+#: driver is Authenticode-signed by Ars Nova Systems, matching the captured
+#: package. The user-mode DLL is byte-identical across variants A/B/C.
+OFFICIAL_WINDIVERT_C_URL = ("https://github.com/basil00/WinDivert/releases/download/"
+                            "v2.2.0/WinDivert-2.2.0-C.zip")
+
+
+def official_x64_hashes() -> tuple[str, str]:
+    """Download the official WinDivert 2.2.0-C release and return the SHA-256 of its
+    x64 WinDivert.dll and WinDivert64.sys, so the captured package can be verified
+    byte-identical to the official distribution (review R16)."""
+    req = urllib.request.Request(OFFICIAL_WINDIVERT_C_URL, headers={"User-Agent": "h04-proof"})
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = resp.read()
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    dll = sysf = ""
+    for name in zf.namelist():
+        norm = name.replace("\\", "/")
+        if norm.endswith("x64/WinDivert.dll"):
+            dll = hashlib.sha256(zf.read(name)).hexdigest()
+        elif norm.endswith("x64/WinDivert64.sys"):
+            sysf = hashlib.sha256(zf.read(name)).hexdigest()
+    if not dll or not sysf:
+        raise SystemExit("official WinDivert 2.2.0-C archive lacks x64 WinDivert.dll/"
+                         "WinDivert64.sys")
+    return dll, sysf
+
+
 def provision(args, cred) -> dict:
     wd = Path(args.windivert_dir)
     dll, sysf = wd / "WinDivert.dll", wd / "WinDivert64.sys"
@@ -492,18 +523,28 @@ def provision(args, cred) -> dict:
                          f"signed-provenance criterion requires a signed WinDivert64.sys")
     driver_signed = True
     signer = sys_signer
-    # Package provenance (review R16): the official WinDivert distribution signs the
-    # kernel drivers, not the user-mode library, so the authenticated component is the
-    # driver. State the package source, the signed component and its signer, the
-    # unsigned DLL as a property of the official distribution, and the deployed-byte
-    # evidence (the signed driver was loaded by the service, the DLL by the fixture).
-    provenance = (f"package is the official WinDivert {version} amd64 distribution; its signed "
-                  f"component is the kernel driver WinDivert64.sys, Authenticode {sys_status}, "
-                  f"signed by '{sys_signer}' (the official distribution signs the kernel drivers, "
-                  f"not the user-mode library); WinDivert.dll is {dll_status} by design and is "
-                  f"disclosed as such; both deployed files are bound by the SHA-256 recorded below, "
-                  f"the signed driver was loaded by the WinDivert service and the DLL was loaded by "
-                  f"the drop fixture")
+    # Authenticate the package provenance (review R16): the captured DLL and driver
+    # must be byte-identical to the official WinDivert 2.2.0-C release, whose kernel
+    # driver is Authenticode-signed by Ars Nova Systems. The official distribution
+    # signs the kernel drivers, not the user-mode library, so the DLL is NotSigned by
+    # design. Fail closed on any mismatch, so an arbitrary DLL beside a signed driver
+    # cannot be described as the official package.
+    off_dll, off_sys = official_x64_hashes()
+    local_dll, local_sys = sha256(dll), sha256(sysf)
+    if local_dll != off_dll or local_sys != off_sys:
+        raise SystemExit(f"WinDivert package is not byte-identical to the official 2.2.0-C "
+                         f"release: dll {local_dll} vs {off_dll}, sys {local_sys} vs {off_sys}")
+    note(f"windivert_provenance_verified: official WinDivert 2.2.0-C x64 WinDivert.dll "
+         f"sha256={off_dll} == captured; WinDivert64.sys sha256={off_sys} == captured "
+         f"(GitHub release v2.2.0, asset WinDivert-2.2.0-C.zip)")
+    provenance = (f"package is byte-identical to the official WinDivert 2.2.0-C amd64 "
+                  f"distribution (GitHub release v2.2.0, asset WinDivert-2.2.0-C.zip); its "
+                  f"signed component is the kernel driver WinDivert64.sys, Authenticode "
+                  f"{sys_status}, signed by '{sys_signer}' (the official distribution signs the "
+                  f"kernel drivers, not the user-mode library); WinDivert.dll is {dll_status} by "
+                  f"design and is disclosed as such; the captured DLL and driver SHA-256 were "
+                  f"verified equal to the official release's x64 files, and both deployed files "
+                  f"are bound by the SHA-256 recorded below")
     note(f"windivert_package: version={version} (observed WinDivert64.sys {version_source_label}) "
          f"dll_sig={dll_status} sys_sig={sys_status} driver_signed={str(driver_signed).lower()} "
          f"signer='{signer}' dll_sha256={sha256(dll)} sys_sha256={sha256(sysf)}")
@@ -1120,6 +1161,14 @@ def main() -> int:
                      f"guest_reboot probe {after_reboot:.2f} ms"},
     ]
 
+    # R18: completeness also requires a usable endpoint observation and a running
+    # driver service, so an unobserved endpoint leg cannot be emitted as executed.
+    ep_ok = ("unavailable" not in ep_products.lower()
+             and "unverified" not in ep_products.lower()
+             and ("defender=true" in ep_products.lower()
+                  or ("av=[" in ep_products and "av=[]" not in ep_products)))
+    driver_ok = wdinfo["driver_status"] == "Running"
+
     vals = {
         "generation": profile.generation, "baseline": baseline, "degraded": degraded,
         "recovery": recovery, "stale": stale, "physical_leg": physical_leg,
@@ -1129,12 +1178,12 @@ def main() -> int:
         "version": wdinfo["version"], "version_source_label": wdinfo["version_source_label"],
         "provenance": wdinfo["provenance"],
         "degraded_relaunched": degraded_relaunched, "clear_isolated": clear_isolated,
-        # R11: completeness is derived from verified outcomes, not just the absence
-        # of --keep-vm. The agent-loss and reboot legs raise on failure before emit,
-        # so reaching here means they passed; the removal leg must additionally have
-        # a clean seam, a successful media.vm_remove, an absent VM and cleared
-        # profiles.
-        "capture_complete": (not args.keep_vm) and vm_removal_ok,
+        # R11/R18: completeness is derived from verified outcomes, not just the
+        # absence of --keep-vm. The agent-loss and reboot legs raise on failure before
+        # emit, so reaching here means they passed; the removal leg must additionally
+        # have a clean seam, a successful media.vm_remove, an absent VM and cleared
+        # profiles; and the endpoint observation must be usable with the driver running.
+        "capture_complete": ((not args.keep_vm) and vm_removal_ok and ep_ok and driver_ok),
         "vm_removal_ok": vm_removal_ok,
         "dll_sha256": wdinfo["dll_sha256"], "sys_sha256": wdinfo["sys_sha256"],
         "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],

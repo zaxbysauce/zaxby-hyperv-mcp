@@ -293,15 +293,26 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         pkg = ev.get("windivert_package")
         assert isinstance(pkg, dict) and pkg, (
             f"#{issue}: windivert_package must be a non-empty object")
-        assert pkg.get("driver_signed") is True or str(pkg.get("sys_signature", "")) == "Valid", (
-            f"#{issue}: windivert_package carries no valid Authenticode signature on any "
-            f"component (driver_signed={pkg.get('driver_signed')!r}, "
+        # R19: the signature fields must be CONSISTENT — the signed kernel driver must
+        # be both flagged and Authenticode Valid. An OR would let sys_signature flip
+        # to NotSigned while driver_signed stayed true.
+        assert pkg.get("driver_signed") is True and str(pkg.get("sys_signature", "")) == "Valid", (
+            f"#{issue}: windivert_package does not carry a consistent valid Authenticode "
+            f"signature on the signed kernel driver (driver_signed={pkg.get('driver_signed')!r}, "
             f"sys_signature={pkg.get('sys_signature')!r})")
         assert str(pkg.get("version", "")).strip(), (
             f"#{issue}: windivert_package.version is empty")
         assert "observed" in str(pkg.get("version_source", "")).lower(), (
             f"#{issue}: windivert_package.version_source must mark the version as observed, "
             f"got {pkg.get('version_source')!r}")
+        # R19: the provenance text and both component hashes must be present and the
+        # hashes must be real SHA-256 digests, so deleting them is caught.
+        assert str(pkg.get("provenance", "")).strip(), (
+            f"#{issue}: windivert_package.provenance is empty")
+        for h in ("dll_sha256", "sys_sha256"):
+            hv = str(pkg.get(h, ""))
+            assert len(hv) == 64 and all(c in "0123456789abcdef" for c in hv), (
+                f"#{issue}: windivert_package.{h} is not a SHA-256 hex digest: {hv!r}")
         for field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
             val = str(ev.get(field, "")).lower()
             assert "pass_through after" in val, (
@@ -309,13 +320,16 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             assert not any(bad in val for bad in ("unknown", "failed", "not observed",
                                                   "could not", "did not recover")), (
                 f"#{issue}: {field} reports a failed/unobserved leg: {ev.get(field)!r}")
-        # R15: the reboot leg must establish the reboot via a boot-identity change,
-        # not just a clean probe (a failed restart could still restore the path via
-        # lease expiry), so the record must carry the before/after boot identity.
-        rb = str(ev.get("pass_through_after_guest_reboot", "")).lower()
-        assert "boot identity" in rb, (
-            f"#{issue}: pass_through_after_guest_reboot does not establish a reboot via a "
-            f"boot-identity change: {ev.get('pass_through_after_guest_reboot')!r}")
+        # R15/R19: the reboot leg must establish the reboot via a boot-identity change
+        # — two ISO-8601 boot timestamps that ADVANCE — not just the words "boot
+        # identity" or a clean probe (a failed restart could still restore the path
+        # via lease expiry).
+        import re as _re
+        rb = str(ev.get("pass_through_after_guest_reboot", ""))
+        rb_ts = _re.findall(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", rb)
+        assert len(rb_ts) >= 2 and rb_ts[1] > rb_ts[0], (
+            f"#{issue}: pass_through_after_guest_reboot does not carry two advancing boot "
+            f"identities: {rb!r}")
         # Watchdog cleanup must be a real before/after: a present-before state and
         # an absent-after outcome. A bare "absent" that describes a failed or never
         # present before-state must not pass, and a NEGATED before-state that still
@@ -343,13 +357,18 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: vm_removal_cleanup negates the removal outcome: "
             f"{ev.get('vm_removal_cleanup')!r}")
         # R17: endpoint compatibility must be an OBSERVED success, not a bare truthy
-        # string. "not observed" must not pass the truthiness check alone.
+        # string. "not observed" must not pass the truthiness check alone, and a
+        # running driver service alone does not establish that endpoint protection was
+        # observed — an observed, enabled product must be recorded.
         ep = str(ev.get("endpoint_security_compat", "")).lower()
         assert "status=running" in ep, (
             f"#{issue}: endpoint_security_compat does not record the WinDivert driver service "
             f"observed running: {ev.get('endpoint_security_compat')!r}")
+        assert ("defender=true" in ep or ("av=[" in ep and "av=[]" not in ep)), (
+            f"#{issue}: endpoint_security_compat records no observed endpoint product: "
+            f"{ev.get('endpoint_security_compat')!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
-                                             "could not")), (
+                                             "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
             f"check: {ev.get('endpoint_security_compat')!r}")
         # R11: the emitted claims must be consistent with the observed fallback
@@ -478,6 +497,19 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={
             **pkg, "driver_signed": False, "sys_signature": "NotSigned"}), "issue #105 AC6")
+    # R19 signature-consistency guard: driver_signed true but sys_signature NotSigned
+    # fails on its own (the OR would have accepted it).
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, windivert_package={
+            **pkg, "driver_signed": True, "sys_signature": "NotSigned"}), "issue #105 AC6")
+    # R19 provenance guard: an empty provenance fails on its own.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, windivert_package={
+            **pkg, "provenance": ""}), "issue #105 AC6")
+    # R19 hash guard: a non-SHA-256 component hash fails on its own.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, windivert_package={
+            **pkg, "dll_sha256": "deadbeef"}), "issue #105 AC6")
     # Version guard: an empty version fails on its own.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={**pkg, "version": ""}),
@@ -500,6 +532,13 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
             ev, pass_through_after_guest_reboot="pass_through after guest reboot; probe clean"),
+            "issue #105 AC6")
+    # R19: a reboot record that says "boot identity" but carries no two advancing
+    # timestamps fails on its own.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, pass_through_after_guest_reboot="pass_through after guest reboot; boot identity "
+                                                "advanced (2026-01-01T00:00:00 -> 2026-01-01T00:00:00)"),
             "issue #105 AC6")
     # Watchdog guard: a before-state that was never present fails the before/after.
     with pytest.raises(AssertionError):
@@ -524,10 +563,16 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(
             ev, vm_removal_cleanup="media.vm_remove failed; status=removed not observed; "
                                    "VM not absent"), "issue #105 AC6")
-    # R17: an unobserved endpoint-compatibility record must fail on its own.
+    # R17: an unobserved endpoint-compatibility record must fail on its own, and a
+    # running driver service with no observed product must fail even though it keeps
+    # the running marker.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
             ev, endpoint_security_compat="not observed"), "issue #105 AC6")
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, endpoint_security_compat="status=running; endpoint protection unavailable"),
+            "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
