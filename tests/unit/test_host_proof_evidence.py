@@ -313,6 +313,14 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             hv = str(pkg.get(h, ""))
             assert len(hv) == 64 and all(c in "0123456789abcdef" for c in hv), (
                 f"#{issue}: windivert_package.{h} is not a SHA-256 hex digest: {hv!r}")
+        # R21: the structured component hashes must match the hashes recorded in the
+        # bound transcript, so a valid-but-different digest cannot contradict the record.
+        import re as _re21
+        tr = "\n".join(str(l) for l in ev.get("transcript", []))
+        for h in ("dll_sha256", "sys_sha256"):
+            m = _re21.search(h + r"=([0-9a-f]{64})", tr)
+            assert m and m.group(1) == str(pkg.get(h, "")), (
+                f"#{issue}: windivert_package.{h} does not match the bound transcript hash")
         for field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
             val = str(ev.get(field, "")).lower()
             assert "pass_through after" in val, (
@@ -364,8 +372,9 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         assert "status=running" in ep, (
             f"#{issue}: endpoint_security_compat does not record the WinDivert driver service "
             f"observed running: {ev.get('endpoint_security_compat')!r}")
-        assert ("defender=true" in ep or ("av=[" in ep and "av=[]" not in ep)), (
-            f"#{issue}: endpoint_security_compat records no observed endpoint product: "
+        assert "defender=true" in ep, (
+            f"#{issue}: endpoint_security_compat records no observed ACTIVE endpoint product "
+            f"(the protection must be observed enabled, not merely listed): "
             f"{ev.get('endpoint_security_compat')!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
                                              "could not", "unavailable")), (
@@ -510,6 +519,11 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={
             **pkg, "dll_sha256": "deadbeef"}), "issue #105 AC6")
+    # R21: a valid-but-different component hash fails on its own (the transcript still
+    # records the real hash, so the record would contradict itself).
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, windivert_package={
+            **pkg, "sys_sha256": "0" * 64}), "issue #105 AC6")
     # Version guard: an empty version fails on its own.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={**pkg, "version": ""}),
@@ -572,6 +586,12 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
             ev, endpoint_security_compat="status=running; endpoint protection unavailable"),
+            "issue #105 AC6")
+    # R22: a listed but DISABLED endpoint product must fail even though it keeps the
+    # running marker and a product name.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, endpoint_security_compat="status=running; av=[SomeAV] defender=False"),
             "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
