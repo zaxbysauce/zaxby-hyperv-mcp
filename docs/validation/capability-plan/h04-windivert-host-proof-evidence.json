@@ -7,7 +7,7 @@
   "generation": 1,
   "executed_at": "2026-12-31T09:43:13Z",
   "host": "Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct",
-  "topology": "guest-scoped windivert path windivert:guest:W11; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 loopback-TCP drop filter driven by netfault_agent.ps1",
+  "topology": "guest-scoped windivert path windivert:guest:913a4227-2c9f-4913-993d-eec8ad7beadd; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2.0 loopback-TCP drop filter driven by netfault_agent.ps1",
   "fixture": "in-guest netfault_agent.ps1 v2.2.0 + WinDivert 2.2.0 loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), signed-manifest gated, driven by build_service -> _GuestTransport",
   "metric": "guest-internal synthetic TCP round-trip latency through the diverted loopback path (ms)",
   "windivert_package": {
@@ -21,7 +21,7 @@
   "endpoint_security_compat": "WinDivert 2.2.0 kernel driver loaded and filtering alongside guest endpoint protection; apply/read/clear succeeded with no conflict",
   "pass_through_after_agent_loss": "pass_through after abrupt droploop termination; probe 18.27 ms (pre-loss 1509.23 ms)",
   "pass_through_after_guest_reboot": "pass_through after guest reboot; droploop and filter did not survive reboot; probe 18.43 ms",
-  "watchdog_cleanup": "watchdog scheduled task state after clear/pass-through: Ready (removed by the agent's pass-through path)",
+  "watchdog_cleanup": "watchdog scheduled task state after clear/pass-through: Ready (the agent's pass-through path removes the watchdog only once the state file reports not installed; the task itself remains registered)",
   "vm_removal_cleanup": "W11 removed (Remove-VM -Force); no guest state retained",
   "baseline_mean_ms": 11.47,
   "degraded_mean_ms": 1512.25,
