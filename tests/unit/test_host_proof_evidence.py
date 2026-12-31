@@ -120,6 +120,27 @@ _REQUIRED_LEGS = {
           "transcript": ["stale_clear_refusal", "cleared", "physical_guest_leg"]},
 }
 
+# R6 (#176): the physical guest leg must be a REAL attestation, and the full
+# AC1 evidence field set must be present. #176 reopens #105 AC6 precisely
+# because the earlier capture closed the criterion with a BLOCKED physical leg
+# (``guest_apply_blocked=...``) and none of the guest-lifecycle fields. These
+# fields are the seven AC1 evidence items minus the bounded effect (already
+# carried by the numeric coherence check) and the generation handover (already
+# carried by ``stale_clear_refusal``): signed-package provenance, endpoint
+# compatibility, pass-through after agent loss, pass-through after guest
+# reboot, watchdog cleanup and VM-removal cleanup. A blocked/placeholder leg or
+# any missing field fails, so a partial capture cannot close #176 again.
+_PHYSICAL_LEGS = {
+    176: {
+        "fields": ["windivert_package", "endpoint_security_compat",
+                   "pass_through_after_agent_loss",
+                   "pass_through_after_guest_reboot",
+                   "watchdog_cleanup", "vm_removal_cleanup"],
+        "transcript": ["windivert_package", "endpoint_security", "agent_loss",
+                       "guest_reboot", "watchdog", "vm_removal"],
+    },
+}
+
 
 def _doc(issue: int, stem: str) -> str:
     path = _DOCS / f"{stem}.md"
@@ -240,6 +261,23 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
     for sub in legs["transcript"]:
         assert sub.lower() in leg_blob, (
             f"#{issue}: transcript/claims do not record the {sub!r} leg")
+    # R6 (#176): the physical guest leg must be a real attestation (not a
+    # blocked/placeholder string), and the full AC1 field set must be present
+    # and recorded, so a partial capture cannot close the criterion.
+    phys = _PHYSICAL_LEGS.get(issue)
+    if phys:
+        leg = ev.get("physical_guest_leg")
+        assert isinstance(leg, str) and leg.strip(), (
+            f"#{issue}: {ev_stem}.json physical_guest_leg is missing")
+        assert "blocked" not in leg.lower() and "not_attempted" not in leg.lower(), (
+            f"#{issue}: {ev_stem}.json physical_guest_leg is not a real "
+            f"attestation: {leg!r}")
+        for field in phys["fields"]:
+            assert field in ev and ev[field] not in (None, "", False), (
+                f"#{issue}: {ev_stem}.json is missing physical-leg field {field!r}")
+        for sub in phys["transcript"]:
+            assert sub.lower() in leg_blob, (
+                f"#{issue}: transcript/claims do not record the {sub!r} leg")
 
 
 @pytest.mark.parametrize("issue,criterion,doc_stem,ev_stem", _PROOFS,
