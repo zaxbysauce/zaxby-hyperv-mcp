@@ -309,6 +309,13 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             assert not any(bad in val for bad in ("unknown", "failed", "not observed",
                                                   "could not", "did not recover")), (
                 f"#{issue}: {field} reports a failed/unobserved leg: {ev.get(field)!r}")
+        # R15: the reboot leg must establish the reboot via a boot-identity change,
+        # not just a clean probe (a failed restart could still restore the path via
+        # lease expiry), so the record must carry the before/after boot identity.
+        rb = str(ev.get("pass_through_after_guest_reboot", "")).lower()
+        assert "boot identity" in rb, (
+            f"#{issue}: pass_through_after_guest_reboot does not establish a reboot via a "
+            f"boot-identity change: {ev.get('pass_through_after_guest_reboot')!r}")
         # Watchdog cleanup must be a real before/after: a present-before state and
         # an absent-after outcome. A bare "absent" that describes a failed or never
         # present before-state must not pass, and a NEGATED before-state that still
@@ -327,6 +334,24 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         assert "media.vm_remove" in vm and "status=removed" in vm and "absent" in vm.lower(), (
             f"#{issue}: vm_removal_cleanup is not a real production removal (retained or "
             f"failed): {ev.get('vm_removal_cleanup')!r}")
+        # R17: a removal record that still contains the success markers but negates
+        # the outcome ("... failed; status=removed not observed; VM not absent") must
+        # not pass. Reject negated outcomes while allowing the legitimate seam
+        # "refused" (the seam refusal with the live fault before the clear).
+        assert not any(bad in vm.lower() for bad in ("failed", "not observed", "not absent",
+                                                     "unobserved", "could not")), (
+            f"#{issue}: vm_removal_cleanup negates the removal outcome: "
+            f"{ev.get('vm_removal_cleanup')!r}")
+        # R17: endpoint compatibility must be an OBSERVED success, not a bare truthy
+        # string. "not observed" must not pass the truthiness check alone.
+        ep = str(ev.get("endpoint_security_compat", "")).lower()
+        assert "status=running" in ep, (
+            f"#{issue}: endpoint_security_compat does not record the WinDivert driver service "
+            f"observed running: {ev.get('endpoint_security_compat')!r}")
+        assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
+                                             "could not")), (
+            f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
+            f"check: {ev.get('endpoint_security_compat')!r}")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.
@@ -470,6 +495,12 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(
             ev, pass_through_after_guest_reboot="guest reboot failed; not observed"),
             "issue #105 AC6")
+    # R15: a reboot record with a clean probe but no boot-identity change fails on
+    # its own (the pass-through/negation checks alone would accept it).
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, pass_through_after_guest_reboot="pass_through after guest reboot; probe clean"),
+            "issue #105 AC6")
     # Watchdog guard: a before-state that was never present fails the before/after.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
@@ -487,6 +518,16 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(
             ev, vm_removal_cleanup="W11 retained (--keep-vm); no removal claimed"),
             "issue #105 AC6")
+    # R17: a removal record that keeps the success markers but negates the outcome
+    # must fail on its own (the substring check alone would accept it).
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, vm_removal_cleanup="media.vm_remove failed; status=removed not observed; "
+                                   "VM not absent"), "issue #105 AC6")
+    # R17: an unobserved endpoint-compatibility record must fail on its own.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, endpoint_security_compat="not observed"), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")

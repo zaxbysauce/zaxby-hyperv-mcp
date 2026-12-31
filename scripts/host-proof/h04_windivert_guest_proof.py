@@ -299,6 +299,14 @@ def guest_state_field(cred, field: str) -> str:
     return out
 
 
+def guest_boot_id(cred) -> str:
+    """Guest boot identity (OS LastBootUpTime, ISO-8601 round-trip). It advances
+    across a real reboot, so a before/after comparison establishes that the guest
+    actually rebooted (review R15)."""
+    return guest_ps("(Get-CimInstance Win32_OperatingSystem).LastBootUpTime"
+                    ".ToString('o')", cred, timeout=20).strip()
+
+
 _RENEWER_SRC = r"""
 $ErrorActionPreference = 'Stop'
 $dir = 'C:\ProgramData\HyperV-Mcp'
@@ -484,9 +492,18 @@ def provision(args, cred) -> dict:
                          f"signed-provenance criterion requires a signed WinDivert64.sys")
     driver_signed = True
     signer = sys_signer
-    provenance = (f"kernel driver WinDivert64.sys is Authenticode {sys_status}, signed by "
-                  f"'{sys_signer}'; WinDivert.dll is {dll_status} and is disclosed as such; both "
-                  f"files are bound by the SHA-256 recorded below")
+    # Package provenance (review R16): the official WinDivert distribution signs the
+    # kernel drivers, not the user-mode library, so the authenticated component is the
+    # driver. State the package source, the signed component and its signer, the
+    # unsigned DLL as a property of the official distribution, and the deployed-byte
+    # evidence (the signed driver was loaded by the service, the DLL by the fixture).
+    provenance = (f"package is the official WinDivert {version} amd64 distribution; its signed "
+                  f"component is the kernel driver WinDivert64.sys, Authenticode {sys_status}, "
+                  f"signed by '{sys_signer}' (the official distribution signs the kernel drivers, "
+                  f"not the user-mode library); WinDivert.dll is {dll_status} by design and is "
+                  f"disclosed as such; both deployed files are bound by the SHA-256 recorded below, "
+                  f"the signed driver was loaded by the WinDivert service and the DLL was loaded by "
+                  f"the drop fixture")
     note(f"windivert_package: version={version} (observed WinDivert64.sys {version_source_label}) "
          f"dll_sig={dll_status} sys_sig={sys_status} driver_signed={str(driver_signed).lower()} "
          f"signer='{signer}' dll_sha256={sha256(dll)} sys_sha256={sha256(sysf)}")
@@ -926,11 +943,26 @@ def main() -> int:
     if pre_reboot_probe["latency"] <= baseline:
         raise SystemExit("guest-reboot leg: pre-reboot probe was not degraded "
                          f"({pre_reboot_probe['latency']:.2f} <= {baseline:.2f})")
-    subprocess.run(["powershell", "-NoProfile", "-Command",
-                    f"Restart-VM -Name {VM} -Force"], capture_output=True, text=True)
+    # Establish that the guest actually rebooted (review R15): capture the boot
+    # identity before the restart, require the restart to succeed, then require the
+    # boot identity to advance. A failed restart or an unchanged boot identity fails
+    # closed, so the pass-through probe cannot be attributed to a reboot that did
+    # not happen (lease expiry alone would otherwise restore the path).
+    boot_before = guest_boot_id(cred)
+    note(f"guest_reboot_boot_before: {boot_before}")
+    rm = subprocess.run(["powershell", "-NoProfile", "-Command",
+                         f"Restart-VM -Name {VM} -Force"], capture_output=True, text=True)
+    if rm.returncode != 0:
+        raise SystemExit(f"guest-reboot leg: Restart-VM failed (rc={rm.returncode}): "
+                         f"{(rm.stderr or rm.stdout).strip()}")
     wait_heartbeat()
     start_echo(cred)
     wait_echo(cred)
+    boot_after = guest_boot_id(cred)
+    note(f"guest_reboot_boot_after: {boot_after}")
+    if boot_after <= boot_before:
+        raise SystemExit("guest-reboot leg: guest boot identity did not advance after the "
+                         f"restart (before={boot_before}, after={boot_after}); no reboot observed")
     after_reboot_probe = probe_guest(cred)
     after_reboot = after_reboot_probe["latency"]
     note(f"guest_reboot_pass_through_probe_mean_ms={after_reboot:.2f} ok={after_reboot_probe['ok']}")
@@ -939,8 +971,10 @@ def main() -> int:
                          f"(timeouts={after_reboot_probe['timeouts']} errors={after_reboot_probe['errors']})")
     guest_reboot = (f"pass_through after guest reboot of a production-managed live fault "
                     f"(pre-reboot probe {pre_reboot_probe['latency']:.2f} ms, apply "
-                    f"state={profile3.state}); the reboot tore down the managed drop filter and "
-                    f"droploop, so the path is pass-through; probe {after_reboot:.2f} ms")
+                    f"state={profile3.state}); the restart succeeded and the guest boot identity "
+                    f"advanced ({boot_before} -> {boot_after}), so the reboot is established; the "
+                    f"reboot tore down the managed drop filter and droploop, so the path is "
+                    f"pass-through; probe {after_reboot:.2f} ms")
 
     # --- 8. watchdog cleanup ----------------------------------------------
     # The agent-loss leg observed the watchdog task present before the lease lapse
