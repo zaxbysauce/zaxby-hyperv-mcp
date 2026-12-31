@@ -324,9 +324,9 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: watchdog_cleanup before-state is negated, so it is not a real "
             f"present-before observation: {ev.get('watchdog_cleanup')!r}")
         vm = str(ev.get("vm_removal_cleanup", ""))
-        assert "Remove-VM exit=0" in vm and "absent" in vm.lower(), (
-            f"#{issue}: vm_removal_cleanup is not a real removal (retained or failed): "
-            f"{ev.get('vm_removal_cleanup')!r}")
+        assert "media.vm_remove" in vm and "status=removed" in vm and "absent" in vm.lower(), (
+            f"#{issue}: vm_removal_cleanup is not a real production removal (retained or "
+            f"failed): {ev.get('vm_removal_cleanup')!r}")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.

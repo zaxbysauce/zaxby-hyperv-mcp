@@ -5,9 +5,9 @@
   "status": "executed",
   "evidence_document": "h04-windivert-host-proof.md",
   "generation": 1,
-  "executed_at": "2026-12-31T21:00:40Z",
+  "executed_at": "2026-12-31T21:38:53Z",
   "host": "Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct",
-  "topology": "guest-scoped windivert path windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2 loopback-TCP drop filter driven by netfault_agent.ps1",
+  "topology": "guest-scoped windivert path windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert 2.2 loopback-TCP drop filter driven by netfault_agent.ps1",
   "fixture": "in-guest netfault_agent.ps1 v2.2.0 + WinDivert 2.2 loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), hash-pinned manifest gated, driven by build_service -> _GuestTransport",
   "metric": "guest-internal synthetic TCP round-trip latency through the diverted loopback path (ms)",
   "windivert_package": {
@@ -23,13 +23,13 @@
     "provenance": "kernel driver WinDivert64.sys is Authenticode Valid, signed by 'CN=Ars Nova Systems, O=Ars Nova Systems, L=NANTES, C=FR, SERIALNUMBER=539 259 416 00029, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.3=FR'; WinDivert.dll is NotSigned and is disclosed as such; both files are bound by the SHA-256 recorded below"
   },
   "endpoint_security_compat": "WinDivert 2.2 kernel driver service status=Running after sc.exe start; co-resident with guest endpoint protection observed as [av=[Windows Defender] fw=[] defender=True]; apply state readback=applied",
-  "pass_through_after_agent_loss": "pass_through after managed guest agent loss: the managing agent ceased maintaining the fault, orphaning its bounded lease while the drop filter was still installed (1 droploop process before, lease unexpired); the guest lease watchdog observed the orphaned lease with the filter live, tore the filter down via the signed fixture Clear (0 droploop processes after) and removed itself, so recovery was caused by the watchdog, not a manual filter kill; probe 18.53 ms (pre-loss 1509.92 ms with 7 connect timeouts); watchdog task present before (Ready), absent after",
-  "pass_through_after_guest_reboot": "pass_through after guest reboot of a production-managed live fault (pre-reboot probe 1511.46 ms, apply state=applied); the reboot tore down the managed drop filter and droploop, so the path is pass-through; probe 8.69 ms",
+  "pass_through_after_agent_loss": "pass_through after managed guest agent loss: a resident lease-maintaining agent was actively holding the bounded lease (lease_expires held at ~now+60 under a 600s hard TTL) and was then terminated (1 renewer process before, 0 after) while the drop filter was still installed (1 droploop process before); the lease then lapsed and the guest lease watchdog tore the filter down via the hash-pinned fixture Clear (0 droploop processes after) and removed itself, so recovery was caused by the watchdog after the agent loss, not a manual filter kill; probe 7.30 ms (pre-loss 1515.12 ms with 7 connect timeouts); watchdog task present before (Ready), absent after",
+  "pass_through_after_guest_reboot": "pass_through after guest reboot of a production-managed live fault (pre-reboot probe 1514.83 ms, apply state=applied); the reboot tore down the managed drop filter and droploop, so the path is pass-through; probe 24.14 ms",
   "watchdog_cleanup": "watchdog scheduled task cleanup: present before the agent-loss event (Ready), absent after the guest lease watchdog observed the orphaned state and removed itself in the agent-loss leg; still absent here, with no manual unregister in the agent-loss leg",
-  "vm_removal_cleanup": "W11 removal with a live production-managed fault present (apply state=applied, generation=4): the production cleanup seam media.vm_remove consults (agent_isolation.reconcile_before_remove) reported refused: cleanup provider reports 'pending' for f6d951e0-d837-448a-9a7e-6b7f7fba3aac: reconciliation must complete before deletion with the fault live, the fault was cleaned through the production clear (state=cleared), the seam then reported clean; Remove-VM exit=0, post-removal lookup=absent; host windivert profiles after removal [('windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac', 'cleared', 4)]; the disposable guest VHDX is the only retained artifact",
-  "baseline_mean_ms": 10.39,
-  "degraded_mean_ms": 1515.01,
-  "recovery_mean_ms": 13.35,
+  "vm_removal_cleanup": "W11 removal with a live production-managed fault present (apply state=applied, generation=4): the cleanup seam media.vm_remove consults reported refused: cleanup provider reports 'pending' for e19ea70a-7c24-4e43-8d32-f8620551e103: reconciliation must complete before deletion with the fault live, the fault was cleaned through the production clear (state=cleared), the seam then reported clean; the real media.vm_remove lifecycle returned ok=True status=removed and post-removal lookup=absent; host windivert profiles after removal [('windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103', 'cleared', 4)]; the disposable guest VHDX is the only retained artifact",
+  "baseline_mean_ms": 11.09,
+  "degraded_mean_ms": 1510.31,
+  "recovery_mean_ms": 11.49,
   "stale_clear_refusal": "NetworkFaultConflict",
   "degraded_relaunched": false,
   "clear_isolated": true,
@@ -38,19 +38,19 @@
   "claims": [
     {
       "fact": "A real bounded WinDivert 2.2 loopback-TCP divert template was applied to a real guest-scoped path through the NetworkFaultService windivert backend (real WinDivertAgentClient over the real _GuestTransport / PowerShell Direct), degrading the guest-internal synthetic TCP path.",
-      "observed": "apply state=applied, path=windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac, generation=1, pass_through=False"
+      "observed": "apply state=applied, path=windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103, generation=1, pass_through=False"
     },
     {
       "fact": "The drop filter installed by the applied template degraded the guest-internal path, so the path was not passed through while the fault was applied. The degraded leg is measured as connect timeouts, not as a slow round trip.",
-      "observed": "baseline mean 10.39 ms (ok=True) -> degraded mean 1515.01 ms with 7 connect timeouts (delta 1504.62 ms); degradation driven by the drop filter installed by the applied template"
+      "observed": "baseline mean 11.09 ms (ok=True) -> degraded mean 1510.31 ms with 7 connect timeouts (delta 1499.22 ms); degradation driven by the drop filter installed by the applied template"
     },
     {
       "fact": "Clear released the path and the guest-internal latency recovered toward baseline with a clean pass-through probe, attributed to the production clear itself: the isolated probe confirmed recovery with no fallback teardown. The service state readback is not the basis of the claim.",
-      "observed": "clear state=cleared, pass_through=True; recovery mean 13.35 ms (ok=True, timeouts=0); clear_isolated=True"
+      "observed": "clear state=cleared, pass_through=True; recovery mean 11.49 ms (ok=True, timeouts=0); clear_isolated=True"
     },
     {
       "fact": "The physical guest leg is real: the bounded fault was applied and removed inside W11 over PowerShell Direct, and pass-through held after managed guest agent loss and after a guest reboot.",
-      "observed": "physical_guest_leg=guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied; agent-loss probe 18.53 ms; guest_reboot probe 8.69 ms"
+      "observed": "physical_guest_leg=guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied; agent-loss probe 7.30 ms; guest_reboot probe 24.14 ms"
     }
   ],
   "transcript": [
@@ -65,36 +65,38 @@
     "echo_ready: 127.0.0.1:17001 accepting",
     "echo listener started",
     "production_construction: windivert_backend_wired transport=_GuestTransport",
-    "baseline_probe_mean_ms=10.39 ok=True timeouts=0 errors=0",
-    "applied: state=applied path=windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac gen=1 pass_through=False",
-    "status_after_apply: [{\"state\": \"applied\", \"path\": \"windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac\"}]",
-    "droploop_after_apply: alive pid 6352",
-    "degraded_probe_mean_ms=1515.01 ok=False timeouts=7 errors=0",
+    "baseline_probe_mean_ms=11.09 ok=True timeouts=0 errors=0",
+    "applied: state=applied path=windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103 gen=1 pass_through=False",
+    "status_after_apply: [{\"state\": \"applied\", \"path\": \"windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103\"}]",
+    "droploop_after_apply: alive pid 3012",
+    "degraded_probe_mean_ms=1510.31 ok=False timeouts=7 errors=0",
     "stale_clear_refusal: generation=0 -> NetworkFaultConflict",
     "cleared: state=cleared pass_through=True",
-    "recovery_probe_mean_ms=13.35 ok=True timeouts=0 errors=0 clear_isolated=True",
+    "recovery_probe_mean_ms=11.49 ok=True timeouts=0 errors=0 clear_isolated=True",
     "physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied",
-    "agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=90",
-    "agent_loss_pre_probe_mean_ms=1509.92 timeouts=7 errors=0",
+    "agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=600",
+    "agent_loss_pre_probe_mean_ms=1515.12 timeouts=7 errors=0",
     "agent_loss_watchdog_before: Ready",
-    "agent_loss_pre_state: droploop_procs=1 lease_expires=1798750421 now=1798750405",
-    "agent_loss_event: agent-lost (managing agent ceased lease renewal; drop filter left installed; lease orphaned)",
+    "agent_loss_pre_state: droploop_procs=1",
+    "agent_loss_renewer: procs=1 lease_expires=1798752667 now=1798752618",
+    "agent_loss_event: resident lease-maintaining agent terminated (renewer procs before=1, after=0); drop filter left installed; lease no longer renewed",
     "agent_loss_watchdog_after: absent droploop_procs_after=0",
-    "agent_loss_pass_through_probe_mean_ms=18.53 ok=True",
+    "agent_loss_pass_through_probe_mean_ms=7.30 ok=True",
     "guest_reboot_reapply: state=applied gen=3 pass_through=False",
-    "guest_reboot_pre_probe_mean_ms=1511.46 ok=False timeouts=7",
+    "guest_reboot_pre_probe_mean_ms=1514.83 ok=False timeouts=7",
     "heartbeat: OK",
     "echo_listener: up",
     "echo_ready: 127.0.0.1:17001 accepting",
-    "guest_reboot_pass_through_probe_mean_ms=8.69 ok=True",
+    "guest_reboot_pass_through_probe_mean_ms=24.14 ok=True",
     "watchdog_task_state=absent",
     "endpoint_products_observed: av=[Windows Defender] fw=[] defender=True",
     "vm_removal_pre_fault: state=applied gen=4 pass_through=False",
-    "vm_removal_host_profiles_before: [('windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac', 'applied', 4)]",
-    "vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for f6d951e0-d837-448a-9a7e-6b7f7fba3aac: reconciliation must complete before deletion",
+    "vm_removal_host_profiles_before: [('windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103', 'applied', 4)]",
+    "vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for e19ea70a-7c24-4e43-8d32-f8620551e103: reconciliation must complete before deletion",
     "vm_removal_clear: state=cleared pass_through=True",
     "vm_removal_seam_after_clear: clean",
-    "vm_removal_host_profiles_after: [('windivert:guest:f6d951e0-d837-448a-9a7e-6b7f7fba3aac', 'cleared', 4)]",
-    "vm_removal_cleanup=exit0_lookup=absent"
+    "vm_removal_media_vm_remove: ok=True status=removed lookup=absent",
+    "vm_removal_host_profiles_after: [('windivert:guest:e19ea70a-7c24-4e43-8d32-f8620551e103', 'cleared', 4)]",
+    "vm_removal_cleanup=vm_remove_ok=true_lookup=absent"
   ]
 }

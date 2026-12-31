@@ -84,6 +84,9 @@ def _cfg(state_db: str):
     cfg = Config(allowed_vm_patterns=["*"], state_db_path=state_db)
     cfg.destructive.network_fault = True
     cfg.destructive.elevated_exec = True
+    # R9: the VM-removal leg drives the real media.vm_remove lifecycle, which
+    # gates on the vm_remove destructive category.
+    cfg.destructive.vm_remove = True
     return cfg
 
 
@@ -294,6 +297,48 @@ def guest_state_field(cred, field: str) -> str:
         f"(Get-Content -Raw '{GUEST_DIR}\\network-fault-state.json')).{field} }} "
         f"else {{ '' }}", cred, timeout=20).strip()
     return out
+
+
+_RENEWER_SRC = r"""
+$ErrorActionPreference = 'Stop'
+$dir = 'C:\ProgramData\HyperV-Mcp'
+# Resident lease-maintaining agent: renews the managed fault's bounded lease by
+# invoking the guest agent's read_filter every 15s. Terminating this process is
+# the agent-loss event; the guest lease watchdog then recovers (review R7).
+while ($true) {
+  try { & "$dir\netfault_agent.ps1" -Method read_filter -Payload '{"ttl_s":60}' | Out-Null } catch {}
+  Start-Sleep -Seconds 15
+}
+"""
+
+
+def start_renewer(cred) -> None:
+    """Push and launch the resident lease-maintaining agent in the guest."""
+    guest_ps(f"[IO.File]::WriteAllBytes('{GUEST_DIR}\\renewer.ps1',"
+             f"[Convert]::FromBase64String('{b64s(_RENEWER_SRC)}'))", cred)
+    guest_ps(f"Remove-Item '{GUEST_DIR}\\renewer.ps1.log' -ErrorAction SilentlyContinue", cred)
+    launch_detached("renewer.ps1")
+    time.sleep(3)
+
+
+def renewer_count(cred) -> int:
+    """Number of live guest lease-maintaining (renewer) processes."""
+    out = guest_ps("(Get-CimInstance Win32_Process | "
+                   "Where-Object { $_.CommandLine -match 'renewer' } | "
+                   "Measure-Object).Count", cred, timeout=20).strip()
+    try:
+        return int(out)
+    except ValueError:
+        return -1
+
+
+def kill_renewer(cred) -> None:
+    """Terminate the resident lease-maintaining agent (the agent-loss event)."""
+    guest_ps("Get-CimInstance Win32_Process | "
+             "Where-Object { $_.CommandLine -match 'renewer' } | "
+             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
+             "'renewer-terminated'", cred)
+    time.sleep(1)
 
 
 def _fixture_script() -> str:
@@ -760,22 +805,23 @@ def main() -> int:
     note(f"physical_guest_leg: {physical_leg}")
 
     # --- 6. managed agent loss -> pass-through (lease-watchdog recovery) ----
-    # Re-apply through the production path with a bounded lease. Confirm the
-    # managed fault (applied + degraded + watchdog present + drop filter live).
-    # Then record a CONCRETE agent-loss event: the managing agent ceases
-    # maintaining the fault, so its bounded lease is orphaned while the drop
-    # filter is STILL INSTALLED. The guest lease watchdog is then the only thing
-    # that can restore pass-through: it observes the orphaned lease with the
-    # filter live, tears the filter down via the signed fixture Clear, and removes
-    # itself. The drop filter is NOT terminated by hand here, so the recovery is
-    # attributable to the watchdog, not to a manual filter kill (review R7; AC
-    # requires pass-through after agent loss).
+    # Re-apply through the production path with a LONG hard TTL (ttl_s=600) so the
+    # absolute TTL is far away and a resident lease-maintaining agent can
+    # meaningfully hold the lease. Confirm the managed fault (applied + degraded +
+    # watchdog present + drop filter live). Then start a resident lease-maintaining
+    # agent in the guest that renews the bounded lease via read_filter; observe the
+    # lease being actively held. Then perform a CONCRETE agent-loss event: terminate
+    # that resident agent. The lease then lapses and the guest lease watchdog is the
+    # only thing that restores pass-through: it tears the filter down via the
+    # hash-pinned fixture Clear and removes itself. The drop filter is NOT terminated
+    # by hand here, so the recovery is attributable to the watchdog, not to a manual
+    # filter kill (review R7; AC requires pass-through after agent loss).
     reset_fault_state(cred, service, profile.path_key)
     profile2 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
                                           {"template_id": TEMPLATE_ID},
-                                          confirm=True, ttl_s=90))
+                                          confirm=True, ttl_s=600))
     note(f"agent_loss_reapply: state={profile2.state} gen={profile2.generation} "
-         f"pass_through={profile2.effective.get('pass_through')} ttl_s=90")
+         f"pass_through={profile2.effective.get('pass_through')} ttl_s=600")
     if profile2.state != "applied":
         raise SystemExit(f"agent-loss re-apply did not reach a managed applied fault: "
                          f"{profile2.state}")
@@ -791,51 +837,71 @@ def main() -> int:
     note(f"agent_loss_watchdog_before: {wd_before or 'absent'}")
     if not wd_before:
         raise SystemExit("agent-loss leg: the lease watchdog was not registered by the managed apply")
-    # The drop filter must be live at the moment of loss, and the lease must be
-    # unexpired, so the loss is an orphaned lease rather than an already-expired one.
+    # The drop filter must be live at the moment of loss.
     drop_before = droploop_count(cred)
-    lease_exp = guest_state_field(cred, "lease_expires")
-    note(f"agent_loss_pre_state: droploop_procs={drop_before} lease_expires={lease_exp} "
-         f"now={int(time.time())}")
+    note(f"agent_loss_pre_state: droploop_procs={drop_before}")
     if drop_before < 1:
         raise SystemExit("agent-loss leg: the drop filter was not live before the loss event")
-    # Concrete loss event: the managing agent ceases maintaining the fault, so the
-    # bounded lease is orphaned. The drop filter is left installed.
-    guest_ps("'agent-lost (managing agent ceased lease renewal; drop filter left installed)'", cred)
-    note("agent_loss_event: agent-lost (managing agent ceased lease renewal; "
-         "drop filter left installed; lease orphaned)")
-    # The guest lease watchdog now observes the orphaned lease with the filter
-    # live; it tears the filter down via the signed fixture Clear and removes
-    # itself. Await that, and observe the filter being torn down.
-    deadline = time.time() + 180
+    # Start the resident lease-maintaining agent and observe it actively holding the
+    # lease (lease_expires drops from the far hard TTL to ~now+60).
+    start_renewer(cred)
+    time.sleep(20)
+    renewer_alive = renewer_count(cred)
+    lease_held = guest_state_field(cred, "lease_expires")
+    now_held = int(time.time())
+    note(f"agent_loss_renewer: procs={renewer_alive} lease_expires={lease_held} now={now_held}")
+    if renewer_alive < 1:
+        raise SystemExit("agent-loss leg: the resident lease-maintaining agent did not start")
+    try:
+        lease_held_i = int(lease_held)
+    except ValueError:
+        lease_held_i = 0
+    if not (now_held < lease_held_i < now_held + 300):
+        raise SystemExit("agent-loss leg: the resident agent was not actively holding the lease "
+                         f"(lease_expires={lease_held}, now={now_held})")
+    # CONCRETE agent-loss event: terminate the resident lease-maintaining agent.
+    kill_renewer(cred)
+    renewer_gone = renewer_count(cred)
+    note(f"agent_loss_event: resident lease-maintaining agent terminated "
+         f"(renewer procs before={renewer_alive}, after={renewer_gone}); drop filter left "
+         f"installed; lease no longer renewed")
+    if renewer_gone != 0:
+        raise SystemExit("agent-loss leg: the resident lease-maintaining agent was not terminated")
+    # The lease now lapses ~60s after the last renewal; the guest lease watchdog
+    # observes the lapsed lease with the filter live, tears the filter down via the
+    # hash-pinned fixture Clear, and removes itself. Await that.
+    deadline = time.time() + 200
     wd_after = wd_before
     drop_after = drop_before
     while time.time() < deadline:
         wd_after = watchdog_state(cred)
         drop_after = droploop_count(cred)
-        if not wd_after and drop_after < 1:
+        if not wd_after and drop_after == 0:
             break
         time.sleep(8)
     note(f"agent_loss_watchdog_after: {wd_after or 'absent'} droploop_procs_after={drop_after}")
     if wd_after:
         raise SystemExit("agent-loss leg: the lease watchdog did not self-remove after the loss event")
-    if drop_after >= 1:
-        raise SystemExit("agent-loss leg: the drop filter was not torn down by the watchdog")
+    if drop_after != 0:
+        raise SystemExit("agent-loss leg: the drop filter was not torn down by the watchdog "
+                         f"(droploop procs={drop_after})")
     after_loss_probe = probe_guest(cred)
     after_loss = after_loss_probe["latency"]
     note(f"agent_loss_pass_through_probe_mean_ms={after_loss:.2f} ok={after_loss_probe['ok']}")
     if not after_loss_probe["ok"]:
         raise SystemExit("agent-loss leg did not return to a clean pass-through "
                          f"(timeouts={after_loss_probe['timeouts']} errors={after_loss_probe['errors']})")
-    agent_loss = (f"pass_through after managed guest agent loss: the managing agent ceased "
-                  f"maintaining the fault, orphaning its bounded lease while the drop filter "
-                  f"was still installed ({drop_before} droploop process before, lease "
-                  f"unexpired); the guest lease watchdog observed the orphaned lease with the "
-                  f"filter live, tore the filter down via the signed fixture Clear "
-                  f"({drop_after} droploop processes after) and removed itself, so recovery was "
-                  f"caused by the watchdog, not a manual filter kill; probe {after_loss:.2f} ms "
-                  f"(pre-loss {degraded2:.2f} ms with {degraded2_probe['timeouts']} connect "
-                  f"timeouts); watchdog task present before ({wd_before}), absent after")
+    agent_loss = (f"pass_through after managed guest agent loss: a resident lease-maintaining "
+                  f"agent was actively holding the bounded lease (lease_expires held at ~now+60 "
+                  f"under a 600s hard TTL) and was then terminated ({renewer_alive} renewer "
+                  f"process before, {renewer_gone} after) while the drop filter was still "
+                  f"installed ({drop_before} droploop process before); the lease then lapsed and "
+                  f"the guest lease watchdog tore the filter down via the hash-pinned fixture "
+                  f"Clear ({drop_after} droploop processes after) and removed itself, so recovery "
+                  f"was caused by the watchdog after the agent loss, not a manual filter kill; "
+                  f"probe {after_loss:.2f} ms (pre-loss {degraded2:.2f} ms with "
+                  f"{degraded2_probe['timeouts']} connect timeouts); watchdog task present before "
+                  f"({wd_before}), absent after")
 
     # --- 7. guest reboot -> pass-through (production-managed fault) ---------
     # Apply a fresh production-managed fault and confirm it is live, then reboot and
@@ -900,14 +966,14 @@ def main() -> int:
     ep_products = endpoint_products(cred)
     note(f"endpoint_products_observed: {ep_products}")
 
-    # --- 9. VM removal -> cleanup (production cleanup seam exercised) -------
-    # Re-apply a production-managed fault so the removal has cleanup to perform,
-    # then exercise the SAME cleanup seam media.vm_remove consults before
-    # deletion (agent_isolation.reconcile_before_remove, media.py:391), record its
-    # verdict and the host profile state, remove the VM, and record the
-    # post-removal host profile state and the retained guest-state disposition
-    # (review R9). VM absence alone proves neither profile reconciliation nor
-    # cleanup of retained guest state, so both are recorded.
+    # --- 9. VM removal -> cleanup (production removal lifecycle) ------------
+    # Re-apply a production-managed fault so the removal has cleanup to perform.
+    # Consult the cleanup seam media.vm_remove consults with the live fault (a fresh
+    # live fault has no prior generation to reconcile against, so it reports pending
+    # and media.vm_remove would refuse). Clean the fault through the production
+    # clear, then drive the REAL media.vm_remove lifecycle (which re-consults the
+    # seam and removes the VM), and record the removal result, the post-removal host
+    # profile state, and the retained guest-state disposition (review R9).
     if not args.keep_vm:
         reset_fault_state(cred, service, profile.path_key)
         profile4 = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
@@ -919,7 +985,7 @@ def main() -> int:
             raise SystemExit(f"VM-removal leg re-apply did not reach a managed applied fault: "
                              f"{profile4.state}")
         # Host profile state before removal (a live managed fault is present).
-        from hyperv_mcp import agent_isolation
+        from hyperv_mcp import agent_isolation, media
         pre_profiles = [(p.path_key, p.state, p.generation)
                         for p in service.status() if p.backend_id == "windivert"]
         note(f"vm_removal_host_profiles_before: {pre_profiles}")
@@ -931,52 +997,53 @@ def main() -> int:
             except agent_isolation.CleanupRefusal as exc:
                 return f"refused: {exc}"
 
-        # Consult the production cleanup seam that media.vm_remove consults, with
-        # the live fault present. A fresh live fault has no prior generation to
-        # reconcile against, so the seam reports pending and media.vm_remove would
-        # refuse; the fault is therefore cleaned through the production clear and
-        # the seam re-consulted until it reports clean.
+        # The seam with the live fault present: media.vm_remove would refuse.
         seam_before = reconcile_verdict()
         note(f"vm_removal_seam_with_fault: {seam_before}")
+        # Clean the fault through the production clear so the removal lifecycle can
+        # proceed; media.vm_remove re-consults the seam and must see it clean.
         cleared4 = service.clear(backend_id="windivert", path_key=profile4.path_key,
                                  owner=OWNER, generation=profile4.generation, confirm=True)
         note(f"vm_removal_clear: state={cleared4.state} "
              f"pass_through={cleared4.effective.get('pass_through')}")
         seam_after = reconcile_verdict()
         note(f"vm_removal_seam_after_clear: {seam_after}")
-        # Stop first, then remove with a retry; a just-rebooted guest can refuse
-        # an immediate Remove-VM -Force.
-        rm_rc, gone = 1, "unknown"
-        for attempt in range(3):
-            subprocess.run(["powershell", "-NoProfile", "-Command",
-                            f"Stop-VM -Name {VM} -Force -ErrorAction SilentlyContinue"],
-                           capture_output=True, text=True)
-            rm = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                 f"Remove-VM -Name {VM} -Force"],
-                                capture_output=True, text=True)
-            rm_rc = rm.returncode
-            gone = subprocess.run(["powershell", "-NoProfile", "-Command",
-                                   f"if (Get-VM -Name {VM} -ErrorAction SilentlyContinue) {{'present'}} "
-                                   f"else {{'absent'}}"],
-                                  capture_output=True, text=True).stdout.strip()
-            if gone == "absent":
-                break
-            time.sleep(3)
+        # media.vm_remove requires state Off; stop the guest first.
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        f"Stop-VM -Name {VM} -Force -ErrorAction SilentlyContinue"],
+                       capture_output=True, text=True)
+        time.sleep(3)
+        # Drive the REAL production removal lifecycle.
+        try:
+            rm_out = media.vm_remove(_cfg(state_db), vm_name=VM, delete_disks=False,
+                                     confirm=True)
+            rm_ok = bool(rm_out.get("ok")) and rm_out.get("status") == "removed"
+            rm_detail = f"ok={rm_out.get('ok')} status={rm_out.get('status')}"
+        except Exception as exc:
+            rm_ok = False
+            rm_detail = f"raised {type(exc).__name__}: {exc}"
+        gone = subprocess.run(["powershell", "-NoProfile", "-Command",
+                               f"if (Get-VM -Name {VM} -ErrorAction SilentlyContinue) {{'present'}} "
+                               f"else {{'absent'}}"],
+                              capture_output=True, text=True).stdout.strip()
+        note(f"vm_removal_media_vm_remove: {rm_detail} lookup={gone or 'unknown'}")
         # Host profile state after removal + retained guest-state disposition.
         post_profiles = [(p.path_key, p.state, p.generation)
                          for p in service.status() if p.backend_id == "windivert"]
         note(f"vm_removal_host_profiles_after: {post_profiles}")
+        vm_removal_ok = rm_ok and gone == "absent" and seam_after == "clean" and \
+            all(p[1] == "cleared" for p in post_profiles)
         vm_removal = (f"W11 removal with a live production-managed fault present (apply "
-                      f"state={profile4.state}, generation={profile4.generation}): the "
-                      f"production cleanup seam media.vm_remove consults "
-                      f"(agent_isolation.reconcile_before_remove) reported {seam_before} with "
-                      f"the fault live, the fault was cleaned through the production clear "
-                      f"(state={cleared4.state}), the seam then reported {seam_after}; "
-                      f"Remove-VM exit={rm_rc}, post-removal lookup={gone or 'unknown'}; host "
-                      f"windivert profiles after removal {post_profiles}; the disposable guest "
-                      f"VHDX is the only retained artifact")
-        note(f"vm_removal_cleanup=exit{rm_rc}_lookup={gone or 'unknown'}")
+                      f"state={profile4.state}, generation={profile4.generation}): the cleanup "
+                      f"seam media.vm_remove consults reported {seam_before} with the fault live, "
+                      f"the fault was cleaned through the production clear (state="
+                      f"{cleared4.state}), the seam then reported {seam_after}; the real "
+                      f"media.vm_remove lifecycle returned {rm_detail} and post-removal lookup="
+                      f"{gone or 'unknown'}; host windivert profiles after removal "
+                      f"{post_profiles}; the disposable guest VHDX is the only retained artifact")
+        note(f"vm_removal_cleanup=vm_remove_ok={str(rm_ok).lower()}_lookup={gone or 'unknown'}")
     else:
+        vm_removal_ok = False
         vm_removal = "W11 retained (--keep-vm); no removal claimed"
         note("vm_removal_cleanup=retained")
 
@@ -1028,9 +1095,13 @@ def main() -> int:
         "version": wdinfo["version"], "version_source_label": wdinfo["version_source_label"],
         "provenance": wdinfo["provenance"],
         "degraded_relaunched": degraded_relaunched, "clear_isolated": clear_isolated,
-        # R11: the capture is complete only when every required leg ran. A failed
-        # leg raises before emit, so the only partial case is --keep-vm.
-        "capture_complete": not args.keep_vm,
+        # R11: completeness is derived from verified outcomes, not just the absence
+        # of --keep-vm. The agent-loss and reboot legs raise on failure before emit,
+        # so reaching here means they passed; the removal leg must additionally have
+        # a clean seam, a successful media.vm_remove, an absent VM and cleared
+        # profiles.
+        "capture_complete": (not args.keep_vm) and vm_removal_ok,
+        "vm_removal_ok": vm_removal_ok,
         "dll_sha256": wdinfo["dll_sha256"], "sys_sha256": wdinfo["sys_sha256"],
         "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],
         "dll_status": wdinfo["dll_status"], "sys_status": wdinfo["sys_status"],
