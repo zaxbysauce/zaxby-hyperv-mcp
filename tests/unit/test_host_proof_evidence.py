@@ -440,15 +440,24 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
                 f"#{issue}: expected exactly one loop_script_binding record for "
                 f"{name}, got {len(records)}")
             rec = records[0]
-            ghs = re.findall(r"\bguest_sha256=([0-9a-f]{64})", rec)
-            shs = re.findall(r"\bsource_sha256=([0-9a-f]{64})", rec)
-            assert len(ghs) == 1 and len(shs) == 1, (
+            # R30: parse ALL guest/source hash FIELDS by key (not just valid 64-hex
+            # matches), require exactly one of each, and validate each complete token
+            # as exactly 64 lowercase hex, so an appended malformed token or an
+            # over-long value cannot hide behind a valid match.
+            gfields = re.findall(r"\bguest_sha256=(\S+)", rec)
+            sfields = re.findall(r"\bsource_sha256=(\S+)", rec)
+            assert len(gfields) == 1 and len(sfields) == 1, (
                 f"#{issue}: {name} binding must carry exactly one guest and one source "
-                f"hash: {rec!r}")
-            assert ghs[0] == shs[0], (
-                f"#{issue}: {name} guest hash != source hash: {ghs[0]} vs {shs[0]}")
+                f"hash field: {rec!r}")
+            gh, sh = gfields[0], sfields[0]
+            assert re.fullmatch(r"[0-9a-f]{64}", gh), (
+                f"#{issue}: {name} guest hash is not 64 lowercase hex: {gh!r}")
+            assert re.fullmatch(r"[0-9a-f]{64}", sh), (
+                f"#{issue}: {name} source hash is not 64 lowercase hex: {sh!r}")
+            assert gh == sh, (
+                f"#{issue}: {name} guest hash != source hash: {gh} vs {sh}")
             src_bytes = (_REPO / rel).read_bytes().replace(b"\r\n", b"\n")
-            assert _hl28.sha256(src_bytes).hexdigest() == shs[0], (
+            assert _hl28.sha256(src_bytes).hexdigest() == sh, (
                 f"#{issue}: {name} source hash does not match the committed repo source")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
@@ -768,6 +777,27 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr8.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr8), "issue #105 AC6")
+    # R30: a malformed guest hash field appended to the valid binding must fail (the
+    # record then carries two guest hash fields, one invalid).
+    bad_tr9 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("loop_script_binding: droploop.ps1 "):
+            s = s + " guest_sha256=invalid"
+        bad_tr9.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr9), "issue #105 AC6")
+    # R30: an over-long (65-char) guest hash must fail the exactly-64-hex check.
+    import re as _re30
+    bad_tr10 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("loop_script_binding: droploop.ps1 "):
+            s = _re30.sub(r"guest_sha256=[0-9a-f]{64}",
+                          "guest_sha256=" + "a" * 65, s, count=1)
+        bad_tr10.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr10), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
