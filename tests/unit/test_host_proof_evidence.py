@@ -1128,17 +1128,20 @@ def test_h04_parser_rejects_abbreviated_password_options():
 
 
 def test_h04_legacy_status_claims_executed_only_on_applied_leg():
-    """M3/R40: the legacy h04 CLI status conditional must claim executed only when
-    the physical-guest leg applied (guest_apply=ok) and blocked otherwise, so a
-    blocked leg can never be mistaken for a completed host proof. Mutant: invert
-    the condition or always return executed."""
+    """M3/R40/R42-1: the legacy h04 CLI status conditional must claim executed only
+    when the physical-guest leg applied (guest_apply=ok) AND the complete capture
+    ran (capture_complete). A blocked leg, or a partial local measurement that
+    omitted the physical lifecycle legs, must be blocked. Mutants: invert the
+    condition, always return executed, or drop the capture_complete gate."""
     import importlib.util
     rhp_path = _REPO / "scripts" / "host-proof" / "run_host_proof.py"
     spec = importlib.util.spec_from_file_location("run_host_proof", rhp_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     status = mod._h04_legacy_status
-    assert status("guest_apply=ok") == "executed"
-    assert status("blocked") == "blocked"
-    assert status("guest_apply=error") == "blocked"
-    assert status("") == "blocked"
+    assert status("guest_apply=ok", True) == "executed"
+    # R42-1: a successful apply alone is NOT enough; the capture must be complete.
+    assert status("guest_apply=ok", False) == "blocked"
+    assert status("blocked", True) == "blocked"
+    assert status("guest_apply=error", True) == "blocked"
+    assert status("", True) == "blocked"

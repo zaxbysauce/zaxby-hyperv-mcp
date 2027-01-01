@@ -34,11 +34,13 @@ TRANSCRIPT_DIR = REPO / "docs" / "validation" / "transcripts"
 OWNER = "hostproof-173-176"
 
 
-def _h04_legacy_status(physical_guest_leg: str) -> str:
-    # R40: the legacy h04 CLI claims status=executed only when the physical-guest
-    # leg actually applied (guest_apply=ok). A blocked leg must never be mistaken
-    # for a completed host proof.
-    return "executed" if physical_guest_leg == "guest_apply=ok" else "blocked"
+def _h04_legacy_status(physical_guest_leg: str, capture_complete: bool) -> str:
+    # R40/R42-1: the legacy h04 CLI claims status=executed only when the
+    # physical-guest leg actually applied (guest_apply=ok) AND the complete
+    # required h04 capture ran. A blocked leg, or a partial local measurement
+    # that omitted the physical lifecycle legs, must never be mistaken for a
+    # completed host proof.
+    return "executed" if (physical_guest_leg == "guest_apply=ok" and capture_complete) else "blocked"
 
 
 def _write_config(name: str, cfg: dict) -> Path:
@@ -956,15 +958,23 @@ def proof_h04() -> dict:
         {"fact": "The production construction path (build_service -> WinDivertBackend over _GuestTransport) is wired, and the physical-guest apply is attempted and blocked by the environment (no provisioned guest credential); the agent command contract is therefore exercised against a real local guest-agent stand-in that mirrors netfault_agent.ps1.",
          "observed": f"production_construction={production_construction}; physical_guest_leg={physical_guest_leg}"},
     ]
+    # R42-1: the legacy h04 CLI is a LOCAL control-contract measurement. It runs
+    # the bounded effect and the generation handover against a local guest-agent
+    # stand-in, but it does NOT run the physical lifecycle legs (pass-through
+    # after agent loss, pass-through after guest reboot, watchdog cleanup,
+    # VM-removal cleanup) that a complete h04 host proof requires. So this path
+    # can never claim status=executed, even when the physical apply succeeds.
+    capture_complete = False
     evidence = {
         "proof": "h04-windivert-host-proof",
         "issue": 176,
         "criterion": "issue #105 AC6",
-        # R40: the physical-guest leg is the canonical h04 axis. When it is
-        # blocked (no provisioned guest credential) this legacy CLI must not
-        # claim status=executed; record the blocked leg instead so a blocked
-        # physical path can never be mistaken for a completed host proof.
-        "status": _h04_legacy_status(physical_guest_leg),
+        # R40/R42-1: the physical-guest leg is the canonical h04 axis. When it is
+        # blocked (no provisioned guest credential), or when this local path has
+        # not run the complete capture, this legacy CLI must not claim
+        # status=executed; record the blocked leg instead so a partial or blocked
+        # path can never be mistaken for a completed host proof.
+        "status": _h04_legacy_status(physical_guest_leg, capture_complete),
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": profile.generation,
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1029,6 +1039,17 @@ def main() -> int:
         evidence = {"h01": proof_h01, "h02": proof_h02, "h03": proof_h03, "h04": proof_h04}[args.proof]()
         stem = evidence["proof"]
         ev_path = EVIDENCE_DIR / f"{stem}-evidence.json"
+        # R42-1: a partial legacy run must not replace a completed physical
+        # capture. If the h04 target already records a complete execution,
+        # preserve it instead of overwriting with this (local) result.
+        if args.proof == "h04" and ev_path.exists():
+            try:
+                _existing = json.loads(ev_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                _existing = None
+            if isinstance(_existing, dict) and _existing.get("status") == "executed":
+                print(f"preserving completed h04 capture at {ev_path}; legacy run not written")
+                return 0
         ev_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
         tr_path = TRANSCRIPT_DIR / f"{stem}.txt"
         tr_path.write_text("\n".join(evidence["transcript"]) + "\n", encoding="utf-8")
