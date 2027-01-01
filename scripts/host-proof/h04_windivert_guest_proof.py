@@ -832,13 +832,21 @@ Evidence: docs/validation/capability-plan/h04-windivert-host-proof-evidence.json
     note("evidence emitted: doc + evidence json + bound transcript")
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+def _build_parser() -> argparse.ArgumentParser:
+    # R44: allow_abbrev=False so the accepted password-option spellings agree
+    # with redact_invocation, which only redacts the full --password /
+    # --password= forms. Without it, argparse's default long-option abbreviation
+    # would let --pass / --pass= resolve to --password and leak the value.
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--user", default=os.environ.get("H04_GUEST_USER", "Administrator"))
     ap.add_argument("--password", default=os.environ.get("H04_GUEST_PASSWORD", ""))
     ap.add_argument("--windivert-dir", default="")
     ap.add_argument("--keep-vm", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
     if not args.password:
         raise SystemExit("no guest password (pass --password or set H04_GUEST_PASSWORD)")
     if not args.windivert_dir:

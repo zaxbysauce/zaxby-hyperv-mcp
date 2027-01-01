@@ -1103,3 +1103,25 @@ def test_h04_invocation_redaction_covers_repeated_and_mixed_forms():
     assert redact(["prog", "--windivert-dir", "D:\\x"]) == "prog --windivert-dir D:\\x"
     # Trailing --password with no value is left intact (argparse would reject).
     assert redact(["prog", "--password"]) == "prog --password"
+
+
+def test_h04_parser_rejects_abbreviated_password_options():
+    """R44: the parser must reject abbreviated password options so the accepted
+    spellings agree with redact_invocation (which redacts only the full
+    --password / --password= forms)."""
+    import importlib.util
+    gen_path = _REPO / "scripts" / "host-proof" / "h04_windivert_guest_proof.py"
+    spec = importlib.util.spec_from_file_location("h04_windivert_guest_proof", gen_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    ap = mod._build_parser()
+    # Abbreviated forms are rejected (they would otherwise leak the value).
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--pass", "Secret"])
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--pass=Secret"])
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--p", "Secret"])
+    # Full forms are accepted.
+    assert ap.parse_args(["--password", "Secret", "--windivert-dir", "D:\\x"]).password == "Secret"
+    assert ap.parse_args(["--password=Secret", "--windivert-dir", "D:\\x"]).password == "Secret"
