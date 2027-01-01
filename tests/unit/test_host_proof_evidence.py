@@ -316,7 +316,7 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         # R21: the structured component hashes must match the hashes recorded in the
         # bound transcript, so a valid-but-different digest cannot contradict the record.
         import re as _re21
-        tr = "\n".join(str(l) for l in ev.get("transcript", []))
+        tr = "\n".join(str(ln) for ln in ev.get("transcript", []))
         for h in ("dll_sha256", "sys_sha256"):
             m = _re21.search(h + r"=([0-9a-f]{64})", tr)
             assert m and m.group(1) == str(pkg.get(h, "")), (
@@ -400,8 +400,8 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         # value of ANY field on the same line is rejected (a first-match search would
         # accept a line that appends driver=Stopped or fault_filter=absent).
         import re as _re25
-        conc = [str(l) for l in ev.get("transcript", [])
-                if "endpoint_compat_concurrent:" in str(l)]
+        conc = [str(ln) for ln in ev.get("transcript", [])
+                if "endpoint_compat_concurrent:" in str(ln)]
         assert conc, (
             f"#{issue}: no endpoint_compat_concurrent observation in the bound transcript")
         cl = conc[0]
@@ -427,7 +427,7 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         # (LF-normalised) repo source file, so the guest runs the reviewed bytes and the
         # CRLF working-tree checkout cannot mask a different script.
         import hashlib as _hl28
-        tr28 = "\n".join(str(l) for l in ev.get("transcript", []))
+        tr28 = "\n".join(str(ln) for ln in ev.get("transcript", []))
         for name, rel in (("droploop.ps1", "scripts/host-proof/h04-droploop.ps1"),
                           ("echoloop.ps1", "scripts/host-proof/h04-echoloop.ps1")):
             # R29: count EVERY binding record for the script by its prefix (not just
@@ -435,7 +435,7 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             # contradictory second record cannot coexist with the valid one. Then
             # require exactly one valid guest and one valid source hash in that record.
             prefix = f"loop_script_binding: {name} "
-            records = [l for l in tr28.splitlines() if l.startswith(prefix)]
+            records = [ln for ln in tr28.splitlines() if ln.startswith(prefix)]
             assert len(records) == 1, (
                 f"#{issue}: expected exactly one loop_script_binding record for "
                 f"{name}, got {len(records)}")
@@ -468,7 +468,7 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         # R32: the stale clear must target a REAL prior generation from an actual
         # generation handover (a re-apply that advances the durable profile), not a
         # synthetic generation 0, and the newer effect must remain after the refusal.
-        tr32 = "\n".join(str(l) for l in ev.get("transcript", []))
+        tr32 = "\n".join(str(ln) for ln in ev.get("transcript", []))
         m_hand = re.search(r"generation_handover: reapplied gen=(\d+) \(prior gen=(\d+)\)",
                            tr32)
         assert m_hand, (
@@ -528,10 +528,10 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         # executed, not just labeled results. Each guest command must be a faithful,
         # reversible record: an escaped JSON string that reconstructs the exact
         # command text, not a whitespace-flattened approximation.
-        assert any(str(l).startswith("invocation: ") for l in ev.get("transcript", [])), (
+        assert any(str(ln).startswith("invocation: ") for ln in ev.get("transcript", [])), (
             f"#{issue}: no capture invocation retained in the bound transcript")
-        guest_cmd_lines = [str(l) for l in ev.get("transcript", [])
-                           if str(l).startswith("guest_cmd: ")]
+        guest_cmd_lines = [str(ln) for ln in ev.get("transcript", [])
+                           if str(ln).startswith("guest_cmd: ")]
         assert guest_cmd_lines, (
             f"#{issue}: no guest command retained in the bound transcript")
         for line in guest_cmd_lines:
@@ -710,7 +710,7 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # first-occurrence search would have missed it).
     import re as _re23
     bad_tr = [_re23.sub(r"guest_sys_sha256=[0-9a-f]{64}",
-                        "guest_sys_sha256=" + "0" * 64, str(l)) for l in ev["transcript"]]
+                        "guest_sys_sha256=" + "0" * 64, str(ln)) for ln in ev["transcript"]]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr), "issue #105 AC6")
     # Version guard: an empty version fails on its own.
@@ -795,8 +795,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # realtime markers (the whole-string substring checks would accept it).
     import re as _re25n
     bad_tr = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if "endpoint_compat_concurrent:" in s:
             s = _re25n.sub(r"realtime=True", "realtime=False", s)
         bad_tr.append(s)
@@ -805,8 +805,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R25: a concurrent line with a false protection token AND a later true token on
     # the SAME line must fail (the single-token rule rejects the ambiguity).
     bad_tr2 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if "endpoint_compat_concurrent:" in s:
             s = _re25n.sub(r"realtime=True", "realtime=False", s) + " realtime=True"
         bad_tr2.append(s)
@@ -815,8 +815,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R26: a concurrent line that keeps driver=Running/fault_filter=alive but appends a
     # contradictory driver=Stopped must fail (the single-token rule rejects it).
     bad_tr3 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if "endpoint_compat_concurrent:" in s:
             s = s + " driver=Stopped"
         bad_tr3.append(s)
@@ -824,8 +824,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(ev, transcript=bad_tr3), "issue #105 AC6")
     # R26: a concurrent line that appends a contradictory fault_filter=absent must fail.
     bad_tr4 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if "endpoint_compat_concurrent:" in s:
             s = s + " fault_filter=absent"
         bad_tr4.append(s)
@@ -835,8 +835,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # fail (the guest would not be running the reviewed bytes).
     import re as _re28
     bad_tr5 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if "loop_script_binding:" in s:
             s = _re28.sub(r"guest_sha256=[0-9a-f]{64}", "guest_sha256=" + "0" * 64, s)
         bad_tr5.append(s)
@@ -858,8 +858,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R29: a contradictory guest hash appended to the otherwise valid binding must
     # fail (the record then carries two guest hashes).
     bad_tr8 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("loop_script_binding: droploop.ps1 "):
             s = s + " guest_sha256=" + "e" * 64
         bad_tr8.append(s)
@@ -868,8 +868,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R30: a malformed guest hash field appended to the valid binding must fail (the
     # record then carries two guest hash fields, one invalid).
     bad_tr9 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("loop_script_binding: droploop.ps1 "):
             s = s + " guest_sha256=invalid"
         bad_tr9.append(s)
@@ -878,8 +878,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R30: an over-long (65-char) guest hash must fail the exactly-64-hex check.
     import re as _re30
     bad_tr10 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("loop_script_binding: droploop.ps1 "):
             s = _re30.sub(r"guest_sha256=[0-9a-f]{64}",
                           "guest_sha256=" + "a" * 65, s, count=1)
@@ -889,8 +889,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R31: an appended EMPTY guest hash field must fail (the field count must include
     # empty values, not just non-empty ones).
     bad_tr11 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("loop_script_binding: droploop.ps1 "):
             s = s + " guest_sha256="
         bad_tr11.append(s)
@@ -904,22 +904,22 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R32: a stale clear targeting a synthetic generation 0 (no real handover) fails.
     import re as _re32
     bad_tr12 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"generation=\d+", "generation=0", s, count=1)
         bad_tr12.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr12), "issue #105 AC6")
     # R32: a missing generation_handover re-apply fails.
-    bad_tr13 = [l for l in ev["transcript"]
-                if not str(l).startswith("generation_handover:")]
+    bad_tr13 = [ln for ln in ev["transcript"]
+                if not str(ln).startswith("generation_handover:")]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr13), "issue #105 AC6")
     # R32: a stale clear that was ACCEPTED (not refused) fails.
     bad_tr14 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"-> [^;]+;", "-> accepted;", s, count=1)
         bad_tr14.append(s)
@@ -927,8 +927,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(ev, transcript=bad_tr14), "issue #105 AC6")
     # R32: a newer effect that did NOT remain after the stale clear fails.
     bad_tr15 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"newer_effect_after_stale=\[[^\]]*\]",
                           "newer_effect_after_stale=[]", s, count=1)
@@ -938,8 +938,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R35: a stale clear refused by an UNRELATED error (not the stale-generation
     # guard) fails.
     bad_tr16 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"-> [^;]+;", "-> TimeoutError;", s, count=1)
         bad_tr16.append(s)
@@ -947,8 +947,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(ev, transcript=bad_tr16), "issue #105 AC6")
     # R35: a newer effect that is CLEARED (not applied) after the stale clear fails.
     bad_tr17 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"newer_effect_after_stale=\[[^\]]*\]",
                           "newer_effect_after_stale=['cleared']", s, count=1)
@@ -958,8 +958,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R35: an unrelated exception whose name merely CONTAINS "Conflict" (not the
     # exact NetworkFaultConflict) fails.
     bad_tr23 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"-> [^;]+;", "-> ConflictError;", s, count=1)
         bad_tr23.append(s)
@@ -968,8 +968,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R35: a newer-effect state that merely CONTAINS "applied" (not exactly
     # 'applied') fails.
     bad_tr24 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("stale_clear_refusal:"):
             s = _re32.sub(r"newer_effect_after_stale=\[[^\]]*\]",
                           "newer_effect_after_stale=['not_applied']", s, count=1)
@@ -977,14 +977,14 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr24), "issue #105 AC6")
     # R32: a missing guest control-endpoint stale-clear refusal fails.
-    bad_tr18 = [l for l in ev["transcript"]
-                if not str(l).startswith("endpoint_stale_clear_refusal:")]
+    bad_tr18 = [ln for ln in ev["transcript"]
+                if not str(ln).startswith("endpoint_stale_clear_refusal:")]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr18), "issue #105 AC6")
     # R32: a guest control-endpoint stale clear that was ACCEPTED fails.
     bad_tr19 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("endpoint_stale_clear_refusal:"):
             s = _re32.sub(r"-> .+", "-> accepted", s, count=1)
         bad_tr19.append(s)
@@ -993,8 +993,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R36: an endpoint outcome that is the generator's own error (not a guest
     # refusal), even though it contains "stale", fails.
     bad_tr25 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("endpoint_stale_clear_refusal:"):
             s = _re32.sub(r"-> .+", "-> error: stale connection reset", s, count=1)
         bad_tr25.append(s)
@@ -1002,28 +1002,28 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(ev, transcript=bad_tr25), "issue #105 AC6")
     # R32: a guest-side probe showing the newer effect is NOT degraded fails.
     bad_tr20 = []
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("newer_effect_after_stale_probe:"):
             s = _re32.sub(r"still_degraded=True", "still_degraded=False", s, count=1)
         bad_tr20.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr20), "issue #105 AC6")
     # R34: a transcript with no capture invocation fails.
-    bad_tr21 = [l for l in ev["transcript"]
-                if not str(l).startswith("invocation: ")]
+    bad_tr21 = [ln for ln in ev["transcript"]
+                if not str(ln).startswith("invocation: ")]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr21), "issue #105 AC6")
     # R34: a transcript with no guest commands fails.
-    bad_tr22 = [l for l in ev["transcript"]
-                if not str(l).startswith("guest_cmd: ")]
+    bad_tr22 = [ln for ln in ev["transcript"]
+                if not str(ln).startswith("guest_cmd: ")]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr22), "issue #105 AC6")
     # R34: a guest command that is not a faithful JSON record fails.
     bad_tr26 = []
     replaced = False
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("guest_cmd: ") and not replaced:
             s = "guest_cmd: flattened not json"
             replaced = True
@@ -1033,8 +1033,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # R38: a guest command that is valid JSON but NOT a string fails.
     bad_tr27 = []
     replaced = False
-    for l in ev["transcript"]:
-        s = str(l)
+    for ln in ev["transcript"]:
+        s = str(ln)
         if s.startswith("guest_cmd: ") and not replaced:
             s = "guest_cmd: 42"
             replaced = True

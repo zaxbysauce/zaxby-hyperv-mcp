@@ -11,7 +11,7 @@ JSON and the bound external transcript that tests/unit/test_host_proof_evidence.
 validates for #176.
 
 Usage:
-  python dsh-0725207c-4421-h04-capture.py --password <pw> --windivert-dir DIR
+  python scripts/host-proof/h04_windivert_guest_proof.py --password <pw> --windivert-dir DIR
 
 DIR must hold WinDivert.dll and WinDivert64.sys (WinDivert 2.2.0 amd64).
 """
@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -43,6 +44,18 @@ OWNER = "h04-capture"
 ECHO_PORT = 17001
 GUEST_DIR = r"C:\ProgramData\HyperV-Mcp"
 TRANSCRIPT: list[str] = []
+
+
+def agent_version() -> str:
+    """Observe the in-guest agent version from the pushed agent source instead of
+    hard-coding it (review FC-4). netfault_agent.ps1 declares $Version = 'x.y.z'."""
+    for line in AGENT_SRC.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith("$Version"):
+            val = line.split("=", 1)[1].strip().strip("'\"")
+            if val:
+                return val
+    raise SystemExit("could not observe netfault_agent.ps1 $Version")
 
 
 def note(line: str) -> None:
@@ -263,7 +276,7 @@ def probe_guest(cred) -> dict:
     samples that produced a result (valid echoes plus connect-timeout samples);
     ok is true only when every sample was a valid echo (no timeouts, no errors)."""
     out = guest_ps(_PROBE_SCRIPT, cred, timeout=90)
-    line = [l.strip() for l in out.splitlines() if l.strip().startswith("PROBE")]
+    line = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("PROBE")]
     if not line:
         raise RuntimeError(f"probe produced no PROBE line: {out!r}")
     fields = dict(p.split("=", 1) for p in line[0].split()[1:])
@@ -290,7 +303,7 @@ def endpoint_products(cred) -> str:
         "'av=[' + ($av -join ';') + '] fw=[' + ($fw -join ';') + '] defender=' + $def "
         "+ ' realtime=' + $rts + ' amproduct=' + $aps",
         cred, timeout=30)
-    line = [l.strip() for l in out.splitlines() if l.strip().startswith("av=")]
+    line = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("av=")]
     if not line:
         return "endpoint products unverified (SecurityCenter2 query returned nothing)"
     return line[0]
@@ -738,7 +751,7 @@ def emit(args, vals: dict) -> None:
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": vals["generation"],
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": (f"Tower ({vals['host_os']}, Hyper-V host); "
+        "host": (f"{vals['host_name']} ({vals['host_os']}, Hyper-V host); "
                  "guest W11 over PowerShell Direct"),
         # R13: the WinDivert version is the observed package version, not a
         # hardcoded distribution number.
@@ -746,7 +759,7 @@ def emit(args, vals: dict) -> None:
                      f"synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert "
                      f"{vals['version']} loopback-TCP drop filter driven by "
                      "netfault_agent.ps1"),
-        "fixture": (f"in-guest netfault_agent.ps1 v2.2.0 + WinDivert {vals['version']} "
+        "fixture": (f"in-guest netfault_agent.ps1 v{vals['agent_version']} + WinDivert {vals['version']} "
                     "loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or "
                     "tcp.SrcPort == 17001'), hash-pinned manifest gated, driven by "
                     "build_service -> _GuestTransport"),
@@ -815,7 +828,7 @@ drop fixture). No efficacy claim beyond the captured measurements is made.
 
 Recorded host: Tower, {vals['host_os']}, Hyper-V host; guest W11 reached over PowerShell Direct.
 
-Recorded guest: W11 (Windows 11 disposable guest), in-guest netfault_agent.ps1 v2.2.0 over PowerShell Direct.
+Recorded guest: W11 (Windows 11 disposable guest), in-guest netfault_agent.ps1 v{vals['agent_version']} over PowerShell Direct.
 
 Recorded topology: guest-scoped windivert path {vals['path_key']}; guest-internal synthetic TCP echo 127.0.0.1:17001 behind a real WinDivert {vals['version']} loopback-TCP drop filter.
 
@@ -858,7 +871,7 @@ def main() -> int:
     # carry distinct values.
     note("invocation: " + redact_invocation(sys.argv))
 
-    from hyperv_mcp import pswindows, credentials
+    from hyperv_mcp import credentials, pswindows
     from hyperv_mcp.config import Config
     pswindows.init(Config(allowed_vm_patterns=["*"]), credentials.redact)
 
@@ -1022,9 +1035,21 @@ def main() -> int:
     # R32: independently confirm the NEWER effect remains via a guest-side
     # application probe (not the host service store readback).
     post_stale_probe = probe_guest(cred)
+    still_degraded = post_stale_probe["latency"] > baseline + 100
     note(f"newer_effect_after_stale_probe: latency={post_stale_probe['latency']:.2f} "
          f"ok={post_stale_probe['ok']} timeouts={post_stale_probe['timeouts']} "
-         f"still_degraded={post_stale_probe['latency'] > baseline + 100}")
+         f"still_degraded={still_degraded}")
+    # FC-3: fail closed on an unsound generation-handover outcome. The stale clear
+    # must be refused at the host fence and at the guest control endpoint, and the
+    # newer effect must remain degraded. The validator rejects these too; this gate
+    # stops the capture before emit instead of trusting the readback.
+    if stale == "accepted":
+        raise SystemExit("stale clear was accepted; expected a refusal")
+    if ep_stale.startswith("error:"):
+        raise SystemExit(f"endpoint stale-clear refusal record errored: {ep_stale}")
+    if not still_degraded:
+        raise SystemExit("newer effect no longer degraded after the stale clear")
+    stale_leg_ok = True
 
     # --- 5. clear -> recovery (production clear isolated) ------------------
     cleared = service.clear(backend_id="windivert", path_key=profile.path_key,
@@ -1066,7 +1091,7 @@ def main() -> int:
                          f"(timeouts={recovery_probe['timeouts']} errors={recovery_probe['errors']})")
 
     physical_leg = (f"guest_apply over PowerShell Direct; real WinDivert {wdinfo['version']} "
-                    f"loopback-TCP filter applied in-guest (droploop alive after apply); "
+                    f"loopback-TCP filter applied in-guest (droploop after apply: {dl}); "
                     f"generation={profile.generation}; service state readback={profile.state}")
     note(f"physical_guest_leg: {physical_leg}")
 
@@ -1388,6 +1413,8 @@ def main() -> int:
         "path_key": profile.path_key,
         # R33: retain the observed host OS version/build with the capture.
         "host_os": host_os_version(),
+        "host_name": socket.gethostname(),
+        "agent_version": agent_version(),
         "production": production, "agent_loss": agent_loss, "guest_reboot": guest_reboot,
         "watchdog": watchdog, "vm_removal": vm_removal, "claims": claims,
         "version": wdinfo["version"], "version_source_label": wdinfo["version_source_label"],
@@ -1398,7 +1425,8 @@ def main() -> int:
         # emit, so reaching here means they passed; the removal leg must additionally
         # have a clean seam, a successful media.vm_remove, an absent VM and cleared
         # profiles; and the endpoint observation must be usable with the driver running.
-        "capture_complete": ((not args.keep_vm) and vm_removal_ok and ep_ok and driver_ok),
+        "capture_complete": ((not args.keep_vm) and vm_removal_ok and ep_ok and driver_ok
+                             and stale_leg_ok),
         "vm_removal_ok": vm_removal_ok,
         "dll_sha256": wdinfo["dll_sha256"], "sys_sha256": wdinfo["sys_sha256"],
         "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],

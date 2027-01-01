@@ -77,6 +77,13 @@ def test_separate_streams(monkeypatch, unrestricted):
     assert out["stdout"] == "to-out" and out["stderr"] == "to-err"
 
 
+def test_elevated_body_casts_single_quote_to_string():
+    """FC-2 M2: the elevated body casts [char]39 to [string] so the single-quote
+    delimiter survives Start-Process -Command splatting. Mutant: revert to [char]39."""
+    body = guestexec._elevated_body()
+    assert "[string][char]39" in body
+
+
 def test_timeout_reports_guest_may_continue(monkeypatch, unrestricted):
     fake = FakePS([_guid_result(), pswindows.PSResult(timed_out=True)])
     monkeypatch.setattr(pswindows, "run_ps", fake)

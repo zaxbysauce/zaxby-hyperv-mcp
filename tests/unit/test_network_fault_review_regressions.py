@@ -135,6 +135,32 @@ def test_guest_transport_calls_established_guest_execution_seam(tmp_path: Path, 
     assert "fixture-safe" in script and "vm_id" in calls[-1]
 
 
+def test_guest_transport_fail_closed_guard_pins_agent_exit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FC-2 M1: the managed guest-agent script must fail closed on a false $?
+    or a non-zero exit. Mutant: delete '-not $? -or' at networkfault.py:1448."""
+    from hyperv_mcp import credentials, guestexec
+
+    cfg = _cfg(tmp_path)
+    cfg.network_fault.windivert_templates = {
+        "safe": {"guest_id": VM, "fixture_id": "fixture-safe", "approved": True, "bounded": True}
+    }
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(credentials, "resolve_guest", lambda **_kwargs: object())
+
+    def run_guest(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {"ok": True, "exit_code": 0, "stdout": json.dumps({"verified": True, "admin": True, "version": "2.2.0"})}
+
+    monkeypatch.setattr(guestexec, "guest_run_ps", run_guest)
+    service = networkfault.build_service(cfg, environ={})
+    transport = service.backends["windivert"].agent.transport
+    transport.call("apply_filter", {"template_id": "safe", "fixture_id": "fixture-safe", "generation": 3})
+    script = calls[-1]["script"]
+    assert "-not $? -or" in script
+    assert "$LASTEXITCODE -ne 0" in script
+
+
 def test_guest_agent_behaviour_is_exercised_by_powershell_harness() -> None:
     """Guest fixture/hash/generation/expiry behaviour is pinned in recovery harness."""
     assert "test_expiry_restores_owned_fixture_after_manifest_deletion" in Path(
