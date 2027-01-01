@@ -430,14 +430,19 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         tr28 = "\n".join(str(l) for l in ev.get("transcript", []))
         for name, rel in (("droploop.ps1", "scripts/host-proof/h04-droploop.ps1"),
                           ("echoloop.ps1", "scripts/host-proof/h04-echoloop.ps1")):
-            m = re.search(rf"loop_script_binding: {re.escape(name)} "
-                          r"guest_sha256=([0-9a-f]{64}) source_sha256=([0-9a-f]{64})", tr28)
-            assert m, (f"#{issue}: no loop_script_binding for {name} in the transcript")
-            assert m.group(1) == m.group(2), (
-                f"#{issue}: {name} guest hash != source hash: "
-                f"{m.group(1)} vs {m.group(2)}")
+            # R29: require EXACTLY ONE binding per script and validate it, so a later
+            # contradictory or malformed binding record cannot coexist with the valid
+            # one (a first-match search would ignore it).
+            ms = re.findall(rf"loop_script_binding: {re.escape(name)} "
+                            r"guest_sha256=([0-9a-f]{64}) source_sha256=([0-9a-f]{64})", tr28)
+            assert len(ms) == 1, (
+                f"#{issue}: expected exactly one loop_script_binding for {name}, "
+                f"got {len(ms)}")
+            gh, sh = ms[0]
+            assert gh == sh, (
+                f"#{issue}: {name} guest hash != source hash: {gh} vs {sh}")
             src_bytes = (_REPO / rel).read_bytes().replace(b"\r\n", b"\n")
-            assert _hl28.sha256(src_bytes).hexdigest() == m.group(2), (
+            assert _hl28.sha256(src_bytes).hexdigest() == sh, (
                 f"#{issue}: {name} source hash does not match the committed repo source")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
@@ -734,6 +739,13 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr5.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr5), "issue #105 AC6")
+    # R29: a second, conflicting loop_script_binding for the same script must fail
+    # (the exactly-one rule rejects the ambiguity even though the first line is valid).
+    bad_tr6 = list(ev["transcript"]) + [
+        "loop_script_binding: droploop.ps1 guest_sha256=" + "f" * 64 +
+        " source_sha256=" + "f" * 64 + " guest_size=1 source_crlf_size=1"]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr6), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
