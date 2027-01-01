@@ -1164,16 +1164,42 @@ def test_h04_capture_complete_rejects_base_partial_and_accepts_full():
     base_partial = {"status": "executed",
                     "physical_guest_leg": "guest_apply_blocked=NetworkFaultDenied"}
     assert complete(base_partial) is False
-    # A complete physical capture: applied leg + all four lifecycle legs.
+    # A complete physical capture: applied leg + all four SUCCESSFUL lifecycle legs.
     full = {"status": "executed",
             "physical_guest_leg": "guest_apply over PowerShell Direct; filter applied in-guest",
-            "pass_through_after_agent_loss": "pass_through after agent loss",
-            "pass_through_after_guest_reboot": "pass_through after reboot",
-            "watchdog_cleanup": "watchdog task cleaned",
-            "vm_removal_cleanup": "VM removed"}
+            "pass_through_after_agent_loss": "pass_through after agent loss; probe clean",
+            "pass_through_after_guest_reboot": "pass_through after reboot; boot identity advanced",
+            "watchdog_cleanup": "watchdog task present before the test; absent after cleanup",
+            "vm_removal_cleanup": "media.vm_remove status=removed; VM absent after removal"}
     assert complete(full) is True
     # Status-only / leg-only records are not complete.
     assert complete({"status": "executed", "physical_guest_leg": "applied"}) is False
     assert complete({"status": "executed", "physical_guest_leg": "guest_apply_blocked=X",
                      "pass_through_after_agent_loss": "a", "pass_through_after_guest_reboot": "b",
                      "watchdog_cleanup": "c", "vm_removal_cleanup": "d"}) is False
+    # R44-1: present-but-FAILED lifecycle observations are not complete.
+    failed = dict(full, vm_removal_cleanup="media.vm_remove failed; status=removed not observed; VM not absent")
+    assert complete(failed) is False
+    failed = dict(full, watchdog_cleanup="watchdog task was absent before the test; cleanup failed")
+    assert complete(failed) is False
+    failed = dict(full, pass_through_after_agent_loss="agent-loss leg did not recover; unknown")
+    assert complete(failed) is False
+
+
+def test_h04_emit_names_partial_run_does_not_touch_canonical():
+    """R44-2: an incomplete physical run must write .partial names so it cannot
+    replace the canonical package; a complete run writes the canonical names."""
+    import importlib.util
+    gen_path = _REPO / "scripts" / "host-proof" / "h04_windivert_guest_proof.py"
+    spec = importlib.util.spec_from_file_location("h04_windivert_guest_proof", gen_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    names = mod._h04_emit_names
+    canon = names(True)
+    part = names(False)
+    assert canon == ("h04-windivert-host-proof-evidence.json",
+                     "h04-windivert-host-proof.txt", "h04-windivert-host-proof.md")
+    assert part[0].endswith(".partial.json")
+    assert part[1].endswith(".partial.txt")
+    assert part[2].endswith(".partial.md")
+    assert not (set(part) & set(canon))

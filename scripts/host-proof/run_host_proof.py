@@ -49,15 +49,47 @@ def _h04_legacy_status(physical_guest_leg: str, capture_complete: bool) -> str:
 _H04_REQUIRED_LEGS = ("pass_through_after_agent_loss", "pass_through_after_guest_reboot",
                       "watchdog_cleanup", "vm_removal_cleanup")
 
+#: Failure markers that must not appear in a successful lifecycle observation
+#: (mirrors the validator's present-but-failed guards).
+_H04_LEG_BAD = ("unknown", "failed", "not observed", "could not", "did not recover",
+                "unobserved", "not absent")
+#: Negated before-state markers for the watchdog present-before/absent-after seam.
+_H04_WD_NEG = ("not present before", "no present before", "was not present",
+               "were not present", "never present", "not present at")
+
+
+def _h04_leg_success(field: str, val: str) -> bool:
+    """R44-1: True only when a lifecycle field records a SUCCESSFUL outcome.
+
+    Mirrors the validator's semantic guards so a present-but-failed observation
+    (e.g. "failed", "not observed", a negated before-state) is not treated as a
+    completed leg.
+    """
+    v = val.lower()
+    if field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
+        if "pass_through after" not in v:
+            return False
+        return not any(b in v for b in _H04_LEG_BAD)
+    if field == "watchdog_cleanup":
+        if "present before" not in v or "absent after" not in v:
+            return False
+        return not any(n in v for n in _H04_WD_NEG)
+    if field == "vm_removal_cleanup":
+        if "media.vm_remove" not in val or "status=removed" not in val or "absent" not in v:
+            return False
+        return not any(b in v for b in _H04_LEG_BAD)
+    return False
+
 
 def _h04_capture_complete(rec) -> bool:
-    """R43-1: True only for a record that is a COMPLETE physical h04 capture.
+    """R43-1/R44-1: True only for a record that is a COMPLETE physical h04 capture.
 
     A completed capture must be status=executed, have an applied (non-blocked)
-    physical_guest_leg, and record every required physical lifecycle leg. The
-    base partial capture (status=executed but physical_guest_leg blocked and no
-    lifecycle legs) is rejected, so the legacy write guard cannot preserve it as
-    if it were complete.
+    physical_guest_leg, and record every required physical lifecycle leg with a
+    SUCCESSFUL outcome. The base partial capture (status=executed but
+    physical_guest_leg blocked and no lifecycle legs) and any record whose
+    lifecycle legs report failure are rejected, so the legacy write guard cannot
+    preserve them as if they were complete.
     """
     if not isinstance(rec, dict):
         return False
@@ -70,7 +102,8 @@ def _h04_capture_complete(rec) -> bool:
         return False
     if not any(t in pgl for t in ("applied", "ok", "success")):
         return False
-    return all(isinstance(rec.get(k), str) and rec.get(k) for k in _H04_REQUIRED_LEGS)
+    return all(isinstance(rec.get(k), str) and rec.get(k) and _h04_leg_success(k, rec.get(k))
+               for k in _H04_REQUIRED_LEGS)
 
 
 def _write_config(name: str, cfg: dict) -> Path:

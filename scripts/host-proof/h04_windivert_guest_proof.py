@@ -737,6 +737,17 @@ def provision(args, cred) -> dict:
             "dll_status": dll_status, "sys_status": sys_status}
 
 
+def _h04_emit_names(complete: bool):
+    """R44-2: canonical evidence/transcript/doc names for a complete capture;
+    .partial names for an incomplete run so it cannot replace the canonical
+    package."""
+    if complete:
+        return ("h04-windivert-host-proof-evidence.json",
+                "h04-windivert-host-proof.txt", "h04-windivert-host-proof.md")
+    return ("h04-windivert-host-proof-evidence.partial.json",
+            "h04-windivert-host-proof.partial.txt", "h04-windivert-host-proof.partial.md")
+
+
 def emit(args, vals: dict) -> None:
     out = REPO / "docs" / "validation"
     (out / "capability-plan").mkdir(parents=True, exist_ok=True)
@@ -793,9 +804,15 @@ def emit(args, vals: dict) -> None:
         "claims": vals["claims"],
         "transcript": TRANSCRIPT,
     }
-    (out / "capability-plan" / "h04-windivert-host-proof-evidence.json").write_text(
+    # R44-2: an incomplete physical run must not replace a completed canonical
+    # package. A complete run writes the canonical names; an incomplete run
+    # (capture_complete false, e.g. a --keep-vm run) stores its evidence under
+    # .partial names so the canonical package is preserved.
+    complete = bool(vals["capture_complete"])
+    ev_name, tr_name, doc_name = _h04_emit_names(complete)
+    (out / "capability-plan" / ev_name).write_text(
         json.dumps(ev, indent=2), encoding="utf-8")
-    (out / "transcripts" / "h04-windivert-host-proof.txt").write_text(
+    (out / "transcripts" / tr_name).write_text(
         "\n".join(TRANSCRIPT) + "\n", encoding="utf-8")
     # The document's measured-result sentence is bound to the observed mechanisms
     # (review R11): it must not assert production attribution when a fallback ran.
@@ -841,8 +858,9 @@ Cleanup readback: {vals['agent_loss']}. {vals['guest_reboot']}. {vals['watchdog'
 Transcript: docs/validation/transcripts/h04-windivert-host-proof.txt.
 Evidence: docs/validation/capability-plan/h04-windivert-host-proof-evidence.json.
 """
-    (out / "h04-windivert-host-proof.md").write_text(doc, encoding="utf-8")
-    note("evidence emitted: doc + evidence json + bound transcript")
+    (out / doc_name).write_text(doc, encoding="utf-8")
+    note("evidence emitted: doc + evidence json + bound transcript"
+         + ("" if complete else " (partial run stored separately; canonical package preserved)"))
 
 
 def _build_parser() -> argparse.ArgumentParser:
