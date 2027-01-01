@@ -430,19 +430,25 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         tr28 = "\n".join(str(l) for l in ev.get("transcript", []))
         for name, rel in (("droploop.ps1", "scripts/host-proof/h04-droploop.ps1"),
                           ("echoloop.ps1", "scripts/host-proof/h04-echoloop.ps1")):
-            # R29: require EXACTLY ONE binding per script and validate it, so a later
-            # contradictory or malformed binding record cannot coexist with the valid
-            # one (a first-match search would ignore it).
-            ms = re.findall(rf"loop_script_binding: {re.escape(name)} "
-                            r"guest_sha256=([0-9a-f]{64}) source_sha256=([0-9a-f]{64})", tr28)
-            assert len(ms) == 1, (
-                f"#{issue}: expected exactly one loop_script_binding for {name}, "
-                f"got {len(ms)}")
-            gh, sh = ms[0]
-            assert gh == sh, (
-                f"#{issue}: {name} guest hash != source hash: {gh} vs {sh}")
+            # R29: count EVERY binding record for the script by its prefix (not just
+            # fully-formed matches) and require exactly one, so a malformed or
+            # contradictory second record cannot coexist with the valid one. Then
+            # require exactly one valid guest and one valid source hash in that record.
+            prefix = f"loop_script_binding: {name} "
+            records = [l for l in tr28.splitlines() if l.startswith(prefix)]
+            assert len(records) == 1, (
+                f"#{issue}: expected exactly one loop_script_binding record for "
+                f"{name}, got {len(records)}")
+            rec = records[0]
+            ghs = re.findall(r"\bguest_sha256=([0-9a-f]{64})", rec)
+            shs = re.findall(r"\bsource_sha256=([0-9a-f]{64})", rec)
+            assert len(ghs) == 1 and len(shs) == 1, (
+                f"#{issue}: {name} binding must carry exactly one guest and one source "
+                f"hash: {rec!r}")
+            assert ghs[0] == shs[0], (
+                f"#{issue}: {name} guest hash != source hash: {ghs[0]} vs {shs[0]}")
             src_bytes = (_REPO / rel).read_bytes().replace(b"\r\n", b"\n")
-            assert _hl28.sha256(src_bytes).hexdigest() == sh, (
+            assert _hl28.sha256(src_bytes).hexdigest() == shs[0], (
                 f"#{issue}: {name} source hash does not match the committed repo source")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
@@ -746,6 +752,22 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         " source_sha256=" + "f" * 64 + " guest_size=1 source_crlf_size=1"]
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr6), "issue #105 AC6")
+    # R29: a MALFORMED second binding (invalid hashes) must fail — counting only
+    # complete matches would have ignored it.
+    bad_tr7 = list(ev["transcript"]) + [
+        "loop_script_binding: droploop.ps1 guest_sha256=invalid source_sha256=invalid"]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr7), "issue #105 AC6")
+    # R29: a contradictory guest hash appended to the otherwise valid binding must
+    # fail (the record then carries two guest hashes).
+    bad_tr8 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("loop_script_binding: droploop.ps1 "):
+            s = s + " guest_sha256=" + "e" * 64
+        bad_tr8.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr8), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
