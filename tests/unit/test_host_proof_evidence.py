@@ -440,12 +440,13 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
                 f"#{issue}: expected exactly one loop_script_binding record for "
                 f"{name}, got {len(records)}")
             rec = records[0]
-            # R30: parse ALL guest/source hash FIELDS by key (not just valid 64-hex
+            # R30/R31: parse ALL guest/source hash FIELDS by key (not just valid 64-hex
             # matches), require exactly one of each, and validate each complete token
-            # as exactly 64 lowercase hex, so an appended malformed token or an
-            # over-long value cannot hide behind a valid match.
-            gfields = re.findall(r"\bguest_sha256=(\S+)", rec)
-            sfields = re.findall(r"\bsource_sha256=(\S+)", rec)
+            # as exactly 64 lowercase hex. \S* (not \S+) so an appended EMPTY field
+            # (guest_sha256=) is still counted and rejected, and an over-long or
+            # malformed value cannot hide behind a valid match.
+            gfields = re.findall(r"\bguest_sha256=(\S*)", rec)
+            sfields = re.findall(r"\bsource_sha256=(\S*)", rec)
             assert len(gfields) == 1 and len(sfields) == 1, (
                 f"#{issue}: {name} binding must carry exactly one guest and one source "
                 f"hash field: {rec!r}")
@@ -798,6 +799,16 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr10.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr10), "issue #105 AC6")
+    # R31: an appended EMPTY guest hash field must fail (the field count must include
+    # empty values, not just non-empty ones).
+    bad_tr11 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("loop_script_binding: droploop.ps1 "):
+            s = s + " guest_sha256="
+        bad_tr11.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr11), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
