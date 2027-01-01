@@ -1070,3 +1070,36 @@ def test_capability_plan_census_executed_and_sufficient():
         # Sufficient, not marker-only — through the same real surface.
         _validate_doc(issue, doc_stem, ev_stem, text)
         _validate_ev(issue, ev_stem, ev, criterion)
+
+
+def test_h04_invocation_redaction_covers_repeated_and_mixed_forms():
+    """R41/R43: the capture invocation redaction must remove every supplied
+    password value for every argument form, including repeated options that
+    carry distinct values, before the invocation is logged or persisted."""
+    import importlib.util
+    gen_path = _REPO / "scripts" / "host-proof" / "h04_windivert_guest_proof.py"
+    spec = importlib.util.spec_from_file_location("h04_windivert_guest_proof", gen_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    redact = mod.redact_invocation
+
+    # Single whitespace form.
+    assert redact(["prog", "--password", "Secret1", "--windivert-dir", "D:\\x"]) == \
+        "prog --password *** --windivert-dir D:\\x"
+    # Single equals form.
+    assert redact(["prog", "--password=Secret1", "--windivert-dir", "D:\\x"]) == \
+        "prog --password=*** --windivert-dir D:\\x"
+    # Repeated options with distinct values (whitespace + equals mixed).
+    assert redact(["prog", "--password", "Secret1", "--password=Secret2"]) == \
+        "prog --password *** --password=***"
+    # Repeated equals form with distinct values.
+    assert redact(["prog", "--password=A1", "--password=B2", "--password=C3"]) == \
+        "prog --password=*** --password=*** --password=***"
+    # A password value that is also a substring of another argument is not
+    # over-redacted (the scan is positional).
+    assert redact(["prog", "--password", "ab", "--note", "xabx"]) == \
+        "prog --password *** --note xabx"
+    # No password option: invocation unchanged.
+    assert redact(["prog", "--windivert-dir", "D:\\x"]) == "prog --windivert-dir D:\\x"
+    # Trailing --password with no value is left intact (argparse would reject).
+    assert redact(["prog", "--password"]) == "prog --password"

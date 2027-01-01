@@ -52,6 +52,29 @@ def note(line: str) -> None:
     print(line, flush=True)
 
 
+def redact_invocation(argv: list[str]) -> str:
+    # R41/R43: redact every supplied password value for every argument form
+    # (--password VALUE and --password=VALUE), including repeated options that
+    # carry distinct values, before the invocation is logged or persisted. The
+    # scan is positional, so a password value that is also a substring of
+    # another argument is not over-redacted.
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--password" and i + 1 < len(argv):
+            out.append("--password")
+            out.append("***")
+            i += 2
+        elif tok.startswith("--password="):
+            out.append("--password=***")
+            i += 1
+        else:
+            out.append(tok)
+            i += 1
+    return " ".join(out)
+
+
 def sha256(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -822,13 +845,10 @@ def main() -> int:
         raise SystemExit("no --windivert-dir")
 
     # R34: retain the actual capture invocation (secrets redacted) as the first
-    # line of the bound command transcript. R41: redact the parsed password for
-    # every accepted argument form (--password VALUE and --password=VALUE), not
-    # just the whitespace-separated form.
-    invocation = " ".join(sys.argv)
-    if args.password:
-        invocation = invocation.replace(args.password, "***")
-    note("invocation: " + invocation)
+    # line of the bound command transcript. R41/R43: redact every supplied
+    # password value for every argument form, including repeated options that
+    # carry distinct values.
+    note("invocation: " + redact_invocation(sys.argv))
 
     from hyperv_mcp import pswindows, credentials
     from hyperv_mcp.config import Config
