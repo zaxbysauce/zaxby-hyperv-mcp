@@ -11,39 +11,39 @@ echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
 echo listener started
 production_construction: windivert_backend_wired transport=_GuestTransport
-baseline_probe_mean_ms=7.20 ok=True timeouts=0 errors=0
-applied: state=applied path=windivert:guest:856bb928-c43a-403d-8c8a-596f5def8b08 gen=1 pass_through=False
-status_after_apply: [{"state": "applied", "path": "windivert:guest:856bb928-c43a-403d-8c8a-596f5def8b08"}]
-droploop_after_apply: alive pid 5088
-endpoint_compat_concurrent: driver=Running fault=applied protection_observed [av=[Windows Defender] fw=[] defender=True realtime=True amproduct=]
-degraded_probe_mean_ms=1509.51 ok=False timeouts=7 errors=0
+baseline_probe_mean_ms=17.29 ok=True timeouts=0 errors=0
+applied: state=applied path=windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951 gen=1 pass_through=False
+status_after_apply: [{"state": "applied", "path": "windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951"}]
+droploop_after_apply: alive pid 1476
+degraded_probe_mean_ms=1506.95 ok=False timeouts=7 errors=0
+endpoint_compat_concurrent: driver=Running fault_filter=alive protection_observed [av=[Windows Defender] fw=[] defender=True realtime=True amproduct=]
 stale_clear_refusal: generation=0 -> NetworkFaultConflict
 cleared: state=cleared pass_through=True
-recovery_probe_mean_ms=12.04 ok=True timeouts=0 errors=0 clear_isolated=True
+recovery_probe_mean_ms=14.07 ok=True timeouts=0 errors=0 clear_isolated=True
 physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied
 agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=600
-agent_loss_pre_probe_mean_ms=1514.79 timeouts=7 errors=0
+agent_loss_pre_probe_mean_ms=1518.46 timeouts=7 errors=0
 agent_loss_watchdog_before: Ready
 agent_loss_pre_state: droploop_procs=1
-agent_loss_renewer: procs=1 lease_expires=1798763537 now=1798763490
+agent_loss_renewer: procs=1 lease_expires=1798765085 now=1798765039
 agent_loss_event: resident lease-maintaining agent terminated (renewer procs before=1, after=0); drop filter left installed; lease no longer renewed
 agent_loss_watchdog_after: absent droploop_procs_after=0
-agent_loss_pass_through_probe_mean_ms=9.33 ok=True
+agent_loss_pass_through_probe_mean_ms=22.89 ok=True
 guest_reboot_reapply: state=applied gen=3 pass_through=False
-guest_reboot_pre_probe_mean_ms=1511.75 ok=False timeouts=7
-guest_reboot_boot_before: 2027-01-01T00:20:22.5502590+00:00
+guest_reboot_pre_probe_mean_ms=1512.21 ok=False timeouts=7
+guest_reboot_boot_before: 2027-01-01T00:46:12.8787560+00:00
 heartbeat: OK
 echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
-guest_reboot_boot_after: 2027-01-01T00:36:06.8195050+00:00
-guest_reboot_pass_through_probe_mean_ms=16.29 ok=True
+guest_reboot_boot_after: 2027-01-01T01:01:46.1935120+00:00
+guest_reboot_pass_through_probe_mean_ms=24.74 ok=True
 watchdog_task_state=absent
 endpoint_products_observed: av=[Windows Defender] fw=[] defender=True realtime=True amproduct=
 vm_removal_pre_fault: state=applied gen=4 pass_through=False
-vm_removal_host_profiles_before: [('windivert:guest:856bb928-c43a-403d-8c8a-596f5def8b08', 'applied', 4)]
-vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for 856bb928-c43a-403d-8c8a-596f5def8b08: reconciliation must complete before deletion
+vm_removal_host_profiles_before: [('windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951', 'applied', 4)]
+vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for f003a32a-5f21-4dc7-af57-91e72fb0f951: reconciliation must complete before deletion
 vm_removal_clear: state=cleared pass_through=True
 vm_removal_seam_after_clear: clean
 vm_removal_media_vm_remove: ok=True status=removed lookup=absent
-vm_removal_host_profiles_after: [('windivert:guest:856bb928-c43a-403d-8c8a-596f5def8b08', 'cleared', 4)]
+vm_removal_host_profiles_after: [('windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951', 'cleared', 4)]
 vm_removal_cleanup=vm_remove_ok=true_lookup=absent

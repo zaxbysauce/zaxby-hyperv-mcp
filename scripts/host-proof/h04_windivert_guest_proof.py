@@ -841,12 +841,6 @@ def main() -> int:
          json.dumps([{"state": p.state, "path": p.path_key} for p in status]))
     dl = guest_ps(f"if(Test-Path '{GUEST_DIR}\\drop-alive'){{'alive pid '+(Get-Content '{GUEST_DIR}\\drop-alive')}}else{{'no drop-alive'}}", cred, timeout=15)
     note(f"droploop_after_apply: {dl}")
-    # R24: observe endpoint protection concurrently with the active driver and the
-    # applied bounded fault, so compatibility is established while both are active,
-    # not only before/after. This contemporaneous observation gates completeness.
-    ep_concurrent = endpoint_products(cred)
-    note(f"endpoint_compat_concurrent: driver=Running fault=applied "
-         f"protection_observed [{ep_concurrent}]")
     time.sleep(3)
     degraded_probe = probe_guest(cred)
     degraded = degraded_probe["latency"]
@@ -864,6 +858,23 @@ def main() -> int:
         degraded = degraded_probe["latency"]
     note(f"degraded_probe_mean_ms={degraded:.2f} ok={degraded_probe['ok']} "
          f"timeouts={degraded_probe['timeouts']} errors={degraded_probe['errors']}")
+
+    # R24: observe the driver status, the fault-filter activity AND the endpoint
+    # protection in the SAME bounded interval, recording the ACTUAL observed values
+    # (not literals). The degraded probe above has confirmed the drop filter is live
+    # and the path is degraded, so the fault is demonstrably active here. Gate
+    # completeness on this contemporaneous observation.
+    drv_now = guest_ps("(Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status",
+                       cred, timeout=20).strip()
+    drop_now = guest_ps(f"if(Test-Path '{GUEST_DIR}\\drop-alive'){{'alive'}}else{{'absent'}}",
+                        cred, timeout=15).strip()
+    ep_concurrent = endpoint_products(cred)
+    note(f"endpoint_compat_concurrent: driver={drv_now or 'unknown'} "
+         f"fault_filter={drop_now or 'unknown'} protection_observed [{ep_concurrent}]")
+    ep_concurrent_ok = (drv_now == "Running" and drop_now == "alive"
+                        and "realtime=true" in ep_concurrent.lower()
+                        and "unavailable" not in ep_concurrent.lower()
+                        and "unverified" not in ep_concurrent.lower())
 
     # --- 4. stale-clear refusal (generation handover) ----------------------
     try:
@@ -1220,12 +1231,11 @@ def main() -> int:
     # R18/R22/R24: completeness also requires a usable endpoint observation and a
     # running driver service, so an unobserved endpoint leg cannot be emitted as
     # executed. The endpoint product must be observed ACTIVE (enabled), not merely
-    # listed, AND the active-protection observation must be concurrent with the active
-    # driver and the applied bounded fault (ep_concurrent), so a protection-state change
-    # between observations cannot produce the same result.
-    ep_ok = ("unavailable" not in ep_concurrent.lower()
-             and "unverified" not in ep_concurrent.lower()
-             and "realtime=true" in ep_concurrent.lower()
+    # listed, AND the active-protection observation must be concurrent with the
+    # OBSERVED running driver and the OBSERVED live fault filter (ep_concurrent_ok),
+    # so a driver stop or fault teardown between observations cannot produce the same
+    # result.
+    ep_ok = (ep_concurrent_ok
              and "unavailable" not in ep_products.lower()
              and "unverified" not in ep_products.lower()
              and "realtime=true" in ep_products.lower())

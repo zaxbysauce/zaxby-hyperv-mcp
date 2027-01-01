@@ -393,6 +393,25 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: endpoint_security_compat does not record a concurrent observation "
             f"with the active driver and applied fault: "
             f"{ev.get('endpoint_security_compat')!r}")
+        # R25: bind the concurrent observation structurally. The transcript's
+        # endpoint_compat_concurrent line must show the driver running, the fault
+        # filter live AND real-time protection enabled in the SAME line, so the three
+        # markers cannot come from different observations (a whole-string substring
+        # check would accept a record whose concurrent protection is false while a
+        # later observation is true).
+        import re as _re25
+        conc = [str(l) for l in ev.get("transcript", [])
+                if "endpoint_compat_concurrent:" in str(l)]
+        assert conc, (
+            f"#{issue}: no endpoint_compat_concurrent observation in the bound transcript")
+        cl = conc[0].lower()
+        assert "driver=running" in cl, (
+            f"#{issue}: concurrent observation does not show the driver running: {conc[0]!r}")
+        assert "fault_filter=alive" in cl, (
+            f"#{issue}: concurrent observation does not show the fault filter live: {conc[0]!r}")
+        assert "realtime=true" in cl, (
+            f"#{issue}: concurrent observation does not show real-time protection enabled: "
+            f"{conc[0]!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
                                              "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
@@ -626,6 +645,18 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
             ev, endpoint_security_compat="status=running; av=[Windows Defender] "
                                         "realtime=True"),
             "issue #105 AC6")
+    # R25: a concurrent observation whose protection is false while a later
+    # observation is true must fail, even though the field keeps the concurrent and
+    # realtime markers (the whole-string substring checks would accept it).
+    import re as _re25n
+    bad_tr = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if "endpoint_compat_concurrent:" in s:
+            s = _re25n.sub(r"realtime=True", "realtime=False", s)
+        bad_tr.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
