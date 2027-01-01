@@ -460,6 +460,36 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             src_bytes = (_REPO / rel).read_bytes().replace(b"\r\n", b"\n")
             assert _hl28.sha256(src_bytes).hexdigest() == sh, (
                 f"#{issue}: {name} source hash does not match the committed repo source")
+        # R33: the evidence must retain the observed host OS version/build, not just
+        # "Windows". The host field must carry a build number.
+        host = str(ev.get("host", ""))
+        assert re.search(r"build \d+", host), (
+            f"#{issue}: host field does not retain the observed host OS build: {host!r}")
+        # R32: the stale clear must target a REAL prior generation from an actual
+        # generation handover (a re-apply that advances the durable profile), not a
+        # synthetic generation 0, and the newer effect must remain after the refusal.
+        tr32 = "\n".join(str(l) for l in ev.get("transcript", []))
+        m_hand = re.search(r"generation_handover: reapplied gen=(\d+) \(prior gen=(\d+)\)",
+                           tr32)
+        assert m_hand, (
+            f"#{issue}: no generation_handover re-apply in the bound transcript")
+        gen_new, gen_prior = int(m_hand.group(1)), int(m_hand.group(2))
+        assert gen_new > gen_prior >= 1, (
+            f"#{issue}: generation handover does not advance from a real prior "
+            f"generation: gen={gen_new} prior={gen_prior}")
+        m_stale = re.search(r"stale_clear_refusal: generation=(\d+) -> ([^;]+); "
+                            r"newer_effect_after_stale=(\[[^\]]*\])", tr32)
+        assert m_stale, (
+            f"#{issue}: no stale_clear_refusal with a newer-effect readback in the "
+            f"bound transcript")
+        assert int(m_stale.group(1)) == gen_prior, (
+            f"#{issue}: stale clear does not target the real prior generation: "
+            f"{m_stale.group(1)} vs {gen_prior}")
+        assert m_stale.group(2).strip() != "accepted", (
+            f"#{issue}: stale clear was accepted, not refused")
+        assert m_stale.group(3) not in ("[]", "[None]", "[null]"), (
+            f"#{issue}: the newer effect did not remain after the stale clear: "
+            f"{m_stale.group(3)}")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.
@@ -809,6 +839,45 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr11.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr11), "issue #105 AC6")
+    # R33: a host field without an observed build number must fail.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, host="Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct"),
+            "issue #105 AC6")
+    # R32: a stale clear targeting a synthetic generation 0 (no real handover) fails.
+    import re as _re32
+    bad_tr12 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("stale_clear_refusal:"):
+            s = _re32.sub(r"generation=\d+", "generation=0", s, count=1)
+        bad_tr12.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr12), "issue #105 AC6")
+    # R32: a missing generation_handover re-apply fails.
+    bad_tr13 = [l for l in ev["transcript"]
+                if not str(l).startswith("generation_handover:")]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr13), "issue #105 AC6")
+    # R32: a stale clear that was ACCEPTED (not refused) fails.
+    bad_tr14 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("stale_clear_refusal:"):
+            s = _re32.sub(r"-> [^;]+;", "-> accepted;", s, count=1)
+        bad_tr14.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr14), "issue #105 AC6")
+    # R32: a newer effect that did NOT remain after the stale clear fails.
+    bad_tr15 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("stale_clear_refusal:"):
+            s = _re32.sub(r"newer_effect_after_stale=\[[^\]]*\]",
+                          "newer_effect_after_stale=[]", s, count=1)
+        bad_tr15.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr15), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")

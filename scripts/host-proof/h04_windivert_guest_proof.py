@@ -74,6 +74,16 @@ def authsig(path) -> tuple[str, str]:
     return "Unknown", ""
 
 
+def host_os_version() -> str:
+    """R33: observed host OS caption + build number, retained with the capture."""
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "$os = Get-CimInstance Win32_OperatingSystem; "
+         "'{0} build {1}' -f $os.Caption, $os.BuildNumber"],
+        capture_output=True, text=True, timeout=60).stdout.strip()
+    return out or "unknown"
+
+
 def b64(path) -> str:
     return base64.b64encode(Path(path).read_bytes()).decode()
 
@@ -693,7 +703,8 @@ def emit(args, vals: dict) -> None:
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": vals["generation"],
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": "Tower (Windows, Hyper-V host); guest W11 over PowerShell Direct",
+        "host": (f"Tower ({vals['host_os']}, Hyper-V host); "
+                 "guest W11 over PowerShell Direct"),
         # R13: the WinDivert version is the observed package version, not a
         # hardcoded distribution number.
         "topology": (f"guest-scoped windivert path {vals['path_key']}; guest-internal "
@@ -767,7 +778,7 @@ guest (W11) on the Tower Hyper-V host, driven through the real production path
 PowerShell Direct -> in-guest netfault_agent.ps1 -> WinDivert {vals['version']} loopback-TCP
 drop fixture). No efficacy claim beyond the captured measurements is made.
 
-Recorded host: Tower, Windows, Hyper-V host; guest W11 reached over PowerShell Direct.
+Recorded host: Tower, {vals['host_os']}, Hyper-V host; guest W11 reached over PowerShell Direct.
 
 Recorded guest: W11 (Windows 11 disposable guest), in-guest netfault_agent.ps1 v2.2.0 over PowerShell Direct.
 
@@ -910,13 +921,31 @@ def main() -> int:
                         and "unavailable" not in conc.lower())
 
     # --- 4. stale-clear refusal (generation handover) ----------------------
+    # R32: create a REAL generation handover first. Re-apply the same bounded
+    # template so the durable profile advances to a NEWER generation and the
+    # first apply's generation becomes a real, previously live prior
+    # generation. The stale clear below then targets that real prior
+    # generation against the newer effect, instead of a synthetic generation 0.
+    gen1 = profile.generation
+    profile = service.apply(FaultRequest("windivert", GUEST_ID, OWNER,
+                                         {"template_id": TEMPLATE_ID},
+                                         confirm=True, ttl_s=120))
+    note(f"generation_handover: reapplied gen={profile.generation} "
+         f"(prior gen={gen1}) state={profile.state} "
+         f"pass_through={profile.effective.get('pass_through')}")
+    # Stale clear targets gen1 (a real prior generation) against the newer
+    # effect at profile.generation. It must be REFUSED and must not remove the
+    # newer effect.
     try:
         service.clear(backend_id="windivert", path_key=profile.path_key,
-                      owner=OWNER, generation=profile.generation - 1, confirm=True)
+                      owner=OWNER, generation=gen1, confirm=True)
         stale = "accepted"
     except Exception as exc:
         stale = type(exc).__name__
-    note(f"stale_clear_refusal: generation={profile.generation - 1} -> {stale}")
+    post_stale = [p.state for p in service.status(backend_id="windivert")
+                  if p.path_key == profile.path_key]
+    note(f"stale_clear_refusal: generation={gen1} -> {stale}; "
+         f"newer_effect_after_stale={post_stale}")
 
     # --- 5. clear -> recovery (production clear isolated) ------------------
     cleared = service.clear(backend_id="windivert", path_key=profile.path_key,
@@ -1278,6 +1307,8 @@ def main() -> int:
         "generation": profile.generation, "baseline": baseline, "degraded": degraded,
         "recovery": recovery, "stale": stale, "physical_leg": physical_leg,
         "path_key": profile.path_key,
+        # R33: retain the observed host OS version/build with the capture.
+        "host_os": host_os_version(),
         "production": production, "agent_loss": agent_loss, "guest_reboot": guest_reboot,
         "watchdog": watchdog, "vm_removal": vm_removal, "claims": claims,
         "version": wdinfo["version"], "version_source_label": wdinfo["version_source_label"],
