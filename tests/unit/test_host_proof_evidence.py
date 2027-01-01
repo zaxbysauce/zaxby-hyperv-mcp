@@ -1185,6 +1185,10 @@ def test_h04_capture_complete_rejects_base_partial_and_accepts_full():
     # R44-1: both positive phrases present, but a failure marker after them.
     failed = dict(full, watchdog_cleanup="present before; absent after not observed; cleanup failed")
     assert complete(failed) is False
+    # R46-1: negated after-state — "not absent after" contains "absent after" but
+    # says the task remained present, so cleanup did not happen.
+    failed = dict(full, watchdog_cleanup="present before; not absent after")
+    assert complete(failed) is False
     failed = dict(full, pass_through_after_agent_loss="agent-loss leg did not recover; unknown")
     assert complete(failed) is False
 

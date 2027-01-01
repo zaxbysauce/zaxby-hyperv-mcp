@@ -57,8 +57,10 @@ _H04_LEG_BAD = ("unknown", "failed", "not observed", "could not", "did not recov
 _H04_WD_NEG = ("not present before", "no present before", "was not present",
                "were not present", "never present", "not present at")
 #: Failure markers that must not appear in a successful watchdog observation even
-#: when the positive before/after phrases are present (R44-1).
-_H04_WD_BAD = ("not observed", "failed", "could not", "unobserved")
+#: when the positive before/after phrases are present (R44-1). "not absent" is a
+#: negated after-state: the task remained present, so cleanup did not happen
+#: (R46-1).
+_H04_WD_BAD = ("not observed", "failed", "could not", "unobserved", "not absent")
 
 
 def _h04_leg_success(field: str, val: str) -> bool:
