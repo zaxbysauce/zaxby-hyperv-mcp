@@ -841,6 +841,12 @@ def main() -> int:
          json.dumps([{"state": p.state, "path": p.path_key} for p in status]))
     dl = guest_ps(f"if(Test-Path '{GUEST_DIR}\\drop-alive'){{'alive pid '+(Get-Content '{GUEST_DIR}\\drop-alive')}}else{{'no drop-alive'}}", cred, timeout=15)
     note(f"droploop_after_apply: {dl}")
+    # R24: observe endpoint protection concurrently with the active driver and the
+    # applied bounded fault, so compatibility is established while both are active,
+    # not only before/after. This contemporaneous observation gates completeness.
+    ep_concurrent = endpoint_products(cred)
+    note(f"endpoint_compat_concurrent: driver=Running fault=applied "
+         f"protection_observed [{ep_concurrent}]")
     time.sleep(3)
     degraded_probe = probe_guest(cred)
     degraded = degraded_probe["latency"]
@@ -1211,11 +1217,16 @@ def main() -> int:
                      f"guest_reboot probe {after_reboot:.2f} ms"},
     ]
 
-    # R18/R22: completeness also requires a usable endpoint observation and a running
-    # driver service, so an unobserved endpoint leg cannot be emitted as executed. The
-    # endpoint product must be observed ACTIVE (enabled), not merely listed: a disabled
-    # product does not establish compatibility.
-    ep_ok = ("unavailable" not in ep_products.lower()
+    # R18/R22/R24: completeness also requires a usable endpoint observation and a
+    # running driver service, so an unobserved endpoint leg cannot be emitted as
+    # executed. The endpoint product must be observed ACTIVE (enabled), not merely
+    # listed, AND the active-protection observation must be concurrent with the active
+    # driver and the applied bounded fault (ep_concurrent), so a protection-state change
+    # between observations cannot produce the same result.
+    ep_ok = ("unavailable" not in ep_concurrent.lower()
+             and "unverified" not in ep_concurrent.lower()
+             and "realtime=true" in ep_concurrent.lower()
+             and "unavailable" not in ep_products.lower()
              and "unverified" not in ep_products.lower()
              and "realtime=true" in ep_products.lower())
     driver_ok = wdinfo["driver_status"] == "Running"
@@ -1240,8 +1251,9 @@ def main() -> int:
         "driver_signed": wdinfo["driver_signed"], "signer": wdinfo["signer"],
         "dll_status": wdinfo["dll_status"], "sys_status": wdinfo["sys_status"],
         "endpoint": (f"WinDivert {wdinfo['version']} kernel driver service status="
-                     f"{wdinfo['driver_status'] or 'unknown'} after sc.exe start; co-resident with "
-                     f"guest endpoint protection observed as [{ep_products}]; "
+                     f"{wdinfo['driver_status'] or 'unknown'} after sc.exe start; endpoint "
+                     f"protection observed concurrently with the active driver and the applied "
+                     f"bounded fault as [{ep_concurrent}]; post-reboot observation [{ep_products}]; "
                      f"apply state readback={profile.state}"),
     }
     emit(args, vals)

@@ -387,6 +387,12 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: endpoint_security_compat records no observed ACTIVE endpoint product "
             f"(real-time protection must be observed enabled, not merely service-enabled or "
             f"listed): {ev.get('endpoint_security_compat')!r}")
+        # R24: the active-protection observation must be concurrent with the active
+        # driver and the applied bounded fault, not only before/after.
+        assert "concurrent" in ep, (
+            f"#{issue}: endpoint_security_compat does not record a concurrent observation "
+            f"with the active driver and applied fault: "
+            f"{ev.get('endpoint_security_compat')!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
                                              "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
@@ -612,6 +618,13 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         _validate_ev(176, stem, dict(
             ev, endpoint_security_compat="status=running; av=[SomeAV] defender=True "
                                         "realtime=False amproduct=Off"),
+            "issue #105 AC6")
+    # R24: an active-protection record with no concurrent observation fails even
+    # though it keeps the running marker and realtime=true.
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(
+            ev, endpoint_security_compat="status=running; av=[Windows Defender] "
+                                        "realtime=True"),
             "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
