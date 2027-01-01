@@ -246,9 +246,12 @@ def endpoint_products(cred) -> str:
         "$fw=@(); try { $fw += Get-CimInstance -Namespace root/SecurityCenter2 "
         "-ClassName FirewallProduct -ErrorAction Stop | "
         "ForEach-Object { [string]$_.displayName } } catch { }; "
-        "$def='unavailable'; try { $def=[string](Get-MpComputerStatus "
-        "-ErrorAction Stop).AMServiceEnabled } catch { }; "
-        "'av=[' + ($av -join ';') + '] fw=[' + ($fw -join ';') + '] defender=' + $def",
+        "$def='unavailable'; $rts='unavailable'; $aps='unavailable'; "
+        "try { $s=Get-MpComputerStatus -ErrorAction Stop; "
+        "$def=[string]$s.AMServiceEnabled; $rts=[string]$s.RealTimeProtectionEnabled; "
+        "$aps=[string]$s.AMProductState } catch { }; "
+        "'av=[' + ($av -join ';') + '] fw=[' + ($fw -join ';') + '] defender=' + $def "
+        "+ ' realtime=' + $rts + ' amproduct=' + $aps",
         cred, timeout=30)
     line = [l.strip() for l in out.splitlines() if l.strip().startswith("av=")]
     if not line:
@@ -589,26 +592,39 @@ def provision(args, cred) -> dict:
         f"'{sha256(AGENT_SRC)}','Machine')", cred)
     # Bind the running guest service and the deployed driver file to the verified
     # package bytes (review R20). The guest VHDX persists across captures, so a prior
-    # WinDivert service may exist with a different binary path; stop and remove it,
-    # then create it pointing at the copied guest file so the running service loads the
-    # verified bytes. Record the service binary path and the guest-side file hashes and
-    # fail closed unless they resolve to the verified component.
-    guest_ps("Stop-Service -Name 'WinDivert' -Force -ErrorAction SilentlyContinue;"
-             " & sc.exe delete WinDivert | Out-Null; Start-Sleep -Seconds 2", cred, timeout=40)
+    # WinDivert service may exist. Stop and remove it, confirming it is GONE, then
+    # create and start it pointing at the copied guest file, confirming it runs. Fail
+    # closed at each step so a pre-existing service cannot satisfy the binding and the
+    # loaded-image identity is trustworthy: the service that is Running was created
+    # from the guest file whose hash equals the verified component.
+    guest_ps("Stop-Service -Name 'WinDivert' -Force -ErrorAction SilentlyContinue",
+             cred, timeout=40)
+    gone = ""
+    for _ in range(15):
+        gone = guest_ps("sc.exe query WinDivert 2>&1 | Out-String", cred, timeout=20)
+        if "1060" in gone or "does not exist" in gone:
+            break
+        guest_ps("& sc.exe delete WinDivert | Out-Null", cred, timeout=20)
+        time.sleep(1)
+    if not ("1060" in gone or "does not exist" in gone):
+        raise SystemExit(f"WinDivert service was not removed before rebinding: {gone.strip()}")
     # Poll until the service reports Running: a just-deleted service can be pending,
     # so a single create/start can race. Retrying create is harmless on an existing
     # service.
     drv = ""
     for _ in range(12):
-        drv = guest_ps(
-            "& sc.exe create WinDivert type= kernel start= demand "
-            "binPath= 'C:\\ProgramData\\HyperV-Mcp\\WinDivert64.sys' | Out-Null;"
-            " & sc.exe start WinDivert | Out-Null; Start-Sleep -Seconds 2;"
-            " (Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status",
-            cred).strip()
+        guest_ps("& sc.exe create WinDivert type= kernel start= demand "
+                 "binPath= 'C:\\ProgramData\\HyperV-Mcp\\WinDivert64.sys' | Out-Null",
+                 cred, timeout=20)
+        guest_ps("& sc.exe start WinDivert | Out-Null", cred, timeout=20)
+        time.sleep(2)
+        drv = guest_ps("(Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status",
+                       cred, timeout=20).strip()
         if drv == "Running":
             break
-        time.sleep(2)
+    if drv != "Running":
+        raise SystemExit(f"WinDivert service did not reach Running after rebinding: "
+                         f"{drv or 'unknown'}")
     # Kernel-driver services are not reliably returned by Win32_Service; read the
     # service ImagePath from the registry, which is what the service manager loads.
     svc_bin = guest_ps("(Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WinDivert'"
@@ -619,15 +635,15 @@ def provision(args, cred) -> dict:
     guest_dll_hash = guest_ps(
         f"(Get-FileHash -Algorithm SHA256 -LiteralPath '{GUEST_DIR}\\WinDivert.dll')"
         f".Hash.ToLower()", cred, timeout=30).strip()
-    note(f"windivert_service_binding: binPath={svc_bin} guest_sys_sha256={guest_sys_hash} "
-         f"guest_dll_sha256={guest_dll_hash}")
+    note(f"windivert_service_binding: removed_then_recreated binPath={svc_bin} "
+         f"guest_sys_sha256={guest_sys_hash} guest_dll_sha256={guest_dll_hash} status={drv}")
     if guest_sys_hash != local_sys or guest_dll_hash != local_dll:
         raise SystemExit(f"guest-side WinDivert file hashes do not match the verified package: "
                          f"sys {guest_sys_hash} vs {local_sys}, dll {guest_dll_hash} vs {local_dll}")
     if f"{GUEST_DIR}\\WinDivert64.sys".lower() not in svc_bin.lower().strip('"'):
         raise SystemExit(f"WinDivert service binary path does not resolve to the verified guest "
                          f"driver file: {svc_bin}")
-    note(f"windivert_driver: service=WinDivert status={drv or 'unknown'}")
+    note(f"windivert_driver: service=WinDivert status={drv}")
     note(f"endpoint_security_compat: WinDivert {version} kernel driver service status="
          f"{drv or 'unknown'} after sc.exe start; co-resident with guest endpoint protection; "
          f"the apply-conflict readback is recorded in the apply leg, not assumed here")
@@ -1201,7 +1217,7 @@ def main() -> int:
     # product does not establish compatibility.
     ep_ok = ("unavailable" not in ep_products.lower()
              and "unverified" not in ep_products.lower()
-             and "defender=true" in ep_products.lower())
+             and "realtime=true" in ep_products.lower())
     driver_ok = wdinfo["driver_status"] == "Running"
 
     vals = {

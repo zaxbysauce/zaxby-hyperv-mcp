@@ -321,6 +321,17 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             m = _re21.search(h + r"=([0-9a-f]{64})", tr)
             assert m and m.group(1) == str(pkg.get(h, "")), (
                 f"#{issue}: windivert_package.{h} does not match the bound transcript hash")
+        # R23: the guest-side service-binding hashes must ALSO match the structured
+        # package hashes. The package line precedes the binding line, so a
+        # first-occurrence search would miss a changed guest-binding hash; bind each
+        # named guest-binding hash to the same component value.
+        for struct_field, bind_key in (("sys_sha256", "guest_sys_sha256"),
+                                       ("dll_sha256", "guest_dll_sha256")):
+            sv = str(pkg.get(struct_field, ""))
+            ms = _re21.findall(bind_key + r"=([0-9a-f]{64})", tr)
+            assert ms and all(m == sv for m in ms), (
+                f"#{issue}: windivert_package.{struct_field} does not match every "
+                f"{bind_key} occurrence in the bound transcript")
         for field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
             val = str(ev.get(field, "")).lower()
             assert "pass_through after" in val, (
@@ -372,10 +383,10 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         assert "status=running" in ep, (
             f"#{issue}: endpoint_security_compat does not record the WinDivert driver service "
             f"observed running: {ev.get('endpoint_security_compat')!r}")
-        assert "defender=true" in ep, (
+        assert "realtime=true" in ep, (
             f"#{issue}: endpoint_security_compat records no observed ACTIVE endpoint product "
-            f"(the protection must be observed enabled, not merely listed): "
-            f"{ev.get('endpoint_security_compat')!r}")
+            f"(real-time protection must be observed enabled, not merely service-enabled or "
+            f"listed): {ev.get('endpoint_security_compat')!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
                                              "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
@@ -524,6 +535,14 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={
             **pkg, "sys_sha256": "0" * 64}), "issue #105 AC6")
+    # R23: a guest-binding hash that contradicts the structured package hash fails on
+    # its own, even though the package line and the structured hash are unchanged (a
+    # first-occurrence search would have missed it).
+    import re as _re23
+    bad_tr = [_re23.sub(r"guest_sys_sha256=[0-9a-f]{64}",
+                        "guest_sys_sha256=" + "0" * 64, str(l)) for l in ev["transcript"]]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr), "issue #105 AC6")
     # Version guard: an empty version fails on its own.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, windivert_package={**pkg, "version": ""}),
@@ -591,7 +610,8 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
     # running marker and a product name.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(
-            ev, endpoint_security_compat="status=running; av=[SomeAV] defender=False"),
+            ev, endpoint_security_compat="status=running; av=[SomeAV] defender=True "
+                                        "realtime=False amproduct=Off"),
             "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
