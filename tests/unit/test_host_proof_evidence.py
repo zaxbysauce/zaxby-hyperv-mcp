@@ -393,25 +393,27 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: endpoint_security_compat does not record a concurrent observation "
             f"with the active driver and applied fault: "
             f"{ev.get('endpoint_security_compat')!r}")
-        # R25: bind the concurrent observation structurally. Parse the fields of the
-        # transcript's endpoint_compat_concurrent line and require driver=Running,
-        # fault_filter=alive AND exactly one realtime=True token, so the values cannot
-        # come from different observations and a contradictory or extra realtime value
-        # on the same line is rejected (a whole-string substring check would accept a
-        # line whose concurrent protection is false while a later token is true).
+        # R25/R26: bind the concurrent observation structurally. Parse EVERY field of
+        # the transcript's endpoint_compat_concurrent line and require exactly one
+        # token each for driver=Running, fault_filter=alive AND realtime=True, so the
+        # values cannot come from different observations and a contradictory or extra
+        # value of ANY field on the same line is rejected (a first-match search would
+        # accept a line that appends driver=Stopped or fault_filter=absent).
         import re as _re25
         conc = [str(l) for l in ev.get("transcript", [])
                 if "endpoint_compat_concurrent:" in str(l)]
         assert conc, (
             f"#{issue}: no endpoint_compat_concurrent observation in the bound transcript")
         cl = conc[0]
-        m_drv = _re25.search(r"\bdriver=(\S+)", cl)
-        m_ff = _re25.search(r"\bfault_filter=(\S+)", cl)
+        m_drv = _re25.findall(r"\bdriver=(\S+)", cl)
+        m_ff = _re25.findall(r"\bfault_filter=(\S+)", cl)
         m_rt = _re25.findall(r"\brealtime=(\S+)", cl)
-        assert m_drv and m_drv.group(1) == "Running", (
-            f"#{issue}: concurrent observation does not show the driver running: {cl!r}")
-        assert m_ff and m_ff.group(1) == "alive", (
-            f"#{issue}: concurrent observation does not show the fault filter live: {cl!r}")
+        assert len(m_drv) == 1 and m_drv[0] == "Running", (
+            f"#{issue}: concurrent observation does not show exactly one driver token "
+            f"equal to Running: {cl!r}")
+        assert len(m_ff) == 1 and m_ff[0] == "alive", (
+            f"#{issue}: concurrent observation does not show exactly one fault_filter "
+            f"token equal to alive: {cl!r}")
         assert len(m_rt) == 1 and m_rt[0] == "True", (
             f"#{issue}: concurrent observation does not show exactly one real-time "
             f"protection token equal to True: {cl!r}")
@@ -460,11 +462,25 @@ def test_external_transcript_binds_to_evidence(issue, criterion, doc_stem, ev_st
     external = [ln for ln in tr_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert external, f"#{issue}: external transcript {doc_stem}.txt is empty"
     ev = _evidence(issue, ev_stem)
-    evidence_lines = {str(t) for t in ev.get("transcript", [])}
-    missing = [ln for ln in external if ln not in evidence_lines]
-    assert not missing, (
-        f"#{issue}: external transcript has {len(missing)} line(s) not in the "
-        f"evidence transcript, e.g. {missing[0]!r}")
+    evidence_lines = [str(t) for t in ev.get("transcript", [])]
+    ev_set = set(evidence_lines)
+    ext_set = set(external)
+    # R27: bind BOTH directions. Every external line must be in the evidence
+    # transcript AND every evidence line must be in the external file, so neither
+    # artifact can drop a line the other relies on (a one-way check would let the
+    # external file omit the concurrent observation while the binding still passed).
+    missing_in_json = [ln for ln in external if ln not in ev_set]
+    assert not missing_in_json, (
+        f"#{issue}: external transcript has {len(missing_in_json)} line(s) not in the "
+        f"evidence transcript, e.g. {missing_in_json[0]!r}")
+    missing_in_external = [ln for ln in evidence_lines if ln not in ext_set]
+    assert not missing_in_external, (
+        f"#{issue}: evidence transcript has {len(missing_in_external)} line(s) not in the "
+        f"external transcript, e.g. {missing_in_external[0]!r}")
+    # Preserve line order and duplicates so the two artifacts are the same record.
+    assert external == evidence_lines, (
+        f"#{issue}: external transcript and evidence transcript differ in order or "
+        f"duplicates")
 
 
 def test_no_bearer_credentials_in_any_artifact():
@@ -670,6 +686,25 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr2.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr2), "issue #105 AC6")
+    # R26: a concurrent line that keeps driver=Running/fault_filter=alive but appends a
+    # contradictory driver=Stopped must fail (the single-token rule rejects it).
+    bad_tr3 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if "endpoint_compat_concurrent:" in s:
+            s = s + " driver=Stopped"
+        bad_tr3.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr3), "issue #105 AC6")
+    # R26: a concurrent line that appends a contradictory fault_filter=absent must fail.
+    bad_tr4 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if "endpoint_compat_concurrent:" in s:
+            s = s + " fault_filter=absent"
+        bad_tr4.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr4), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
