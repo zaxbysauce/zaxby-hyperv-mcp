@@ -21,7 +21,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -823,8 +822,13 @@ def main() -> int:
         raise SystemExit("no --windivert-dir")
 
     # R34: retain the actual capture invocation (secrets redacted) as the first
-    # line of the bound command transcript.
-    note("invocation: " + re.sub(r"(--password\s+)\S+", r"\1***", " ".join(sys.argv)))
+    # line of the bound command transcript. R41: redact the parsed password for
+    # every accepted argument form (--password VALUE and --password=VALUE), not
+    # just the whitespace-separated form.
+    invocation = " ".join(sys.argv)
+    if args.password:
+        invocation = invocation.replace(args.password, "***")
+    note("invocation: " + invocation)
 
     from hyperv_mcp import pswindows, credentials
     from hyperv_mcp.config import Config
