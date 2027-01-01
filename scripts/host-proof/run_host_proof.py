@@ -953,7 +953,11 @@ def proof_h04() -> dict:
         "proof": "h04-windivert-host-proof",
         "issue": 176,
         "criterion": "issue #105 AC6",
-        "status": "executed",
+        # R40: the physical-guest leg is the canonical h04 axis. When it is
+        # blocked (no provisioned guest credential) this legacy CLI must not
+        # claim status=executed; record the blocked leg instead so a blocked
+        # physical path can never be mistaken for a completed host proof.
+        "status": "executed" if physical_guest_leg == "guest_apply=ok" else "blocked",
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": profile.generation,
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
