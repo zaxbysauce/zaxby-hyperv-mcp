@@ -536,11 +536,17 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: no guest command retained in the bound transcript")
         for line in guest_cmd_lines:
             try:
-                json.loads(line[len("guest_cmd: "):])
+                decoded = json.loads(line[len("guest_cmd: "):])
             except (ValueError, TypeError) as exc:
                 raise AssertionError(
                     f"#{issue}: guest command is not a faithful JSON record: "
                     f"{line[:80]!r} ({exc})") from exc
+            # R38: the decoded value must be a STRING. Valid JSON null, numbers,
+            # arrays, and objects parse but do not reconstruct a command string.
+            if not isinstance(decoded, str):
+                raise AssertionError(
+                    f"#{issue}: guest command is not a JSON string: "
+                    f"{line[:80]!r}")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.
@@ -1024,6 +1030,17 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr26.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr26), "issue #105 AC6")
+    # R38: a guest command that is valid JSON but NOT a string fails.
+    bad_tr27 = []
+    replaced = False
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("guest_cmd: ") and not replaced:
+            s = "guest_cmd: 42"
+            replaced = True
+        bad_tr27.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr27), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")

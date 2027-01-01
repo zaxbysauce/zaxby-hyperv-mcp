@@ -679,12 +679,20 @@ def provision(args, cred) -> dict:
          f"{drv or 'unknown'} after sc.exe start; co-resident with guest endpoint protection; "
          f"the apply-conflict readback is recorded in the apply leg, not assumed here")
     note("provisioned: windivert+driver+agent+manifest+fixture+env pins")
-    guest_ps(
+    # R37: test each REAL guest path with the actual loop variable (Join-Path, not
+    # a single-quoted literal that would freeze "$f"), and require the success
+    # marker in the output so a missing file cannot pass vacuously. guest_ps only
+    # checks the remoting "ok" flag, not the guest exit code, so the preflight must
+    # verify its own result.
+    preflight_out = guest_ps(
         f"$missing=@(); foreach($f in 'WinDivert.dll','WinDivert64.sys','netfault_agent.ps1',"
         f"'droploop.ps1','echoloop.ps1','fixture.ps1','network-fault-manifest.json')"
-        f"{{ if(-not(Test-Path -LiteralPath '{GUEST_DIR}\\$f')){{$missing+=$f}} }};"
-        f" if($missing.Count){{ throw ('missing guest files: '+($missing -join ',')) }};'all-present'",
+        f"{{ $p=Join-Path '{GUEST_DIR}' $f; if(-not(Test-Path -LiteralPath $p)){{$missing+=$f}} }};"
+        f" if($missing.Count){{ 'MISSING:' + ($missing -join ',') }} else {{ 'all-present' }}",
         cred)
+    if "all-present" not in preflight_out:
+        raise SystemExit(f"guest file preflight did not confirm all guest files: "
+                         f"{preflight_out!r}")
     start_echo(cred)
     wait_echo(cred)
     note("echo listener started")
@@ -912,7 +920,7 @@ def main() -> int:
         "$rts='unavailable'; try { $rts=[string](Get-MpComputerStatus "
         "-ErrorAction Stop).RealTimeProtectionEnabled } catch { };"
         "'driver='+$drv+' fault_filter='+$dls+' av=['+($av -join ';')+'] realtime='+$rts",
-        cred, timeout=30).strip()
+        cred, timeout=60).strip()
     note(f"endpoint_compat_concurrent: {conc}")
 
     def _cfield(key: str) -> str:
