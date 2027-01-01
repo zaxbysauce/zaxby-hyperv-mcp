@@ -821,12 +821,12 @@ def emit(args, vals: dict) -> None:
     doc = f"""# WinDivert guest host proof (issue #105 AC6)
 
 Status: **{status_word}**. The physical guest leg ran on a real disposable Windows 11
-guest (W11) on the Tower Hyper-V host, driven through the real production path
+guest (W11) on the {vals['host_name']} Hyper-V host, driven through the real production path
 (build_service -> WinDivertBackend -> WinDivertAgentClient -> _GuestTransport ->
 PowerShell Direct -> in-guest netfault_agent.ps1 -> WinDivert {vals['version']} loopback-TCP
 drop fixture). No efficacy claim beyond the captured measurements is made.
 
-Recorded host: Tower, {vals['host_os']}, Hyper-V host; guest W11 reached over PowerShell Direct.
+Recorded host: {vals['host_name']}, {vals['host_os']}, Hyper-V host; guest W11 reached over PowerShell Direct.
 
 Recorded guest: W11 (Windows 11 disposable guest), in-guest netfault_agent.ps1 v{vals['agent_version']} over PowerShell Direct.
 
@@ -834,7 +834,7 @@ Recorded topology: guest-scoped windivert path {vals['path_key']}; guest-interna
 
 Recorded fixture: in-guest netfault_agent.ps1 + WinDivert {vals['version']} loopback-TCP drop fixture (filter 'tcp.DstPort == 17001 or tcp.SrcPort == 17001'), hash-pinned manifest gated.
 
-Measured result: {measured_result} {degraded_note}
+Measured result: {measured_result} {degraded_note} The bounded effect is measured only on the guest-internal synthetic path 127.0.0.1:17001; no out-of-scope control port was probed while the fault was applied, so no residual effect beyond the loopback-TCP template is claimed.
 
 Cleanup readback: {vals['agent_loss']}. {vals['guest_reboot']}. {vals['watchdog']}. {vals['vm_removal']}. No bearer credentials or customer traffic were recorded.
 
@@ -1043,10 +1043,13 @@ def main() -> int:
     # must be refused at the host fence and at the guest control endpoint, and the
     # newer effect must remain degraded. The validator rejects these too; this gate
     # stops the capture before emit instead of trusting the readback.
-    if stale == "accepted":
-        raise SystemExit("stale clear was accepted; expected a refusal")
-    if ep_stale.startswith("error:"):
-        raise SystemExit(f"endpoint stale-clear refusal record errored: {ep_stale}")
+    if stale != "NetworkFaultConflict":
+        raise SystemExit(f"host stale clear was not a generation conflict: {stale!r}")
+    if not ep_stale.startswith("refused:"):
+        raise SystemExit(f"endpoint stale clear was not refused: {ep_stale!r}")
+    if "stale generation" not in ep_stale.lower():
+        raise SystemExit(
+            f"endpoint stale-clear refusal is not a stale-generation refusal: {ep_stale!r}")
     if not still_degraded:
         raise SystemExit("newer effect no longer degraded after the stale clear")
     stale_leg_ok = True
