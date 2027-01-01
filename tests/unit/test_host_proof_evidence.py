@@ -1125,3 +1125,20 @@ def test_h04_parser_rejects_abbreviated_password_options():
     # Full forms are accepted.
     assert ap.parse_args(["--password", "Secret", "--windivert-dir", "D:\\x"]).password == "Secret"
     assert ap.parse_args(["--password=Secret", "--windivert-dir", "D:\\x"]).password == "Secret"
+
+
+def test_h04_legacy_status_claims_executed_only_on_applied_leg():
+    """M3/R40: the legacy h04 CLI status conditional must claim executed only when
+    the physical-guest leg applied (guest_apply=ok) and blocked otherwise, so a
+    blocked leg can never be mistaken for a completed host proof. Mutant: invert
+    the condition or always return executed."""
+    import importlib.util
+    rhp_path = _REPO / "scripts" / "host-proof" / "run_host_proof.py"
+    spec = importlib.util.spec_from_file_location("run_host_proof", rhp_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    status = mod._h04_legacy_status
+    assert status("guest_apply=ok") == "executed"
+    assert status("blocked") == "blocked"
+    assert status("guest_apply=error") == "blocked"
+    assert status("") == "blocked"

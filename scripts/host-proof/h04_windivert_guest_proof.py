@@ -998,12 +998,14 @@ def main() -> int:
     # Stale clear targets gen1 (a real prior generation) against the newer
     # effect at profile.generation. It must be REFUSED and must not remove the
     # newer effect.
+    stale_reason = None
     try:
         service.clear(backend_id="windivert", path_key=profile.path_key,
                       owner=OWNER, generation=gen1, confirm=True)
         stale = "accepted"
     except Exception as exc:
         stale = type(exc).__name__
+        stale_reason = getattr(exc, "reason", None)
     post_stale = [p.state for p in service.status(backend_id="windivert")
                   if p.path_key == profile.path_key]
     note(f"stale_clear_refusal: generation={gen1} -> {stale}; "
@@ -1043,8 +1045,10 @@ def main() -> int:
     # must be refused at the host fence and at the guest control endpoint, and the
     # newer effect must remain degraded. The validator rejects these too; this gate
     # stops the capture before emit instead of trusting the readback.
-    if stale != "NetworkFaultConflict":
-        raise SystemExit(f"host stale clear was not a generation conflict: {stale!r}")
+    if stale != "NetworkFaultConflict" or stale_reason != "stale_generation":
+        raise SystemExit(
+            f"host stale clear was not a stale-generation conflict: "
+            f"{stale!r}/{stale_reason!r}")
     if not ep_stale.startswith("refused:"):
         raise SystemExit(f"endpoint stale clear was not refused: {ep_stale!r}")
     if "stale generation" not in ep_stale.lower():

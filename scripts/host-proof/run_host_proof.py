@@ -34,6 +34,13 @@ TRANSCRIPT_DIR = REPO / "docs" / "validation" / "transcripts"
 OWNER = "hostproof-173-176"
 
 
+def _h04_legacy_status(physical_guest_leg: str) -> str:
+    # R40: the legacy h04 CLI claims status=executed only when the physical-guest
+    # leg actually applied (guest_apply=ok). A blocked leg must never be mistaken
+    # for a completed host proof.
+    return "executed" if physical_guest_leg == "guest_apply=ok" else "blocked"
+
+
 def _write_config(name: str, cfg: dict) -> Path:
     LAB.mkdir(parents=True, exist_ok=True)
     path = LAB / f"cfg-{name}.json"
@@ -957,7 +964,7 @@ def proof_h04() -> dict:
         # blocked (no provisioned guest credential) this legacy CLI must not
         # claim status=executed; record the blocked leg instead so a blocked
         # physical path can never be mistaken for a completed host proof.
-        "status": "executed" if physical_guest_leg == "guest_apply=ok" else "blocked",
+        "status": _h04_legacy_status(physical_guest_leg),
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": profile.generation,
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
