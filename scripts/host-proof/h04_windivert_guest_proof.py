@@ -105,8 +105,10 @@ def _cfg(state_db: str):
 
 
 def guest_ps(script: str, cred, timeout: int = 120, elevated: bool = True) -> str:
-    # R34: retain the actual guest command in the bound command transcript.
-    note("guest_cmd: " + " ".join(script.split()))
+    # R34: retain the actual guest command in the bound command transcript as an
+    # escaped JSON string, so every original byte (including line breaks and
+    # whitespace inside strings) is preserved and a reader can reconstruct it.
+    note("guest_cmd: " + json.dumps(script))
     from hyperv_mcp.guestexec import guest_run_ps
     out = guest_run_ps(_cfg(r"D:\AgentTemp\h04-guestexec.sqlite"), VM, script,
                        cred=cred, timeout_ms=timeout * 1000, elevated=elevated,
