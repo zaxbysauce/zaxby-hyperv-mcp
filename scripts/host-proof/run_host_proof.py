@@ -56,6 +56,9 @@ _H04_LEG_BAD = ("unknown", "failed", "not observed", "could not", "did not recov
 #: Negated before-state markers for the watchdog present-before/absent-after seam.
 _H04_WD_NEG = ("not present before", "no present before", "was not present",
                "were not present", "never present", "not present at")
+#: Failure markers that must not appear in a successful watchdog observation even
+#: when the positive before/after phrases are present (R44-1).
+_H04_WD_BAD = ("not observed", "failed", "could not", "unobserved")
 
 
 def _h04_leg_success(field: str, val: str) -> bool:
@@ -73,7 +76,9 @@ def _h04_leg_success(field: str, val: str) -> bool:
     if field == "watchdog_cleanup":
         if "present before" not in v or "absent after" not in v:
             return False
-        return not any(n in v for n in _H04_WD_NEG)
+        if any(n in v for n in _H04_WD_NEG):
+            return False
+        return not any(b in v for b in _H04_WD_BAD)
     if field == "vm_removal_cleanup":
         if "media.vm_remove" not in val or "status=removed" not in val or "absent" not in v:
             return False

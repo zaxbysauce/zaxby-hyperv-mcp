@@ -1182,6 +1182,9 @@ def test_h04_capture_complete_rejects_base_partial_and_accepts_full():
     assert complete(failed) is False
     failed = dict(full, watchdog_cleanup="watchdog task was absent before the test; cleanup failed")
     assert complete(failed) is False
+    # R44-1: both positive phrases present, but a failure marker after them.
+    failed = dict(full, watchdog_cleanup="present before; absent after not observed; cleanup failed")
+    assert complete(failed) is False
     failed = dict(full, pass_through_after_agent_loss="agent-loss leg did not recover; unknown")
     assert complete(failed) is False
 
@@ -1203,3 +1206,53 @@ def test_h04_emit_names_partial_run_does_not_touch_canonical():
     assert part[1].endswith(".partial.txt")
     assert part[2].endswith(".partial.md")
     assert not (set(part) & set(canon))
+
+
+def test_h04_emit_writes_refs_match_written_names(tmp_path):
+    """R45-1: the emitted doc and evidence JSON must reference the names the run
+    actually wrote. A complete run writes canonical names and its refs point to
+    them; an incomplete run writes .partial names and its refs must point to the
+    .partial names, never the canonical ones. Mutant: hardcoded canonical refs
+    in the partial package."""
+    import argparse
+    import importlib.util
+    import json as _json
+    gen_path = _REPO / "scripts" / "host-proof" / "h04_windivert_guest_proof.py"
+    spec = importlib.util.spec_from_file_location("h04_gen_emit_refs", gen_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    vals = {
+        "capture_complete": True, "generation": 2, "host_name": "TOWER", "host_os": "win11",
+        "version": "2.2.0", "path_key": "windivert:17001", "agent_version": "2.2.0",
+        "version_source_label": "WinDivert64.sys", "driver_signed": True, "signer": "Bass",
+        "dll_status": "AuthentiCode", "sys_status": "AuthentiCode",
+        "dll_sha256": "a" * 64, "sys_sha256": "b" * 64, "provenance": "official",
+        "endpoint": "status=running", "agent_loss": "pass_through after agent loss",
+        "guest_reboot": "pass_through after reboot", "watchdog": "watchdog cleaned",
+        "vm_removal": "media.vm_remove status=removed absent", "baseline": 10.0,
+        "degraded": 1500.0, "recovery": 10.0, "stale": "refused", "degraded_relaunched": False,
+        "clear_isolated": True, "physical_leg": "applied", "production": "built",
+        "claims": ["c1"],
+    }
+    mod.REPO = tmp_path
+    mod.emit(argparse.Namespace(), dict(vals, capture_complete=True))
+    canon_ev = tmp_path / "docs/validation/capability-plan/h04-windivert-host-proof-evidence.json"
+    canon_doc = tmp_path / "docs/validation/h04-windivert-host-proof.md"
+    assert canon_ev.exists() and canon_doc.exists()
+    evj = _json.loads(canon_ev.read_text(encoding="utf-8"))
+    assert evj["evidence_document"] == "h04-windivert-host-proof.md"
+    doc = canon_doc.read_text(encoding="utf-8")
+    assert "transcripts/h04-windivert-host-proof.txt" in doc
+    assert "capability-plan/h04-windivert-host-proof-evidence.json" in doc
+    # Incomplete run: partial names, and refs must point to them.
+    mod.emit(argparse.Namespace(), dict(vals, capture_complete=False))
+    part_ev = tmp_path / "docs/validation/capability-plan/h04-windivert-host-proof-evidence.partial.json"
+    part_doc = tmp_path / "docs/validation/h04-windivert-host-proof.partial.md"
+    assert part_ev.exists() and part_doc.exists()
+    evj2 = _json.loads(part_ev.read_text(encoding="utf-8"))
+    assert evj2["status"] == "not_executed"
+    assert evj2["evidence_document"] == "h04-windivert-host-proof.partial.md"
+    doc2 = part_doc.read_text(encoding="utf-8")
+    assert "transcripts/h04-windivert-host-proof.partial.txt" in doc2
+    assert "capability-plan/h04-windivert-host-proof-evidence.partial.json" in doc2
+    assert "transcripts/h04-windivert-host-proof.txt." not in doc2

@@ -752,6 +752,12 @@ def emit(args, vals: dict) -> None:
     out = REPO / "docs" / "validation"
     (out / "capability-plan").mkdir(parents=True, exist_ok=True)
     (out / "transcripts").mkdir(parents=True, exist_ok=True)
+    # R44-2/R45-1: an incomplete physical run must not replace a completed
+    # canonical package. Select the output names FIRST so the evidence JSON and
+    # the doc template reference exactly the names this run writes: canonical
+    # names for a complete capture, .partial names otherwise.
+    complete = bool(vals["capture_complete"])
+    ev_name, tr_name, doc_name = _h04_emit_names(complete)
     ev = {
         "proof": "h04-windivert-host-proof",
         "issue": 176,
@@ -759,7 +765,7 @@ def emit(args, vals: dict) -> None:
         # R11: executed only when every required leg ran; a partial capture stays
         # not_executed rather than claiming a complete package.
         "status": "executed" if vals["capture_complete"] else "not_executed",
-        "evidence_document": "h04-windivert-host-proof.md",
+        "evidence_document": doc_name,
         "generation": vals["generation"],
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": (f"{vals['host_name']} ({vals['host_os']}, Hyper-V host); "
@@ -804,12 +810,6 @@ def emit(args, vals: dict) -> None:
         "claims": vals["claims"],
         "transcript": TRANSCRIPT,
     }
-    # R44-2: an incomplete physical run must not replace a completed canonical
-    # package. A complete run writes the canonical names; an incomplete run
-    # (capture_complete false, e.g. a --keep-vm run) stores its evidence under
-    # .partial names so the canonical package is preserved.
-    complete = bool(vals["capture_complete"])
-    ev_name, tr_name, doc_name = _h04_emit_names(complete)
     (out / "capability-plan" / ev_name).write_text(
         json.dumps(ev, indent=2), encoding="utf-8")
     (out / "transcripts" / tr_name).write_text(
@@ -855,8 +855,8 @@ Measured result: {measured_result} {degraded_note} The bounded effect is measure
 
 Cleanup readback: {vals['agent_loss']}. {vals['guest_reboot']}. {vals['watchdog']}. {vals['vm_removal']}. No bearer credentials or customer traffic were recorded.
 
-Transcript: docs/validation/transcripts/h04-windivert-host-proof.txt.
-Evidence: docs/validation/capability-plan/h04-windivert-host-proof-evidence.json.
+Transcript: docs/validation/transcripts/{tr_name}.
+Evidence: docs/validation/capability-plan/{ev_name}.
 """
     (out / doc_name).write_text(doc, encoding="utf-8")
     note("evidence emitted: doc + evidence json + bound transcript"
