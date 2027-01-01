@@ -485,11 +485,49 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
         assert int(m_stale.group(1)) == gen_prior, (
             f"#{issue}: stale clear does not target the real prior generation: "
             f"{m_stale.group(1)} vs {gen_prior}")
+        # R35: the stale clear must be refused by the SPECIFIC stale-generation
+        # guard, not by any unrelated exception, and the newer effect must remain
+        # APPLIED (not cleared or unknown) after the refusal.
+        assert ("Conflict" in m_stale.group(2) or "Stale" in m_stale.group(2)), (
+            f"#{issue}: stale clear refusal is not a stale-generation refusal: "
+            f"{m_stale.group(2)!r}")
         assert m_stale.group(2).strip() != "accepted", (
             f"#{issue}: stale clear was accepted, not refused")
+        assert "applied" in m_stale.group(3), (
+            f"#{issue}: the newer effect after the stale clear is not applied: "
+            f"{m_stale.group(3)!r}")
         assert m_stale.group(3) not in ("[]", "[None]", "[null]"), (
             f"#{issue}: the newer effect did not remain after the stale clear: "
             f"{m_stale.group(3)}")
+        # R32: the stale clear must also reach the BACKEND CONTROL ENDPOINT (the
+        # guest agent) and be refused THERE, with a guest-side probe confirming the
+        # newer effect remains degraded.
+        m_ep = re.search(r"endpoint_stale_clear_refusal: generation=(\d+) -> (.+)", tr32)
+        assert m_ep, (
+            f"#{issue}: no endpoint_stale_clear_refusal (guest control endpoint) in "
+            f"the bound transcript")
+        assert int(m_ep.group(1)) == gen_prior, (
+            f"#{issue}: endpoint stale clear does not target the real prior "
+            f"generation: {m_ep.group(1)} vs {gen_prior}")
+        assert "accepted" not in m_ep.group(2).lower(), (
+            f"#{issue}: the guest control endpoint accepted the stale clear: "
+            f"{m_ep.group(2)!r}")
+        assert "stale" in m_ep.group(2).lower(), (
+            f"#{issue}: the guest control endpoint refusal is not a stale-generation "
+            f"refusal: {m_ep.group(2)!r}")
+        m_probe = re.search(r"newer_effect_after_stale_probe: .*still_degraded=(True|False)",
+                            tr32)
+        assert m_probe, (
+            f"#{issue}: no guest-side newer-effect probe after the stale clear")
+        assert m_probe.group(1) == "True", (
+            f"#{issue}: the newer effect did not remain degraded after the stale "
+            f"clear: still_degraded={m_probe.group(1)}")
+        # R34: the capture must retain the actual invocation and the guest commands
+        # executed, not just labeled results.
+        assert any(str(l).startswith("invocation: ") for l in ev.get("transcript", [])), (
+            f"#{issue}: no capture invocation retained in the bound transcript")
+        assert any(str(l).startswith("guest_cmd: ") for l in ev.get("transcript", [])), (
+            f"#{issue}: no guest command retained in the bound transcript")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.
@@ -878,6 +916,59 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr15.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr15), "issue #105 AC6")
+    # R35: a stale clear refused by an UNRELATED error (not the stale-generation
+    # guard) fails.
+    bad_tr16 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("stale_clear_refusal:"):
+            s = _re32.sub(r"-> [^;]+;", "-> TimeoutError;", s, count=1)
+        bad_tr16.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr16), "issue #105 AC6")
+    # R35: a newer effect that is CLEARED (not applied) after the stale clear fails.
+    bad_tr17 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("stale_clear_refusal:"):
+            s = _re32.sub(r"newer_effect_after_stale=\[[^\]]*\]",
+                          "newer_effect_after_stale=['cleared']", s, count=1)
+        bad_tr17.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr17), "issue #105 AC6")
+    # R32: a missing guest control-endpoint stale-clear refusal fails.
+    bad_tr18 = [l for l in ev["transcript"]
+                if not str(l).startswith("endpoint_stale_clear_refusal:")]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr18), "issue #105 AC6")
+    # R32: a guest control-endpoint stale clear that was ACCEPTED fails.
+    bad_tr19 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("endpoint_stale_clear_refusal:"):
+            s = _re32.sub(r"-> .+", "-> accepted", s, count=1)
+        bad_tr19.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr19), "issue #105 AC6")
+    # R32: a guest-side probe showing the newer effect is NOT degraded fails.
+    bad_tr20 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if s.startswith("newer_effect_after_stale_probe:"):
+            s = _re32.sub(r"still_degraded=True", "still_degraded=False", s, count=1)
+        bad_tr20.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr20), "issue #105 AC6")
+    # R34: a transcript with no capture invocation fails.
+    bad_tr21 = [l for l in ev["transcript"]
+                if not str(l).startswith("invocation: ")]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr21), "issue #105 AC6")
+    # R34: a transcript with no guest commands fails.
+    bad_tr22 = [l for l in ev["transcript"]
+                if not str(l).startswith("guest_cmd: ")]
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr22), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")

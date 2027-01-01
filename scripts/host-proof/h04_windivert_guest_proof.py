@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -104,6 +105,8 @@ def _cfg(state_db: str):
 
 
 def guest_ps(script: str, cred, timeout: int = 120, elevated: bool = True) -> str:
+    # R34: retain the actual guest command in the bound command transcript.
+    note("guest_cmd: " + " ".join(script.split()))
     from hyperv_mcp.guestexec import guest_run_ps
     out = guest_run_ps(_cfg(r"D:\AgentTemp\h04-guestexec.sqlite"), VM, script,
                        cred=cred, timeout_ms=timeout * 1000, elevated=elevated,
@@ -809,6 +812,10 @@ def main() -> int:
     if not args.windivert_dir:
         raise SystemExit("no --windivert-dir")
 
+    # R34: retain the actual capture invocation (secrets redacted) as the first
+    # line of the bound command transcript.
+    note("invocation: " + re.sub(r"(--password\s+)\S+", r"\1***", " ".join(sys.argv)))
+
     from hyperv_mcp import pswindows, credentials
     from hyperv_mcp.config import Config
     pswindows.init(Config(allowed_vm_patterns=["*"]), credentials.redact)
@@ -946,6 +953,36 @@ def main() -> int:
                   if p.path_key == profile.path_key]
     note(f"stale_clear_refusal: generation={gen1} -> {stale}; "
          f"newer_effect_after_stale={post_stale}")
+    # R32: the stale clear must also reach the BACKEND CONTROL ENDPOINT (the guest
+    # agent) and be refused THERE, not only by the host service fence. Invoke the
+    # guest agent's clear_filter directly with the stale generation. The agent's
+    # generation refusal is recorded to a guest file and read back, so the capture
+    # does not depend on the thrown error surviving the remoting output stream.
+    ep_payload = json.dumps({"template_id": TEMPLATE_ID, "generation": gen1,
+                             "fixture_id": "", "attestation": {}},
+                            separators=(",", ":"))
+    ep_stale_script = (
+        "$agent = Join-Path $env:ProgramData 'HyperV-Mcp\\netfault_agent.ps1'; "
+        f"$ep = '{ep_payload}'; "
+        "$res = 'no-refusal'; "
+        "try { $null = & $agent -Method clear_filter -Payload $ep; $res = 'accepted' "
+        "} catch { $res = 'refused: ' + $_.Exception.Message }; "
+        "[IO.File]::WriteAllText('C:\\ProgramData\\HyperV-Mcp\\ep-stale-refusal.txt', "
+        "$res); 'refusal-recorded'")
+    try:
+        guest_ps(ep_stale_script, cred, timeout=30)
+        ep_stale = guest_ps(
+            "Get-Content 'C:\\ProgramData\\HyperV-Mcp\\ep-stale-refusal.txt' -Raw",
+            cred, timeout=15).strip()
+    except Exception as exc:
+        ep_stale = f"error: {exc}"
+    note(f"endpoint_stale_clear_refusal: generation={gen1} -> {ep_stale}")
+    # R32: independently confirm the NEWER effect remains via a guest-side
+    # application probe (not the host service store readback).
+    post_stale_probe = probe_guest(cred)
+    note(f"newer_effect_after_stale_probe: latency={post_stale_probe['latency']:.2f} "
+         f"ok={post_stale_probe['ok']} timeouts={post_stale_probe['timeouts']} "
+         f"still_degraded={post_stale_probe['latency'] > baseline + 100}")
 
     # --- 5. clear -> recovery (production clear isolated) ------------------
     cleared = service.clear(backend_id="windivert", path_key=profile.path_key,
