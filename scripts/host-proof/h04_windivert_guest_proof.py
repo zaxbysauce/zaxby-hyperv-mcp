@@ -565,10 +565,26 @@ def provision(args, cred) -> dict:
                       (AGENT_SRC, "netfault_agent.ps1"),
                       (DROLOOP_SRC, "droploop.ps1"), (ECHO_SRC, "echoloop.ps1")):
         push_file(src, f"{GUEST_DIR}\\{name}", args.user, args.password)
-    es = guest_ps(f"(Get-Item -LiteralPath '{GUEST_DIR}\\echoloop.ps1').Length", cred, timeout=15)
-    note(f"pushed_echoloop_size={es.strip()} local={ECHO_SRC.stat().st_size}")
-    ds = guest_ps(f"(Get-Item -LiteralPath '{GUEST_DIR}\\droploop.ps1').Length", cred, timeout=15)
-    note(f"pushed_droploop_size={ds.strip()} local={DROLOOP_SRC.stat().st_size}")
+    # R28: bind the executed guest loop scripts to the reviewed source bytes by hash.
+    # The .ps1 files are checked out CRLF (gitattributes "*.ps1 text eol=crlf") but
+    # stored LF in the repository, so a byte-for-byte push of the working tree would
+    # not match the reviewed blob and the recorded sizes would disagree. Normalise
+    # each loop script to the committed LF form, push that, and require the guest-side
+    # hash to equal the source-side hash, so the guest runs bytes byte-identical to
+    # the reviewed blob.
+    for src, name in ((DROLOOP_SRC, "droploop.ps1"), (ECHO_SRC, "echoloop.ps1")):
+        raw = src.read_bytes()
+        canon = raw.replace(b"\r\n", b"\n")
+        guest_ps(f"[IO.File]::WriteAllBytes('{GUEST_DIR}\\{name}',"
+                 f"[Convert]::FromBase64String('{base64.b64encode(canon).decode()}'))",
+                 cred, timeout=30)
+        gh = guest_ps(f"(Get-FileHash -Algorithm SHA256 -LiteralPath '{GUEST_DIR}\\{name}')"
+                      f".Hash.ToLower()", cred, timeout=20).strip()
+        ch = sha256_bytes(canon)
+        note(f"loop_script_binding: {name} guest_sha256={gh} source_sha256={ch} "
+             f"guest_size={len(canon)} working_tree_crlf_size={len(raw)}")
+        if gh != ch:
+            raise SystemExit(f"{name}: guest hash {gh} does not match source hash {ch}")
     fixture = _fixture_script()
     # WriteAllBytes, not WriteAllText: WriteAllText(path, byte[]) coerces the array
     # to its decimal string form and corrupts the fixture, so the agent's manifest

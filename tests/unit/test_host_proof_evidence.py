@@ -421,6 +421,24 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
                                              "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
             f"check: {ev.get('endpoint_security_compat')!r}")
+        # R28: the executed guest loop scripts must be bound to the reviewed source
+        # bytes by hash. Each loop_script_binding line must show guest_sha256 equal to
+        # source_sha256, and that source hash must equal the SHA-256 of the committed
+        # (LF-normalised) repo source file, so the guest runs the reviewed bytes and the
+        # CRLF working-tree checkout cannot mask a different script.
+        import hashlib as _hl28
+        tr28 = "\n".join(str(l) for l in ev.get("transcript", []))
+        for name, rel in (("droploop.ps1", "scripts/host-proof/h04-droploop.ps1"),
+                          ("echoloop.ps1", "scripts/host-proof/h04-echoloop.ps1")):
+            m = re.search(rf"loop_script_binding: {re.escape(name)} "
+                          r"guest_sha256=([0-9a-f]{64}) source_sha256=([0-9a-f]{64})", tr28)
+            assert m, (f"#{issue}: no loop_script_binding for {name} in the transcript")
+            assert m.group(1) == m.group(2), (
+                f"#{issue}: {name} guest hash != source hash: "
+                f"{m.group(1)} vs {m.group(2)}")
+            src_bytes = (_REPO / rel).read_bytes().replace(b"\r\n", b"\n")
+            assert _hl28.sha256(src_bytes).hexdigest() == m.group(2), (
+                f"#{issue}: {name} source hash does not match the committed repo source")
         # R11: the emitted claims must be consistent with the observed fallback
         # flags. A fallback that ran must be disclosed in the matching claim, so an
         # executed record cannot assert production attribution while a fallback ran.
@@ -705,6 +723,17 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr4.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr4), "issue #105 AC6")
+    # R28: a loop_script_binding whose guest hash differs from its source hash must
+    # fail (the guest would not be running the reviewed bytes).
+    import re as _re28
+    bad_tr5 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if "loop_script_binding:" in s:
+            s = _re28.sub(r"guest_sha256=[0-9a-f]{64}", "guest_sha256=" + "0" * 64, s)
+        bad_tr5.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr5), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
