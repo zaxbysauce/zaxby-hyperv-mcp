@@ -859,22 +859,39 @@ def main() -> int:
     note(f"degraded_probe_mean_ms={degraded:.2f} ok={degraded_probe['ok']} "
          f"timeouts={degraded_probe['timeouts']} errors={degraded_probe['errors']}")
 
-    # R24: observe the driver status, the fault-filter activity AND the endpoint
-    # protection in the SAME bounded interval, recording the ACTUAL observed values
-    # (not literals). The degraded probe above has confirmed the drop filter is live
-    # and the path is degraded, so the fault is demonstrably active here. Gate
-    # completeness on this contemporaneous observation.
-    drv_now = guest_ps("(Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status",
-                       cred, timeout=20).strip()
-    drop_now = guest_ps(f"if(Test-Path '{GUEST_DIR}\\drop-alive'){{'alive'}}else{{'absent'}}",
-                        cred, timeout=15).strip()
-    ep_concurrent = endpoint_products(cred)
-    note(f"endpoint_compat_concurrent: driver={drv_now or 'unknown'} "
-         f"fault_filter={drop_now or 'unknown'} protection_observed [{ep_concurrent}]")
-    ep_concurrent_ok = (drv_now == "Running" and drop_now == "alive"
-                        and "realtime=true" in ep_concurrent.lower()
-                        and "unavailable" not in ep_concurrent.lower()
-                        and "unverified" not in ep_concurrent.lower())
+    # R24: observe the driver status, the droploop PROCESS liveness AND the endpoint
+    # protection in ONE guest call, so all three are sampled in the same bounded
+    # interval. The droploop process owns the WinDivert handle, so a live droploop
+    # process establishes the filter is active; a stale marker file alone does not
+    # (droploop.ps1 removes the marker only on its normal exit path). Record the
+    # ACTUAL observed values and gate completeness on this contemporaneous observation.
+    conc = guest_ps(
+        "$drv=(Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue).Status;"
+        "$dl=@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" "
+        "| Where-Object CommandLine -match 'droploop');"
+        "$dls=if($dl.Count){'alive pid '+$dl[0].ProcessId}else{'absent'};"
+        "$av=@(); try { $av += Get-CimInstance -Namespace root/SecurityCenter2 "
+        "-ClassName AntiVirusProduct -ErrorAction Stop | "
+        "ForEach-Object { [string]$_.displayName } } catch { };"
+        "$rts='unavailable'; try { $rts=[string](Get-MpComputerStatus "
+        "-ErrorAction Stop).RealTimeProtectionEnabled } catch { };"
+        "'driver='+$drv+' fault_filter='+$dls+' av=['+($av -join ';')+'] realtime='+$rts",
+        cred, timeout=30).strip()
+    note(f"endpoint_compat_concurrent: {conc}")
+
+    def _cfield(key: str) -> str:
+        for part in conc.split():
+            if part.startswith(key + "="):
+                return part[len(key) + 1:]
+        return ""
+
+    drv_now = _cfield("driver")
+    ff_now = _cfield("fault_filter")
+    rt_now = _cfield("realtime")
+    ep_concurrent = conc
+    ep_concurrent_ok = (drv_now == "Running" and ff_now == "alive"
+                        and rt_now == "True"
+                        and "unavailable" not in conc.lower())
 
     # --- 4. stale-clear refusal (generation handover) ----------------------
     try:

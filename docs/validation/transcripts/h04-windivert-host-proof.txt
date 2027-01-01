@@ -11,39 +11,39 @@ echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
 echo listener started
 production_construction: windivert_backend_wired transport=_GuestTransport
-baseline_probe_mean_ms=17.29 ok=True timeouts=0 errors=0
-applied: state=applied path=windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951 gen=1 pass_through=False
-status_after_apply: [{"state": "applied", "path": "windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951"}]
-droploop_after_apply: alive pid 1476
-degraded_probe_mean_ms=1506.95 ok=False timeouts=7 errors=0
-endpoint_compat_concurrent: driver=Running fault_filter=alive protection_observed [av=[Windows Defender] fw=[] defender=True realtime=True amproduct=]
+baseline_probe_mean_ms=15.81 ok=True timeouts=0 errors=0
+applied: state=applied path=windivert:guest:fc028900-52ce-4daa-b64c-d2a580e0d387 gen=1 pass_through=False
+status_after_apply: [{"state": "applied", "path": "windivert:guest:fc028900-52ce-4daa-b64c-d2a580e0d387"}]
+droploop_after_apply: alive pid 6780
+degraded_probe_mean_ms=1512.53 ok=False timeouts=7 errors=0
+endpoint_compat_concurrent: driver=Running fault_filter=alive pid 6780 av=[Windows Defender] realtime=True
 stale_clear_refusal: generation=0 -> NetworkFaultConflict
 cleared: state=cleared pass_through=True
-recovery_probe_mean_ms=14.07 ok=True timeouts=0 errors=0 clear_isolated=True
+recovery_probe_mean_ms=11.80 ok=True timeouts=0 errors=0 clear_isolated=True
 physical_guest_leg: guest_apply over PowerShell Direct; real WinDivert 2.2 loopback-TCP filter applied in-guest (droploop alive after apply); generation=1; service state readback=applied
 agent_loss_reapply: state=applied gen=2 pass_through=False ttl_s=600
-agent_loss_pre_probe_mean_ms=1518.46 timeouts=7 errors=0
+agent_loss_pre_probe_mean_ms=1510.22 timeouts=7 errors=0
 agent_loss_watchdog_before: Ready
 agent_loss_pre_state: droploop_procs=1
-agent_loss_renewer: procs=1 lease_expires=1798765085 now=1798765039
+agent_loss_renewer: procs=1 lease_expires=1798766749 now=1798766702
 agent_loss_event: resident lease-maintaining agent terminated (renewer procs before=1, after=0); drop filter left installed; lease no longer renewed
 agent_loss_watchdog_after: absent droploop_procs_after=0
-agent_loss_pass_through_probe_mean_ms=22.89 ok=True
+agent_loss_pass_through_probe_mean_ms=12.28 ok=True
 guest_reboot_reapply: state=applied gen=3 pass_through=False
-guest_reboot_pre_probe_mean_ms=1512.21 ok=False timeouts=7
-guest_reboot_boot_before: 2027-01-01T00:46:12.8787560+00:00
+guest_reboot_pre_probe_mean_ms=1519.77 ok=False timeouts=7
+guest_reboot_boot_before: 2027-01-01T01:13:13.6411650+00:00
 heartbeat: OK
 echo_listener: up
 echo_ready: 127.0.0.1:17001 accepting
-guest_reboot_boot_after: 2027-01-01T01:01:46.1935120+00:00
-guest_reboot_pass_through_probe_mean_ms=24.74 ok=True
+guest_reboot_boot_after: 2027-01-01T01:29:58.9954050+00:00
+guest_reboot_pass_through_probe_mean_ms=23.91 ok=True
 watchdog_task_state=absent
 endpoint_products_observed: av=[Windows Defender] fw=[] defender=True realtime=True amproduct=
 vm_removal_pre_fault: state=applied gen=4 pass_through=False
-vm_removal_host_profiles_before: [('windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951', 'applied', 4)]
-vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for f003a32a-5f21-4dc7-af57-91e72fb0f951: reconciliation must complete before deletion
+vm_removal_host_profiles_before: [('windivert:guest:fc028900-52ce-4daa-b64c-d2a580e0d387', 'applied', 4)]
+vm_removal_seam_with_fault: refused: cleanup provider reports 'pending' for fc028900-52ce-4daa-b64c-d2a580e0d387: reconciliation must complete before deletion
 vm_removal_clear: state=cleared pass_through=True
 vm_removal_seam_after_clear: clean
 vm_removal_media_vm_remove: ok=True status=removed lookup=absent
-vm_removal_host_profiles_after: [('windivert:guest:f003a32a-5f21-4dc7-af57-91e72fb0f951', 'cleared', 4)]
+vm_removal_host_profiles_after: [('windivert:guest:fc028900-52ce-4daa-b64c-d2a580e0d387', 'cleared', 4)]
 vm_removal_cleanup=vm_remove_ok=true_lookup=absent

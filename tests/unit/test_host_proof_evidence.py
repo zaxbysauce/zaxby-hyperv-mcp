@@ -393,25 +393,28 @@ def _validate_ev(issue: int, ev_stem: str, ev: dict, criterion: str) -> None:
             f"#{issue}: endpoint_security_compat does not record a concurrent observation "
             f"with the active driver and applied fault: "
             f"{ev.get('endpoint_security_compat')!r}")
-        # R25: bind the concurrent observation structurally. The transcript's
-        # endpoint_compat_concurrent line must show the driver running, the fault
-        # filter live AND real-time protection enabled in the SAME line, so the three
-        # markers cannot come from different observations (a whole-string substring
-        # check would accept a record whose concurrent protection is false while a
-        # later observation is true).
+        # R25: bind the concurrent observation structurally. Parse the fields of the
+        # transcript's endpoint_compat_concurrent line and require driver=Running,
+        # fault_filter=alive AND exactly one realtime=True token, so the values cannot
+        # come from different observations and a contradictory or extra realtime value
+        # on the same line is rejected (a whole-string substring check would accept a
+        # line whose concurrent protection is false while a later token is true).
         import re as _re25
         conc = [str(l) for l in ev.get("transcript", [])
                 if "endpoint_compat_concurrent:" in str(l)]
         assert conc, (
             f"#{issue}: no endpoint_compat_concurrent observation in the bound transcript")
-        cl = conc[0].lower()
-        assert "driver=running" in cl, (
-            f"#{issue}: concurrent observation does not show the driver running: {conc[0]!r}")
-        assert "fault_filter=alive" in cl, (
-            f"#{issue}: concurrent observation does not show the fault filter live: {conc[0]!r}")
-        assert "realtime=true" in cl, (
-            f"#{issue}: concurrent observation does not show real-time protection enabled: "
-            f"{conc[0]!r}")
+        cl = conc[0]
+        m_drv = _re25.search(r"\bdriver=(\S+)", cl)
+        m_ff = _re25.search(r"\bfault_filter=(\S+)", cl)
+        m_rt = _re25.findall(r"\brealtime=(\S+)", cl)
+        assert m_drv and m_drv.group(1) == "Running", (
+            f"#{issue}: concurrent observation does not show the driver running: {cl!r}")
+        assert m_ff and m_ff.group(1) == "alive", (
+            f"#{issue}: concurrent observation does not show the fault filter live: {cl!r}")
+        assert len(m_rt) == 1 and m_rt[0] == "True", (
+            f"#{issue}: concurrent observation does not show exactly one real-time "
+            f"protection token equal to True: {cl!r}")
         assert not any(bad in ep for bad in ("not observed", "unobserved", "unknown", "failed",
                                              "could not", "unavailable")), (
             f"#{issue}: endpoint_security_compat reports an unobserved/failed compatibility "
@@ -657,6 +660,16 @@ def test_176_semantic_guards_reject_present_but_failed_legs():
         bad_tr.append(s)
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, transcript=bad_tr), "issue #105 AC6")
+    # R25: a concurrent line with a false protection token AND a later true token on
+    # the SAME line must fail (the single-token rule rejects the ambiguity).
+    bad_tr2 = []
+    for l in ev["transcript"]:
+        s = str(l)
+        if "endpoint_compat_concurrent:" in s:
+            s = _re25n.sub(r"realtime=True", "realtime=False", s) + " realtime=True"
+        bad_tr2.append(s)
+    with pytest.raises(AssertionError):
+        _validate_ev(176, stem, dict(ev, transcript=bad_tr2), "issue #105 AC6")
     # R11 cross-check: clear_isolated=False with no fallback disclosure fails.
     with pytest.raises(AssertionError):
         _validate_ev(176, stem, dict(ev, clear_isolated=False), "issue #105 AC6")
