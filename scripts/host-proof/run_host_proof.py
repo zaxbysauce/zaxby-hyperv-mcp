@@ -43,6 +43,36 @@ def _h04_legacy_status(physical_guest_leg: str, capture_complete: bool) -> str:
     return "executed" if (physical_guest_leg == "guest_apply=ok" and capture_complete) else "blocked"
 
 
+#: The physical lifecycle legs a complete h04 host proof must record (issue #105
+#: AC6). The base partial capture lacks all of them and has a blocked physical
+#: leg, so it must never be preserved as a completed capture.
+_H04_REQUIRED_LEGS = ("pass_through_after_agent_loss", "pass_through_after_guest_reboot",
+                      "watchdog_cleanup", "vm_removal_cleanup")
+
+
+def _h04_capture_complete(rec) -> bool:
+    """R43-1: True only for a record that is a COMPLETE physical h04 capture.
+
+    A completed capture must be status=executed, have an applied (non-blocked)
+    physical_guest_leg, and record every required physical lifecycle leg. The
+    base partial capture (status=executed but physical_guest_leg blocked and no
+    lifecycle legs) is rejected, so the legacy write guard cannot preserve it as
+    if it were complete.
+    """
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("status") != "executed":
+        return False
+    pgl = rec.get("physical_guest_leg", "")
+    if not isinstance(pgl, str) or not pgl:
+        return False
+    if "blocked" in pgl or "not_attempted" in pgl:
+        return False
+    if not any(t in pgl for t in ("applied", "ok", "success")):
+        return False
+    return all(isinstance(rec.get(k), str) and rec.get(k) for k in _H04_REQUIRED_LEGS)
+
+
 def _write_config(name: str, cfg: dict) -> Path:
     LAB.mkdir(parents=True, exist_ok=True)
     path = LAB / f"cfg-{name}.json"
@@ -1039,15 +1069,15 @@ def main() -> int:
         evidence = {"h01": proof_h01, "h02": proof_h02, "h03": proof_h03, "h04": proof_h04}[args.proof]()
         stem = evidence["proof"]
         ev_path = EVIDENCE_DIR / f"{stem}-evidence.json"
-        # R42-1: a partial legacy run must not replace a completed physical
-        # capture. If the h04 target already records a complete execution,
-        # preserve it instead of overwriting with this (local) result.
+        # R42-1/R43-1: a partial legacy run must not replace a completed physical
+        # capture, and a status-only check must not preserve an incomplete record.
+        # Preserve only a record that is a COMPLETE physical h04 capture.
         if args.proof == "h04" and ev_path.exists():
             try:
                 _existing = json.loads(ev_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 _existing = None
-            if isinstance(_existing, dict) and _existing.get("status") == "executed":
+            if _h04_capture_complete(_existing):
                 print(f"preserving completed h04 capture at {ev_path}; legacy run not written")
                 return 0
         ev_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")

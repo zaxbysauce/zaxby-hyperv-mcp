@@ -1145,3 +1145,35 @@ def test_h04_legacy_status_claims_executed_only_on_applied_leg():
     assert status("blocked", True) == "blocked"
     assert status("guest_apply=error", True) == "blocked"
     assert status("", True) == "blocked"
+
+
+def test_h04_capture_complete_rejects_base_partial_and_accepts_full():
+    """R43-1: the legacy write guard must preserve only a COMPLETE physical h04
+    capture. The base partial record (status=executed, blocked physical leg, no
+    lifecycle legs) is rejected; a complete record (applied leg + all four
+    lifecycle legs) is accepted. Mutants: a status-only guard would accept the
+    base partial; a missing lifecycle leg must reject the full record."""
+    import importlib.util
+    rhp_path = _REPO / "scripts" / "host-proof" / "run_host_proof.py"
+    spec = importlib.util.spec_from_file_location("run_host_proof", rhp_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    complete = mod._h04_capture_complete
+    # The known base partial artifact: status=executed but a blocked physical leg
+    # and no lifecycle legs. Must NOT be preserved as complete.
+    base_partial = {"status": "executed",
+                    "physical_guest_leg": "guest_apply_blocked=NetworkFaultDenied"}
+    assert complete(base_partial) is False
+    # A complete physical capture: applied leg + all four lifecycle legs.
+    full = {"status": "executed",
+            "physical_guest_leg": "guest_apply over PowerShell Direct; filter applied in-guest",
+            "pass_through_after_agent_loss": "pass_through after agent loss",
+            "pass_through_after_guest_reboot": "pass_through after reboot",
+            "watchdog_cleanup": "watchdog task cleaned",
+            "vm_removal_cleanup": "VM removed"}
+    assert complete(full) is True
+    # Status-only / leg-only records are not complete.
+    assert complete({"status": "executed", "physical_guest_leg": "applied"}) is False
+    assert complete({"status": "executed", "physical_guest_leg": "guest_apply_blocked=X",
+                     "pass_through_after_agent_loss": "a", "pass_through_after_guest_reboot": "b",
+                     "watchdog_cleanup": "c", "vm_removal_cleanup": "d"}) is False
