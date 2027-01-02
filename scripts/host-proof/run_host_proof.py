@@ -34,6 +34,90 @@ TRANSCRIPT_DIR = REPO / "docs" / "validation" / "transcripts"
 OWNER = "hostproof-173-176"
 
 
+def _h04_legacy_status(physical_guest_leg: str, capture_complete: bool) -> str:
+    # R40/R42-1: the legacy h04 CLI claims status=executed only when the
+    # physical-guest leg actually applied (guest_apply=ok) AND the complete
+    # required h04 capture ran. A blocked leg, or a partial local measurement
+    # that omitted the physical lifecycle legs, must never be mistaken for a
+    # completed host proof.
+    return "executed" if (physical_guest_leg == "guest_apply=ok" and capture_complete) else "blocked"
+
+
+#: The physical lifecycle legs a complete h04 host proof must record (issue #105
+#: AC6). The base partial capture lacks all of them and has a blocked physical
+#: leg, so it must never be preserved as a completed capture.
+_H04_REQUIRED_LEGS = ("pass_through_after_agent_loss", "pass_through_after_guest_reboot",
+                      "watchdog_cleanup", "vm_removal_cleanup")
+
+#: Failure markers that must not appear in a successful lifecycle observation
+#: (mirrors the validator's present-but-failed guards).
+_H04_LEG_BAD = ("unknown", "failed", "not observed", "could not", "did not recover",
+                "unobserved", "not absent")
+#: Negated before-state markers for the watchdog present-before/absent-after seam.
+_H04_WD_NEG = ("not present before", "no present before", "was not present",
+               "were not present", "never present", "not present at")
+#: Failure markers that must not appear in a successful watchdog observation even
+#: when the positive before/after phrases are present (R44-1). "not absent" is a
+#: negated after-state: the task remained present, so cleanup did not happen
+#: (R46-1).
+_H04_WD_BAD = ("not observed", "failed", "could not", "unobserved", "not absent")
+
+
+def _h04_leg_success(field: str, val: str) -> bool:
+    """R44-1: True only when a lifecycle field records a SUCCESSFUL outcome.
+
+    Mirrors the validator's semantic guards so a present-but-failed observation
+    (e.g. "failed", "not observed", a negated before-state) is not treated as a
+    completed leg.
+    """
+    v = val.lower()
+    if field in ("pass_through_after_agent_loss", "pass_through_after_guest_reboot"):
+        if "pass_through after" not in v:
+            return False
+        return not any(b in v for b in _H04_LEG_BAD)
+    if field == "watchdog_cleanup":
+        if "present before" not in v or "absent after" not in v:
+            return False
+        if any(n in v for n in _H04_WD_NEG):
+            return False
+        return not any(b in v for b in _H04_WD_BAD)
+    if field == "vm_removal_cleanup":
+        if "media.vm_remove" not in val or "status=removed" not in val or "absent" not in v:
+            return False
+        return not any(b in v for b in _H04_LEG_BAD)
+    return False
+
+
+def _h04_capture_complete(rec) -> bool:
+    """R43-1/R44-1: True only for a record that is a COMPLETE physical h04 capture.
+
+    A completed capture must be status=executed, have an applied (non-blocked)
+    physical_guest_leg, and record every required physical lifecycle leg with a
+    SUCCESSFUL outcome. The base partial capture (status=executed but
+    physical_guest_leg blocked and no lifecycle legs) and any record whose
+    lifecycle legs report failure are rejected, so the legacy write guard cannot
+    preserve them as if they were complete.
+    """
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("status") != "executed":
+        return False
+    pgl = rec.get("physical_guest_leg", "")
+    if not isinstance(pgl, str) or not pgl:
+        return False
+    if "blocked" in pgl or "not_attempted" in pgl:
+        return False
+    if not any(t in pgl for t in ("applied", "ok", "success")):
+        return False
+    for k in _H04_REQUIRED_LEGS:
+        v = rec.get(k)
+        if not isinstance(v, str) or not v:
+            return False
+        if not _h04_leg_success(k, v):
+            return False
+    return True
+
+
 def _write_config(name: str, cfg: dict) -> Path:
     LAB.mkdir(parents=True, exist_ok=True)
     path = LAB / f"cfg-{name}.json"
@@ -949,11 +1033,23 @@ def proof_h04() -> dict:
         {"fact": "The production construction path (build_service -> WinDivertBackend over _GuestTransport) is wired, and the physical-guest apply is attempted and blocked by the environment (no provisioned guest credential); the agent command contract is therefore exercised against a real local guest-agent stand-in that mirrors netfault_agent.ps1.",
          "observed": f"production_construction={production_construction}; physical_guest_leg={physical_guest_leg}"},
     ]
+    # R42-1: the legacy h04 CLI is a LOCAL control-contract measurement. It runs
+    # the bounded effect and the generation handover against a local guest-agent
+    # stand-in, but it does NOT run the physical lifecycle legs (pass-through
+    # after agent loss, pass-through after guest reboot, watchdog cleanup,
+    # VM-removal cleanup) that a complete h04 host proof requires. So this path
+    # can never claim status=executed, even when the physical apply succeeds.
+    capture_complete = False
     evidence = {
         "proof": "h04-windivert-host-proof",
         "issue": 176,
         "criterion": "issue #105 AC6",
-        "status": "executed",
+        # R40/R42-1: the physical-guest leg is the canonical h04 axis. When it is
+        # blocked (no provisioned guest credential), or when this local path has
+        # not run the complete capture, this legacy CLI must not claim
+        # status=executed; record the blocked leg instead so a partial or blocked
+        # path can never be mistaken for a completed host proof.
+        "status": _h04_legacy_status(physical_guest_leg, capture_complete),
         "evidence_document": "h04-windivert-host-proof.md",
         "generation": profile.generation,
         "executed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1018,6 +1114,17 @@ def main() -> int:
         evidence = {"h01": proof_h01, "h02": proof_h02, "h03": proof_h03, "h04": proof_h04}[args.proof]()
         stem = evidence["proof"]
         ev_path = EVIDENCE_DIR / f"{stem}-evidence.json"
+        # R42-1/R43-1: a partial legacy run must not replace a completed physical
+        # capture, and a status-only check must not preserve an incomplete record.
+        # Preserve only a record that is a COMPLETE physical h04 capture.
+        if args.proof == "h04" and ev_path.exists():
+            try:
+                _existing = json.loads(ev_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                _existing = None
+            if _h04_capture_complete(_existing):
+                print(f"preserving completed h04 capture at {ev_path}; legacy run not written")
+                return 0
         ev_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
         tr_path = TRANSCRIPT_DIR / f"{stem}.txt"
         tr_path.write_text("\n".join(evidence["transcript"]) + "\n", encoding="utf-8")

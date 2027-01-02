@@ -213,7 +213,7 @@ def _elevated_body() -> str:
     return """
 $outf = [System.IO.Path]::GetTempFileName()
 try {
-    $q  = [char]39
+    $q  = [string][char]39
     $dq = "$q$q"
     $cmdStr = '& ' + $q + $tmp.Replace($q, $dq) + $q + ' *> ' + $q + $outf.Replace($q, $dq) + $q
     $sp = @{
