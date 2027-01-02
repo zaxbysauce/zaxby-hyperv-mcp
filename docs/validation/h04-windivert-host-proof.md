@@ -29,9 +29,12 @@ capture's WinDivert filter matches both `tcp.DstPort == 17001 or tcp.SrcPort ==
 directions, so the bounded effect is configured for both directions. The
 degraded probe's measured connections all timed out (degraded_probe_mean_ms=
 1514.57 ok=False timeouts=7 errors=0), so the capture carries no direction-
-specific packet or effect measurement. The repository owner WAIVES the
-direction-specific observation requirement (round-53 disposition, Brett,
-2027-01-01): the filter's both-port configuration plus the loopback probe's
-two-direction exercise is accepted as the both-directions evidence. This is a
-WAIVER of the acceptance criterion, not an observed per-direction pass. The W11
-guest is no longer present on the host, so no re-capture is possible.
+specific packet or effect measurement proving each direction was individually
+affected. The repository owner explicitly WAIVES the direction-specific
+observation requirement for the 'both directions' field, informed by this timeout
+disclosure (round-57 disposition, Brett, 2027-01-02; verbatim tool response in
+replay-receipt/r49-owner-verbatim.txt): the filter's both-port configuration plus
+the loopback probe's two-direction exercise is accepted as the both-directions
+evidence. This is a WAIVER of the acceptance criterion, not an observed
+per-direction pass. The W11 guest is no longer present on the host, so no
+re-capture is possible.
