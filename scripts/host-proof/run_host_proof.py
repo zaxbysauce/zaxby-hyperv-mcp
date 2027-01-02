@@ -109,8 +109,13 @@ def _h04_capture_complete(rec) -> bool:
         return False
     if not any(t in pgl for t in ("applied", "ok", "success")):
         return False
-    return all(isinstance(rec.get(k), str) and rec.get(k) and _h04_leg_success(k, rec.get(k))
-               for k in _H04_REQUIRED_LEGS)
+    for k in _H04_REQUIRED_LEGS:
+        v = rec.get(k)
+        if not isinstance(v, str) or not v:
+            return False
+        if not _h04_leg_success(k, v):
+            return False
+    return True
 
 
 def _write_config(name: str, cfg: dict) -> Path:
