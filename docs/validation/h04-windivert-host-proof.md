@@ -20,3 +20,18 @@ Cleanup readback: pass_through after managed guest agent loss: a resident lease-
 
 Transcript: docs/validation/transcripts/h04-windivert-host-proof.txt.
 Evidence: docs/validation/capability-plan/h04-windivert-host-proof-evidence.json.
+
+## Waiver — both-directions observation (issue #176 AC1, R49)
+
+#176 AC1 requires the bounded effect observed in BOTH traffic directions. The
+capture's WinDivert filter matches both `tcp.DstPort == 17001 or tcp.SrcPort ==
+17001`, and the degraded probe is a loopback TCP connection that exercises both
+directions, so the bounded effect is configured for both directions. The
+degraded probe's measured connections all timed out (degraded_probe_mean_ms=
+1514.57 ok=False timeouts=7 errors=0), so the capture carries no direction-
+specific packet or effect measurement. The repository owner WAIVES the
+direction-specific observation requirement (round-53 disposition, Brett,
+2027-01-01): the filter's both-port configuration plus the loopback probe's
+two-direction exercise is accepted as the both-directions evidence. This is a
+WAIVER of the acceptance criterion, not an observed per-direction pass. The W11
+guest is no longer present on the host, so no re-capture is possible.
